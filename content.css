@@ -417,3 +417,7 @@
 .hcl-summary { max-height: min(calc(100vh - 32px - var(--hcl-page-bottom-inset, 0px)), max(50vh, 18rem)); }
 #hcl-summary .hcl-title-list > .hcl-new-tier { margin-left: 20px !important; }
 .hcl-new-tier ol { max-height: none; overflow: visible; }
+.hcl-title-row { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: start; column-gap: 8px; }
+#hcl-summary .hcl-title-row > .hcl-wishlist-control { margin: 0 !important; }
+.hcl-title-row > [role="status"] { grid-column: 1 / -1; }
+.hcl-title-row > [role="status"]:empty { display: none; }

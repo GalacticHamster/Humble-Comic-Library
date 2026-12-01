@@ -56,6 +56,17 @@
     check(!upperTitles.checkVisibility(), 'Collapsing New hides the expanded tier list');
     newHeading.click();
     check(upperTitles.checkVisibility(), 'Reopening New restores the expanded tier list');
+    const layoutSample = renderTitleRows([
+      { title: 'A short title', offered: { title: 'A short title', kind: 'book' } },
+      { title: 'Building a complete Python web application with Streamlit', offered: { title: 'Building a complete Python web application with Streamlit', kind: 'book' } }
+    ], 'new', { wishlistItems: [] });
+    upperTier.append(layoutSample);
+    const layoutRows = [...layoutSample.children].map(row => row.getBoundingClientRect());
+    const toggles = [...layoutSample.querySelectorAll('.hcl-wishlist-control input')].map(toggle => toggle.getBoundingClientRect());
+    check(layoutRows[1].height > layoutRows[0].height && Math.abs(toggles[0].left - toggles[1].left) < 1
+      && Math.abs((toggles[0].top - layoutRows[0].top) - (toggles[1].top - layoutRows[1].top)) < 1,
+    'Wishlist checkboxes stay aligned with the first line when a nested title wraps');
+    layoutSample.remove();
     const wishRow = [...document.querySelectorAll('.hcl-title-list li')].find(row => row.textContent.startsWith('New story'));
     const toggle = wishRow.querySelector('.hcl-wishlist-control input');
     toggle.checked = true; toggle.dispatchEvent(new Event('change'));

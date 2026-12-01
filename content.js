@@ -2632,20 +2632,26 @@ function renderTitleRows(items, state, comparison) {
   const list = document.createElement('ol');
   for (const item of [...items].sort((left, right) => naturalTitleCompare(left.title, right.title))) {
     const row = document.createElement('li');
-    row.textContent = `${displayTitle(item.title)}${item.purchaseCount > 1 ? ` — purchased ${item.purchaseCount} times` : ''}`;
+    const content = document.createElement('div');
+    content.className = 'hcl-title-row';
+    const title = document.createElement('span');
+    title.className = 'hcl-title-text';
+    title.textContent = `${displayTitle(item.title)}${item.purchaseCount > 1 ? ` — purchased ${item.purchaseCount} times` : ''}`;
     const view = HumbleOwnership.presentation.row(item.offered || item, item.match || { state });
-    if (view.fraction) row.append(' — ' + view.fraction);
-    if (state === 'elsewhere' && view.providers.length) row.append(' — ' + view.providers.join(', '));
+    if (view.fraction) title.append(' — ' + view.fraction);
+    if (state === 'elsewhere' && view.providers.length) title.append(' — ' + view.providers.join(', '));
     if (item.match && view.why) {
       const explain = document.createElement('button');
       explain.type = 'button';
       explain.textContent = 'Why?';
       explain.setAttribute('aria-label', 'Why ' + item.title);
       explain.addEventListener('click', () => showMatchInspector(item.match));
-      row.append(' ', explain);
+      title.append(' ', explain);
     }
-    if (item.match) appendRelatedTitles(row, item.match);
-    if (item.offered && comparison) appendWishlistControl(row, item.offered, comparison);
+    if (item.match) appendRelatedTitles(title, item.match);
+    content.append(title);
+    if (item.offered && comparison) appendWishlistControl(content, item.offered, comparison);
+    row.append(content);
     list.append(row);
   }
   return list;
@@ -3028,7 +3034,7 @@ function ensurePurchaseImporter() {
   addPurchaseImporter();
 }
 
-function appendWishlistControl(row, offered, comparison) {
+function appendWishlistControl(container, offered, comparison) {
   const label = document.createElement('label');
   label.className = 'hcl-wishlist-control';
   const toggle = document.createElement('input');
@@ -3049,7 +3055,7 @@ function appendWishlistControl(row, offered, comparison) {
   });
   const status=document.createElement('small');status.setAttribute('role','status');
   label.append(toggle, ' Wishlist');
-  row.append(' ', label,status);
+  container.append(label, status);
 }
 
 function appendBundlePlan(summary, comparison) {
