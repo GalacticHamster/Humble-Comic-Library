@@ -415,3 +415,5 @@
    On short screens the expanded panel also leaves at least half the window clear for the page's purchase controls. */
 .hcl-summary[data-position^="bottom"], .hcl-progress { bottom: calc(16px + var(--hcl-page-bottom-inset, 0px)); }
 .hcl-summary { max-height: min(calc(100vh - 32px - var(--hcl-page-bottom-inset, 0px)), max(50vh, 18rem)); }
+#hcl-summary .hcl-title-list > .hcl-new-tier { margin-left: 20px !important; }
+.hcl-new-tier ol { max-height: none; overflow: visible; }

@@ -24,6 +24,10 @@
    check(expandedInfo.style.order==='999'&&!expandedInfo.dataset.hclSortOrder,'Tier '+number+' leaves the native full-width details panel out of sorting');
    const owned=number===2?1:2;
    check(panel().querySelector('.hcl-summary-counts').textContent.includes('Owned '+owned)&&panel().querySelector('.hcl-summary-counts').textContent.includes('New '+(number-owned)),'Tier '+number+' updates ownership counts without counting detached views');
+   const titleRows = panel().querySelectorAll('.hcl-title-list[data-section="new"] li');
+   const expectedTitles = titles().filter(title => !['Subnautica', 'Thronebreaker: The Witcher Tales'].includes(title));
+   const visibleTitles = [...titleRows].map(row => row.firstChild.textContent);
+   check(visibleTitles.join('|') === expectedTitles.join('|'), 'Tier ' + number + ' lists only new titles in the selected offer');
   }
   const stable=panel();expandedInfo.querySelector('img').alt='Another game preview';expandedInfo.querySelector('h2').textContent='Another game';await pause(350);
   check(panel()===stable,'Preview carousel changes do not restart ownership checks or sorting');

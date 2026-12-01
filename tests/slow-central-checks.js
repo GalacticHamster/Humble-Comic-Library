@@ -6,7 +6,17 @@
   try{
     await wait(()=>panel()&&!document.querySelector('#hcl-progress'));
     check(Boolean(panel().querySelector('.hcl-galactic-pending')),'local summary renders immediately while Galactic Library is pending');
+    const newSection = () => panel().querySelector('.hcl-title-list[data-section="new"]');
+    const tierHeading = () => panel().querySelector('#hcl-tier-new-15\\.00');
+    const tierTitles = () => [...tierHeading().parentElement.querySelectorAll('li')].map(row => row.textContent);
+    check(!newSection().open && newSection().contains(tierHeading()) && tierHeading().textContent === '$15.00 tier (2)'
+      && tierTitles().length === 2 && tierTitles()[0].startsWith('Dune, 2nd Edition') && tierTitles()[1].startsWith('Wishlist book'),'Preliminary tiers nest under one disclosure and list only titles first unlocked at that price');
+    newSection().open = true;
+    tierHeading().parentElement.open = true;
     await wait(()=>panel()&&!panel().querySelector('.hcl-galactic-pending'));
+    check(newSection().open && tierHeading().parentElement.open && tierHeading().textContent === '$15.00 tier (1)'
+      && tierTitles().length === 1 && tierTitles()[0].startsWith('Wishlist book')
+      && panel().querySelector('.hcl-tier-summary').textContent.includes('2 new / 5 · $7.50/new · +1 here'),'The open New section and tier survive reclassification with updated counts and titles');
     check(!document.querySelector('.hcl-status-button[data-state="unchecked"]'),'a valid 4.5-second lookup completes instead of turning every unmatched title into Not checked');
     check(document.querySelectorAll('.hcl-status-button[data-state="partial"]').length===2&&document.querySelectorAll('.hcl-status-button[data-state="possible"]').length===1,'slow responses preserve Partial contents and Possible editions');
     check(panel().classList.contains('hcl-summary-minimized')&&panel().dataset.position==='top-left','slow initial lookup preserves the saved summary size and corner');
@@ -14,6 +24,7 @@
     await chrome.storage.local.set({galacticLibraryExtensionId:'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'});
     await wait(()=>panel()!==ready&&!document.querySelector('#hcl-progress'));
     check(document.querySelectorAll('.hcl-status-button[data-state="unchecked"]').length===3,'an actual failed lookup retains local Partial evidence and reports the remaining unchecked titles');
+    check(!newSection() && panel().querySelector('.hcl-tier-summary').textContent.includes('+0 here'),'Tiers with zero new titles have no empty disclosure');
     const failed=panel(),retry=failed.querySelector('.hcl-retry-galactic');
     check(Boolean(retry),'failed checks offer an explicit retry');
     window.fixtureCentralFailure=false;window.fixtureCentralDelayMs=4500;

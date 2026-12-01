@@ -45,6 +45,17 @@
     check(document.querySelector('.hcl-plan-output').textContent.includes('1 new known units (0 added at this tier)'), 'Unit value is deduplicated across cumulative tiers');
     goal.value = 'wishlist'; goal.dispatchEvent(new Event('change'));
     check(document.querySelector('.hcl-plan-output').textContent.includes('wishlist priority 3 across 1 items'), 'Wishlist goal displays personal weighted value');
+    const newSection = document.querySelector('.hcl-title-list[data-section="new"]');
+    const newHeading = newSection.querySelector('summary');
+    const upperTier = newSection.querySelector('.hcl-new-tier:last-child');
+    const upperTitles = upperTier.querySelector('ol');
+    newHeading.click();
+    upperTier.querySelector('summary').click();
+    check(upperTitles.checkVisibility(), 'A tier can expand inside the New section');
+    newHeading.click();
+    check(!upperTitles.checkVisibility(), 'Collapsing New hides the expanded tier list');
+    newHeading.click();
+    check(upperTitles.checkVisibility(), 'Reopening New restores the expanded tier list');
     const wishRow = [...document.querySelectorAll('.hcl-title-list li')].find(row => row.textContent.startsWith('New story'));
     const toggle = wishRow.querySelector('.hcl-wishlist-control input');
     toggle.checked = true; toggle.dispatchEvent(new Event('change'));

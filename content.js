@@ -2576,6 +2576,81 @@ function appendBundleSummaryControls(summary) {
   update();
 }
 
+function renderTierSummary(tierList, tiers, isPending = false) {
+  const orderedTiers = [...tiers.values()].sort((left, right) => (left.price ?? Infinity) - (right.price ?? Infinity));
+  const status = isPending ? 'not owned locally' : 'new';
+  let cumulativeTotal = 0;
+  let cumulativeNew = 0;
+  const rows = [];
+  for (const tier of orderedTiers) {
+    const added = confirmedNewItemCount(tier);
+    cumulativeTotal += tier.total;
+    cumulativeNew += added;
+    const perNew = !isPending && tier.price !== null && cumulativeNew ? ` · $${(tier.price / cumulativeNew).toFixed(2)}/new` : '';
+    const addedLabel = tier.price === null ? '' : ` · +${added} here`;
+    const row = document.createElement('li');
+    row.textContent = `${tier.label}: ${cumulativeNew} ${status} / ${cumulativeTotal}${perNew}${addedLabel}`;
+    rows.push(row);
+  }
+  tierList.replaceChildren(...rows);
+}
+
+function renderTitleSection(items, state, comparison, isPending = false) {
+  const detail = document.createElement('details');
+  detail.className = 'hcl-title-list';
+  detail.dataset.section = state;
+  const heading = document.createElement('summary');
+  const stateLabel = state === 'owned' ? 'Owned' : state === 'elsewhere' ? 'Owned elsewhere' : state === 'new' ? (isPending ? 'Not owned locally' : 'New') : state === 'partial' ? 'Partial' : state === 'unchecked' ? 'Check incomplete' : 'Possible matches';
+  heading.textContent = `${stateLabel} (${items.length})`;
+  detail.append(heading);
+
+  if (state !== 'new' || !items.some(item => item.offered?.tier?.price != null)) {
+    detail.append(renderTitleRows(items, state, comparison));
+    return detail;
+  }
+
+  const groups = new Map();
+  for (const item of items) {
+    const tier = item.offered?.tier ?? { label: 'Unresolved tier', price: null };
+    if (!groups.has(tier.label)) groups.set(tier.label, { ...tier, items: [] });
+    groups.get(tier.label).items.push(item);
+  }
+  for (const tier of [...groups.values()].sort((left, right) => (left.price ?? Infinity) - (right.price ?? Infinity))) {
+    const group = document.createElement('details');
+    group.className = 'hcl-new-tier';
+    group.dataset.section = 'tier-new-' + tier.label;
+    const tierHeading = document.createElement('summary');
+    tierHeading.id = 'hcl-tier-new-' + (tier.price?.toFixed(2) ?? 'unresolved');
+    tierHeading.textContent = `${tier.label} (${tier.items.length})`;
+    group.append(tierHeading, renderTitleRows(tier.items, state, comparison));
+    detail.append(group);
+  }
+  return detail;
+}
+
+function renderTitleRows(items, state, comparison) {
+  const list = document.createElement('ol');
+  for (const item of [...items].sort((left, right) => naturalTitleCompare(left.title, right.title))) {
+    const row = document.createElement('li');
+    row.textContent = `${displayTitle(item.title)}${item.purchaseCount > 1 ? ` — purchased ${item.purchaseCount} times` : ''}`;
+    const view = HumbleOwnership.presentation.row(item.offered || item, item.match || { state });
+    if (view.fraction) row.append(' — ' + view.fraction);
+    if (state === 'elsewhere' && view.providers.length) row.append(' — ' + view.providers.join(', '));
+    if (item.match && view.why) {
+      const explain = document.createElement('button');
+      explain.type = 'button';
+      explain.textContent = 'Why?';
+      explain.setAttribute('aria-label', 'Why ' + item.title);
+      explain.addEventListener('click', () => showMatchInspector(item.match));
+      row.append(' ', explain);
+    }
+    if (item.match) appendRelatedTitles(row, item.match);
+    if (item.offered && comparison) appendWishlistControl(row, item.offered, comparison);
+    list.append(row);
+  }
+  return list;
+}
+
 function renderComparisonSummary(counts, tiers, titlesByState, itemKind, currentBundlePurchases = [], comparison = null, options = {}) {
   const isPending = Boolean(options?.pendingGalactic);
   const viewState=captureSummaryState(document.querySelector('#hcl-summary')) ?? comparison?.summaryView;
@@ -2639,34 +2714,8 @@ function renderComparisonSummary(counts, tiers, titlesByState, itemKind, current
   appendBundleNewItemsOnlyFilter(summary, comparison);
   if (tiers.size > 1 || [...tiers.values()][0]?.price !== null) {
     const tierList = document.createElement('ul');
-    const orderedTiers = [...tiers.values()].sort((left, right) => (left.price ?? Number.POSITIVE_INFINITY) - (right.price ?? Number.POSITIVE_INFINITY));
-    let cumulativeTotal = 0;
-    let cumulativeOwned = 0;
-    let cumulativeElsewhere = 0;
-    let cumulativePartial = 0;
-    let cumulativePossible = 0;
-    let cumulativeUnchecked = 0;
-    for (const tier of orderedTiers) {
-      // Humble's price levels are cumulative: the $15 level includes $5 items,
-      // and so on. Each visual group contains the items first unlocked at that
-      // price, so display the total actually received at each tier.
-      cumulativeTotal += tier.total;
-      cumulativeOwned += tier.owned;
-      cumulativeElsewhere += tier.elsewhere;
-      cumulativePartial += tier.partial;
-      cumulativePossible += tier.possible;
-      cumulativeUnchecked += tier.unchecked ?? 0;
-      const newItems = confirmedNewItemCount({ total: cumulativeTotal, owned: cumulativeOwned, elsewhere: cumulativeElsewhere, partial: cumulativePartial, possible: cumulativePossible, unchecked: cumulativeUnchecked });
-      const row = document.createElement('li');
-      const priceText = tier.price === null ? tier.label : `${tier.label}: `;
-      if (isPending) {
-        row.textContent = `${priceText}${newItems} not owned locally / ${cumulativeTotal}`;
-      } else {
-        const perNew = tier.price !== null && newItems ? ` · $${(tier.price / newItems).toFixed(2)}/new` : '';
-        row.textContent = `${priceText}${newItems} new / ${cumulativeTotal}${perNew}`;
-      }
-      tierList.append(row);
-    }
+    tierList.className = 'hcl-tier-summary';
+    renderTierSummary(tierList, tiers, isPending);
     summary.append(tierList);
   }
   const advanced=document.createElement('details'); advanced.className='hcl-advanced'; advanced.dataset.section='advanced';
@@ -2677,32 +2726,7 @@ function renderComparisonSummary(counts, tiers, titlesByState, itemKind, current
   appendGalacticDetails(advanced, comparison);
   for (const state of ['owned', 'elsewhere', 'new', 'partial', 'possible', 'unchecked']) {
     if (!titlesByState[state]?.length) continue;
-    const detail = document.createElement('details');
-    detail.className = 'hcl-title-list'; detail.dataset.section=state;
-    const heading = document.createElement('summary');
-    const stateLabel = state === 'owned' ? 'Owned' : state === 'elsewhere' ? 'Owned elsewhere' : state === 'new' ? (isPending ? 'Not owned locally' : 'New') : state === 'partial' ? 'Partial' : state === 'unchecked' ? 'Check incomplete' : 'Possible matches';
-    heading.textContent = `${stateLabel} (${titlesByState[state].length})`;
-    detail.append(heading);
-    const list = document.createElement('ol');
-    for (const item of titlesByState[state].sort((left, right) => naturalTitleCompare(left.title, right.title))) {
-      const row = document.createElement('li');
-      row.textContent = `${displayTitle(item.title)}${item.purchaseCount > 1 ? ` — purchased ${item.purchaseCount} times` : ''}`;
-      const view = HumbleOwnership.presentation.row(item.offered || item, item.match || {state});
-      if(view.fraction)row.append(' — '+view.fraction);
-      if (state === 'elsewhere' && view.providers.length) row.append(' — '+view.providers.join(', '));
-      if (item.match && view.why) {
-        const explain = document.createElement('button');
-        explain.type = 'button';
-        explain.textContent = 'Why?';explain.setAttribute('aria-label','Why '+item.title);
-        explain.addEventListener('click', () => showMatchInspector(item.match));
-        row.append(' ', explain);
-      }
-      if(item.match)appendRelatedTitles(row,item.match);
-      if (item.offered && comparison) appendWishlistControl(row, item.offered, comparison);
-      list.append(row);
-    }
-    detail.append(list);
-    summary.append(detail);
+    summary.append(renderTitleSection(titlesByState[state], state, comparison, isPending));
   }
   if (comparison?.showDiagnostics) appendComparisonDiagnostics(advanced, comparison);
   if (advanced.children.length > 1) summary.append(advanced);
@@ -2741,6 +2765,7 @@ function updateComparisonSummary(summary, counts, tiers, titlesByState, itemKind
     renderComparisonSummary(counts, tiers, titlesByState, itemKind, currentBundlePurchases, comparison);
     return;
   }
+  const viewState = captureSummaryState(summary);
   summary.removeAttribute('aria-busy');
 
   // 1. Update counts headline
@@ -2793,90 +2818,27 @@ function updateComparisonSummary(summary, counts, tiers, titlesByState, itemKind
   }
 
   // 3. Update tier list
-  const tierList = summary.querySelector('ul');
-  if (tierList && (tiers.size > 1 || [...tiers.values()][0]?.price !== null)) {
-    const orderedTiers = [...tiers.values()].sort((left, right) => (left.price ?? Number.POSITIVE_INFINITY) - (right.price ?? Number.POSITIVE_INFINITY));
-    let cumulativeTotal = 0;
-    let cumulativeOwned = 0;
-    let cumulativeElsewhere = 0;
-    let cumulativePartial = 0;
-    let cumulativePossible = 0;
-    let cumulativeUnchecked = 0;
-    const tierRows = [];
-    for (const tier of orderedTiers) {
-      cumulativeTotal += tier.total;
-      cumulativeOwned += tier.owned;
-      cumulativeElsewhere += tier.elsewhere;
-      cumulativePartial += tier.partial;
-      cumulativePossible += tier.possible;
-      cumulativeUnchecked += tier.unchecked ?? 0;
-      const newItems = confirmedNewItemCount({ total: cumulativeTotal, owned: cumulativeOwned, elsewhere: cumulativeElsewhere, partial: cumulativePartial, possible: cumulativePossible, unchecked: cumulativeUnchecked });
-      const priceText = tier.price === null ? tier.label : `${tier.label}: `;
-      const perNew = tier.price !== null && newItems ? ` · $${(tier.price / newItems).toFixed(2)}/new` : '';
-      tierRows.push(`${priceText}${newItems} new / ${cumulativeTotal}${perNew}`);
-    }
-    const existingLis = tierList.querySelectorAll('li');
-    if (existingLis.length === tierRows.length) {
-      existingLis.forEach((li, idx) => { li.textContent = tierRows[idx]; });
-    } else {
-      tierList.replaceChildren(...tierRows.map(text => {
-        const li = document.createElement('li');
-        li.textContent = text;
-        return li;
-      }));
-    }
-  }
+  const tierList = summary.querySelector('.hcl-tier-summary');
+  if (tierList) renderTierSummary(tierList, tiers);
 
   // 4. Update title breakdown lists (preserving open state)
-  const openSections = new Set();
-  for (const detail of summary.querySelectorAll('.hcl-title-list')) {
-    if (detail.open && detail.dataset.section) openSections.add(detail.dataset.section);
-  }
   for (const detail of summary.querySelectorAll('.hcl-title-list')) {
     detail.remove();
   }
   const insertBeforeEl = summary.querySelector('.hcl-advanced') || summary.querySelector('.hcl-diagnostic-button');
   for (const state of ['owned', 'elsewhere', 'new', 'partial', 'possible', 'unchecked']) {
     if (!titlesByState[state]?.length) continue;
-    const detail = document.createElement('details');
-    detail.className = 'hcl-title-list';
-    detail.dataset.section = state;
-    if (openSections.has(state)) detail.open = true;
-    const heading = document.createElement('summary');
-    heading.textContent = `${state === 'owned' ? 'Owned' : state === 'elsewhere' ? 'Owned elsewhere' : state === 'new' ? 'New' : state === 'partial' ? 'Partial' : state === 'unchecked' ? 'Check incomplete' : 'Possible matches'} (${titlesByState[state].length})`;
-    detail.append(heading);
-    const list = document.createElement('ol');
-    for (const item of titlesByState[state].sort((left, right) => naturalTitleCompare(left.title, right.title))) {
-      const row = document.createElement('li');
-      row.textContent = `${displayTitle(item.title)}${item.purchaseCount > 1 ? ` — purchased ${item.purchaseCount} times` : ''}`;
-      const view = HumbleOwnership.presentation.row(item.offered || item, item.match || { state });
-      if (view.fraction) row.append(' — ' + view.fraction);
-      if (state === 'elsewhere' && view.providers.length) row.append(' — ' + view.providers.join(', '));
-      if (item.match && view.why) {
-        const explain = document.createElement('button');
-        explain.type = 'button';
-        explain.textContent = 'Why?';
-        explain.setAttribute('aria-label', 'Why ' + item.title);
-        explain.addEventListener('click', () => showMatchInspector(item.match));
-        row.append(' ', explain);
-      }
-      if (item.match) appendRelatedTitles(row, item.match);
-      if (item.offered && comparison) appendWishlistControl(row, item.offered, comparison);
-      list.append(row);
-    }
-    detail.append(list);
+    const detail = renderTitleSection(titlesByState[state], state, comparison);
     if (insertBeforeEl) insertBeforeEl.before(detail);
     else summary.append(detail);
   }
 
   // 5. Update advanced section (preserving open state)
   let advanced = summary.querySelector('.hcl-advanced');
-  const advancedWasOpen = advanced ? advanced.open : false;
   if (advanced) advanced.remove();
   advanced = document.createElement('details');
   advanced.className = 'hcl-advanced';
   advanced.dataset.section = 'advanced';
-  advanced.open = advancedWasOpen;
   const advancedHeading = document.createElement('summary');
   advancedHeading.textContent = 'Advanced';
   advanced.append(advancedHeading);
@@ -2890,6 +2852,8 @@ function updateComparisonSummary(summary, counts, tiers, titlesByState, itemKind
     if (diagnosticBtn) diagnosticBtn.before(advanced);
     else summary.append(advanced);
   }
+
+  restoreSummaryState(summary, viewState);
 
   if (comparison) {
     comparison.renderSummary = () => renderComparisonSummary(counts, tiers, titlesByState, itemKind, currentBundlePurchases, comparison);
@@ -4813,7 +4777,7 @@ function restoreSummaryState(panel, state) {
   if(!state)return;
   for(const node of panel.querySelectorAll('details'))node.open=state.open.includes(node.dataset.section||node.id||node.className||node.querySelector('summary')?.textContent);
   panel.scrollTop=state.scroll;
-  if(state.focus)[...panel.querySelectorAll('button,input,select')].find(node=>node.getAttribute('aria-label')===state.focus||node.id===state.focus)?.focus({preventScroll:true});
+  if(state.focus)[...panel.querySelectorAll('button,input,select,summary[id]')].find(node=>node.getAttribute('aria-label')===state.focus||node.id===state.focus)?.focus({preventScroll:true});
 }
 
 function appendPagedUnits(host, entries, renderRow, sectionKey) {
