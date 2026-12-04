@@ -11,15 +11,24 @@
     const tierTitles = () => [...tierHeading().parentElement.querySelectorAll('li')].map(row => row.textContent);
     check(!newSection().open && newSection().contains(tierHeading()) && tierHeading().textContent === '$15.00 tier (2)'
       && tierTitles().length === 2 && tierTitles()[0].startsWith('Dune, 2nd Edition') && tierTitles()[1].startsWith('Wishlist book'),'Preliminary tiers nest under one disclosure and list only titles first unlocked at that price');
+    check(panel().classList.contains('hcl-summary-minimized')&&panel().dataset.position==='top-left','local lookup uses the saved summary size and corner');
+    panel().querySelector('.hcl-summary-expand').click();
     newSection().open = true;
     tierHeading().parentElement.open = true;
+    const outerHeading = newSection().querySelector('summary');
+    outerHeading.focus();
+    check(document.activeElement === outerHeading, 'The outer disclosure is keyboard focusable before GL responds');
+    const pendingTiers = panel().querySelector('.hcl-tier-summary').textContent;
+    check(pendingTiers.includes('not owned locally') && !pendingTiers.includes('/new'), 'Pending tier totals use provisional language and omit cost');
     await wait(()=>panel()&&!panel().querySelector('.hcl-galactic-pending'));
+    check(document.activeElement === newSection().querySelector('summary'), 'The delayed GL response preserves focus on the outer New disclosure');
     check(newSection().open && tierHeading().parentElement.open && tierHeading().textContent === '$15.00 tier (1)'
       && tierTitles().length === 1 && tierTitles()[0].startsWith('Wishlist book')
       && panel().querySelector('.hcl-tier-summary').textContent.includes('2 new / 5 · $7.50/new · +1 here'),'The open New section and tier survive reclassification with updated counts and titles');
     check(!document.querySelector('.hcl-status-button[data-state="unchecked"]'),'a valid 4.5-second lookup completes instead of turning every unmatched title into Not checked');
     check(document.querySelectorAll('.hcl-status-button[data-state="partial"]').length===2&&document.querySelectorAll('.hcl-status-button[data-state="possible"]').length===1,'slow responses preserve Partial contents and Possible editions');
-    check(panel().classList.contains('hcl-summary-minimized')&&panel().dataset.position==='top-left','slow initial lookup preserves the saved summary size and corner');
+    check(!panel().classList.contains('hcl-summary-minimized')&&panel().dataset.position==='top-left','slow initial lookup preserves the expanded summary and saved corner');
+    panel().querySelector('.hcl-summary-minimize').click();
     const ready=panel();window.fixtureCentralDelayMs=0;window.fixtureCentralFailure=true;
     await chrome.storage.local.set({galacticLibraryExtensionId:'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'});
     await wait(()=>panel()!==ready&&!document.querySelector('#hcl-progress'));

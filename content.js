@@ -2584,12 +2584,16 @@ function renderTierSummary(tierList, tiers, isPending = false) {
   const rows = [];
   for (const tier of orderedTiers) {
     const added = confirmedNewItemCount(tier);
+    const row = document.createElement('li');
+    if (tier.price === null) {
+      row.textContent = `${tier.label}: ${added} ${status} / ${tier.total}`;
+      rows.push(row);
+      continue;
+    }
     cumulativeTotal += tier.total;
     cumulativeNew += added;
-    const perNew = !isPending && tier.price !== null && cumulativeNew ? ` · $${(tier.price / cumulativeNew).toFixed(2)}/new` : '';
-    const addedLabel = tier.price === null ? '' : ` · +${added} here`;
-    const row = document.createElement('li');
-    row.textContent = `${tier.label}: ${cumulativeNew} ${status} / ${cumulativeTotal}${perNew}${addedLabel}`;
+    const perNew = !isPending && cumulativeNew ? ` · $${(tier.price / cumulativeNew).toFixed(2)}/new` : '';
+    row.textContent = `${tier.label}: ${cumulativeNew} ${status} / ${cumulativeTotal}${perNew} · +${added} here`;
     rows.push(row);
   }
   tierList.replaceChildren(...rows);
@@ -2600,6 +2604,7 @@ function renderTitleSection(items, state, comparison, isPending = false) {
   detail.className = 'hcl-title-list';
   detail.dataset.section = state;
   const heading = document.createElement('summary');
+  if (state === 'new') heading.id = 'hcl-summary-new';
   const stateLabel = state === 'owned' ? 'Owned' : state === 'elsewhere' ? 'Owned elsewhere' : state === 'new' ? (isPending ? 'Not owned locally' : 'New') : state === 'partial' ? 'Partial' : state === 'unchecked' ? 'Check incomplete' : 'Possible matches';
   heading.textContent = `${stateLabel} (${items.length})`;
   detail.append(heading);

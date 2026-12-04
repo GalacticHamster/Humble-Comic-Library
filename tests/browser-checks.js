@@ -56,6 +56,21 @@
     check(!upperTitles.checkVisibility(), 'Collapsing New hides the expanded tier list');
     newHeading.click();
     check(upperTitles.checkVisibility(), 'Reopening New restores the expanded tier list');
+    const tierSummaryFixture = document.createElement('ul');
+    const mixedTiers = new Map([
+      ['unresolved', { price: null, label: 'Unresolved tier', total: 3, partial: 1, unchecked: 1 }],
+      ['upper', { price: 15, label: '$15.00 tier', total: 3, elsewhere: 1 }],
+      ['lower', { price: 5, label: '$5.00 tier', total: 3, owned: 1, possible: 1 }]
+    ]);
+    const tierLines = () => [...tierSummaryFixture.children].map(row => row.textContent).join('\n');
+    renderTierSummary(tierSummaryFixture, mixedTiers);
+    check(tierLines() === ['$5.00 tier: 1 new / 3 · $5.00/new · +1 here',
+      '$15.00 tier: 3 new / 6 · $5.00/new · +2 here', 'Unresolved tier: 1 new / 3'].join('\n'),
+    'Known tiers count all earlier confirmed New titles while the unresolved group counts only its own items');
+    renderTierSummary(tierSummaryFixture, mixedTiers, true);
+    check(tierLines() === ['$5.00 tier: 1 not owned locally / 3 · +1 here',
+      '$15.00 tier: 3 not owned locally / 6 · +2 here', 'Unresolved tier: 1 not owned locally / 3'].join('\n'),
+    'Pending known and unresolved tier rows suppress price guidance and keep their separate counts');
     const layoutSample = renderTitleRows([
       { title: 'A short title', offered: { title: 'A short title', kind: 'book' } },
       { title: 'Building a complete Python web application with Streamlit', offered: { title: 'Building a complete Python web application with Streamlit', kind: 'book' } }
