@@ -13,7 +13,7 @@
   };
   const number = n => Number(n ?? 0).toLocaleString(), plural = (n, one, many = one + 's') => `${number(n)} ${n === 1 ? one : many}`;
   const BLOCKED = {
-    'provider-unavailable': 'Waiting for a Humble tab. Open your Humble Library (reload it if it was already open before downloads were allowed); downloads continue automatically.',
+    'provider-unavailable': 'Waiting for a Humble tab. Open your Humble Library in a tab; downloads continue automatically.',
     signin: 'Humble asked you to sign in, so downloads paused. Sign in on humblebundle.com, then select Resume all. Queued downloads were kept.',
     account: 'The Humble account signed in now is not your saved account, so nothing was downloaded for it. Sign in to the saved account, then select Resume all.',
     incompatible: 'Humble’s Library page changed in a way this version cannot use, so downloads paused. Queued downloads were kept; an extension update may be needed.',
@@ -34,7 +34,7 @@
     try { status = await request('state'); } catch (error) { $('dl-permission').textContent = error.message; return; }
     $('dl-permission').textContent = status.permission ? 'Downloads are allowed for this extension.' : 'Downloads are off. Allow downloads to use this page; your browser will ask for permission to manage downloads.';
     $('dl-enable').hidden = status.permission && status.experimental; $('dl-disable').hidden = !status.permission;
-    $('dl-provider').textContent = status.providerTabs ? 'A Humble tab is available for reading download details.' : 'Open your Humble Library in a tab and keep it open while downloads run. A tab opened before downloads were allowed needs a reload.';
+    $('dl-provider').textContent = status.providerTabs ? 'A Humble tab is available for reading download details.' : 'Open your Humble Library in a tab and keep it open while downloads run.';
     renderQueue();
   }
   function renderQueue() {
@@ -135,7 +135,7 @@
     // The permission request must stay inside the click.
     const granted = await chrome.permissions.request({ permissions: ['downloads'] }).catch(() => false);
     if (granted) await chrome.storage.local.set({ hclDownloadsExperimental: true });
-    $('dl-permission').textContent = granted ? 'Downloads are allowed. Reload any open Humble tab.' : 'Permission was not granted; nothing changed.';
+    $('dl-permission').textContent = granted ? 'Downloads are allowed.' : 'Permission was not granted; nothing changed.';
     refresh();
   });
   $('dl-disable').addEventListener('click', async () => {
@@ -143,6 +143,14 @@
     await chrome.permissions.remove({ permissions: ['downloads'] }).catch(() => false);
     refresh();
   });
+  async function saveReport() {
+    $('dl-report-status').textContent = 'Preparing the report…';
+    const { report, fileName } = await request('diagnostics');
+    const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }));
+    try { await chrome.downloads.download({ url, filename: fileName, conflictAction: 'uniquify', saveAs: false }); $('dl-report-status').textContent = 'Report saved to your download folder.'; }
+    finally { setTimeout(() => URL.revokeObjectURL(url), 60000); }
+  }
+  $('dl-report').addEventListener('click', () => saveReport().catch(error => { $('dl-report-status').textContent = error.message; }));
   $('dl-open-humble').addEventListener('click', () => chrome.tabs.create({ url: 'https://www.humblebundle.com/home/library' }));
   $('dl-search').addEventListener('input', renderPurchases);
   $('dl-load').addEventListener('click', () => loadDetails().catch(error => { $('dl-load-status').textContent = error.message; }));

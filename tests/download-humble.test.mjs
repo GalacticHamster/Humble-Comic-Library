@@ -197,6 +197,28 @@ test('the Humble tab bridge is off unless enabled and answers only this extensio
   const meta = await ask({type: H.MESSAGE, op: 'metadata', purchaseId: 'purchase-1', scope: SCOPE}, {id: 'ext'});
   assert.equal(meta.ok, true); assert.equal(meta.detail.items.length, 2); assert(!JSON.stringify(meta).includes('SYNTHETIC_SECRET'));
 });
+test('a Humble tab open before downloads were turned on starts answering when they are, and stops when they are turned off', async () => {
+  const listeners = [], sent = [], watchers = [], local = load(FILES);
+  let enabled = false;
+  const runtime = {id: 'ext', onMessage: {addListener: fn => listeners.push(fn)}, sendMessage: async m => { sent.push(m); }};
+  const settle = () => new Promise(r => setTimeout(r, 5));
+  local.HumbleDownloads.installBridge({runtime, storage: {get: async () => ({hclDownloadsExperimental: enabled})}, changes: {addListener: fn => watchers.push(fn)}, fetcher: provider().fetcher});
+  await settle();
+  assert.equal(listeners.length, 0); assert.equal(watchers.length, 1);
+  const flip = value => { enabled = value; for (const w of watchers) w({hclDownloadsExperimental: {newValue: value}}, 'local'); };
+  watchers[0]({hclDownloadsExperimental: {newValue: true}}, 'sync'); await settle();
+  assert.equal(listeners.length, 0, 'only the local storage area counts');
+  flip(true); await settle();
+  assert.equal(listeners.length, 1); assert.equal(sent.at(-1).type, H.READY);
+  const ask = message => new Promise(resolve => { if (!listeners[0](message, {id: 'ext'}, resolve)) resolve('ignored'); });
+  const message = {type: H.MESSAGE, op: 'metadata', purchaseId: 'purchase-1', scope: SCOPE};
+  assert.equal((await ask(message)).ok, true);
+  flip(false); await settle();
+  assert.equal(await ask(message), 'ignored', 'turned off: the tab no longer answers');
+  flip(true); await settle();
+  assert.equal(listeners.length, 1, 'turning on again reuses the same bridge');
+  assert.equal((await ask(message)).ok, true);
+});
 test('the background provider re-checks account and entitlement before asking a Humble tab', async () => {
   const sent = [], area = {get: async () => copy(savedState())}, remote = {send: async m => { sent.push(copy(m)); return {ok: true, url: 'https://dl.humble.com/x'}; }};
   const p = H.backgroundProvider({area, remote});

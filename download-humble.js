@@ -153,6 +153,106 @@
     return { purchaseId: purchase.purchaseId, purchaseTitle: purchase.title ?? detail.purchaseTitle, observedAt, accountId, items, files, redeemElsewhere: purchase.otherEntitlements, unparsed };
   }
 
+  // ------------------------------------------------------------ compatibility report
+  // Structural summaries of Humble's responses, for diagnosing provider changes. They record field
+  // names, value kinds, counts and download hosts only: never identifiers, titles, file names, links,
+  // keys, checksums or account data.
+  const FIELD = /^[A-Za-z_$][A-Za-z0-9_$]{0,40}$/u;
+  const kindOf = v => v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v;
+  const fieldsOf = (v, into = new Set()) => { if (object(v)) for (const k of Object.keys(v).slice(0, 200)) into.add(FIELD.test(k) ? k : '(other)'); return into; };
+  const tally = (map, k) => map.set(k, (map.get(k) ?? 0) + 1);
+  const counts = m => Object.fromEntries([...m].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).slice(0, 60));
+  const sorted = s => [...s].sort();
+  // Short provider vocabulary (platforms, gift states, error codes); anything else is summarized.
+  const token = v => typeof v === 'string' ? /^[A-Za-z0-9 ._+-]{1,24}$/u.test(v) ? v : '(other text)' : kindOf(v);
+  // A file label is reported only when it names a format or a supplement; other labels may be titles.
+  const labelToken = v => typeof v !== 'string' ? kindOf(v) : NAMED.test(v) && v.length <= 24 && /^[A-Za-z0-9 ()+.-]+$/u.test(v) ? v.trim() : supplemental(v) ? '(supplement label)' : '(other label)';
+  function linkFeatures(w, into) {
+    const kind = typeof w !== 'string' ? kindOf(w) : /^https:\/\//iu.test(w) ? 'absolute-https' : /^[a-z][a-z0-9+.-]*:/iu.test(w) ? 'absolute-other'
+      : w.startsWith('/') ? 'root-relative' : relativeLink(w) ? 'relative' : 'relative-refused';
+    tally(into.kinds, kind);
+    if (typeof w !== 'string') return;
+    if (w.includes('%')) tally(into.features, 'percent-encoded');
+    if (/\s/u.test(w)) tally(into.features, 'whitespace');
+    if (/[^\x20-\x7e]/u.test(w)) tally(into.features, 'non-ascii');
+    if (w.includes('?')) tally(into.features, 'query');
+    if (encodeLink(w) !== w) tally(into.features, 'changes-when-encoded');
+    tally(into.features, 'segments-' + Math.min(w.split('/').length, 5));
+    tally(into.extensions, (/\.([A-Za-z0-9]{1,8})$/u.exec(w.split(/[?#]/u)[0].split('/').at(-1) ?? '')?.[1] ?? '(none)').toLowerCase());
+  }
+  function detailShape(f, purchaseId) {
+    const t = f.resolve, s = { components: 0 }, itemFields = new Set(), groupFields = new Set(), structFields = new Set(), urlFields = new Set();
+    const types = new Map(), access = new Map(), platforms = new Map(), downloadKeys = new Map(), labels = new Map(), sizes = new Map(), checksums = new Map();
+    const links = { kinds: new Map(), features: new Map(), extensions: new Map() };
+    try {
+      s.principalPresent = typeof E().principal(f) === 'string';
+      const cs = f.components.filter(c => c.name === 'ProductKeysDownloads'); s.components = cs.length;
+      if (cs.length !== 1) return s;
+      const props = cs[0].props; s.propsFields = sorted(fieldsOf(props));
+      s.purchaseIdMatches = t(props?.productEntitlementId) === purchaseId;
+      const parent = t(props?.userLibraryItem); s.parentFields = sorted(fieldsOf(parent)); s.parentUserIdKind = kindOf(t(parent?.userId));
+      const ent = t(parent?.entitlements); s.entitlementFields = sorted(fieldsOf(ent));
+      const list = t(ent?.downloads), keys = t(ent?.keys); s.downloadsKind = kindOf(list); s.keyEntitlements = Array.isArray(keys) ? keys.length : kindOf(keys);
+      s.items = Array.isArray(list) ? list.length : 0;
+      for (const raw of Array.isArray(list) ? list.slice(0, 500) : []) {
+        const c = t(raw); fieldsOf(c, itemFields); tally(types, token(t(c?.type)));
+        if (t(c?.revoked) === true) tally(access, 'revoked');
+        if (t(c?.temporaryAccess) === true) tally(access, 'temporary-access');
+        if (c && 'giftStatus' in c) tally(access, 'gift-' + token(t(c.giftStatus)));
+        const groups = t(c?.downloads);
+        for (const g of Array.isArray(groups) ? groups.slice(0, 100).map(t) : []) {
+          fieldsOf(g, groupFields); tally(platforms, token(t(g?.platform)));
+          const k = t(g?.key); tally(downloadKeys, typeof k === 'string' ? /^[A-Za-z0-9_.-]{1,64}$/u.test(k) ? 'accepted' : 'refused' : kindOf(k));
+          const structs = t(g?.downloadStruct ?? g?.download_struct);
+          for (const st of Array.isArray(structs) ? structs.slice(0, 200).map(t) : []) {
+            fieldsOf(st, structFields); const url = t(st?.url); fieldsOf(url, urlFields);
+            linkFeatures(object(url) ? t(url.web) : undefined, links);
+            tally(labels, labelToken(t(st?.name)));
+            const size = t(st?.fileSize ?? st?.file_size); tally(sizes, Number.isSafeInteger(size) ? size > 0 ? 'positive-integer' : 'zero-or-negative' : kindOf(size));
+            for (const h of ['md5', 'sha1']) tally(checksums, h + '-' + (typeof t(st?.[h]) === 'string' && t(st[h]) ? 'present' : 'absent'));
+          }
+        }
+      }
+    } catch { s.error = 'unreadable'; }
+    return Object.assign(s, { itemFields: sorted(itemFields), types: counts(types), access: counts(access), groupFields: sorted(groupFields), platforms: counts(platforms), downloadKeys: counts(downloadKeys),
+      structFields: sorted(structFields), urlFields: sorted(urlFields), linkKinds: counts(links.kinds), linkFeatures: counts(links.features), extensions: counts(links.extensions), labels: counts(labels), sizes: counts(sizes), checksums: counts(checksums) });
+  }
+  function signShape(f, file) {
+    const t = f.resolve, s = { models: f.models.size, results: 0 };
+    try {
+      const results = [...f.models.values()].map(v => { try { return t(v); } catch { return null; } }).filter(v => object(v) && typeof v.ok === 'boolean');
+      s.results = results.length;
+      const r = results[0]; if (!r) return s;
+      s.ok = r.ok; s.resultFields = sorted(fieldsOf(r));
+      if (!r.ok) { s.code = token(t(r.code)); s.retryable = kindOf(t(r.retryable)); return s; }
+      const data = t(r.data), signed = t(data?.signedUrls); s.dataFields = sorted(fieldsOf(data)); s.signedUrlsKind = kindOf(signed);
+      if (!object(signed)) return s;
+      const enc = encodeLink(file.link), match = new Map(), keys = new Map(), hosts = new Map(), params = new Set(), named = new Map();
+      s.subproducts = Object.keys(signed).length; s.links = 0;
+      for (const byKey of Object.values(signed).slice(0, 500)) {
+        const k = t(byKey); if (!object(k)) { tally(keys, '(not an object)'); continue; }
+        for (const [dk, byLink] of Object.entries(k).slice(0, 500)) {
+          tally(keys, file.downloadKey ? dk === file.downloadKey ? 'matches-file-key' : 'other-key' : 'file-has-no-key');
+          const l = t(byLink); if (!object(l)) continue;
+          for (const [rel, value] of Object.entries(l).slice(0, 2000)) {
+            s.links++;
+            const m = rel === enc && rel === file.link ? 'encoded-equals-raw' : rel === enc ? 'encoded' : rel === file.link ? 'raw' : safeDecode(rel) === file.link ? 'decodes-to-link' : 'other-file';
+            tally(match, m);
+            if (m === 'other-file') continue;
+            try {
+              const u = new URL(t(value));
+              tally(hosts, u.protocol + '//' + u.hostname + (u.port ? ':' + u.port : '')); tally(named, safeDecode(u.pathname.split('/').at(-1)) === safeDecode(file.link.split('/').at(-1)) ? 'path-ends-with-file-name' : 'other-path');
+              for (const p of u.searchParams.keys()) params.add(FIELD.test(p) ? p : '(other)');
+              s.allowedHost = allowUrl(u);
+            } catch { tally(hosts, '(unparsable)'); }
+          }
+        }
+      }
+      Object.assign(s, { linkMatch: counts(match), downloadKeys: counts(keys), hosts: counts(hosts), urlPath: counts(named), queryParameterNames: sorted(params) });
+    } catch { s.error = 'unreadable'; }
+    return s;
+  }
+
   // ------------------------------------------------------------ provider requests (content script)
   // Script chunk paths named by the page's own module references, read as text only and never run.
   function chunkPaths(f, first) {
@@ -212,28 +312,41 @@
   function createSource({ fetcher = global.fetch.bind(global), spacingMs = 1000, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
     let last = -Infinity, action = null, gate = Promise.resolve();
     const details = new Map();
+    // Recent structural summaries for the compatibility report; kept in this tab's memory only.
+    const trace = { details: [], discovery: [], signing: [] };
+    const remember = (list, entry) => { list.push({ at: new Date(now()).toISOString(), ...entry }); if (list.length > 10) list.shift(); };
     // One request at a time, spaced like the Library sync.
     const paced = (path, init) => { const run = gate.then(async () => { const d = last + spacingMs - now(); if (d > 0) await sleep(d); last = now(); return fetcher(path, init); }); gate = run.catch(() => {}); return run; };
     async function detail(purchaseId, scope, maxAgeMs) {
       const cached = details.get(purchaseId);
       if (cached && now() - cached.at <= maxAgeMs && sameScope(cached.scope, scope)) return cached;
-      const f = await E().read(paced, '/home/library/' + encodeURIComponent(purchaseId));
-      const value = { f, parsed: parseDetail(f, { purchaseId, ...scope }), at: now(), scope: { principalId: scope.principalId, userId: scope.userId } };
+      let f;
+      try { f = await E().read(paced, '/home/library/' + encodeURIComponent(purchaseId)); }
+      catch (error) { remember(trace.details, { outcome: errorCode(error), status: Number.isInteger(error?.status) ? error.status : null }); throw error; }
+      const shape = detailShape(f, purchaseId);
+      let parsed;
+      try { parsed = parseDetail(f, { purchaseId, ...scope }); }
+      catch (error) { remember(trace.details, { outcome: errorCode(error), shape }); throw error; }
+      const statuses = new Map(); for (const i of parsed.items) tally(statuses, i.status);
+      remember(trace.details, { outcome: 'parsed', itemStatuses: counts(statuses), problems: counts(parsed.items.flatMap(i => i.problems).reduce((m, x) => tally(m, x) && m, new Map())), shape });
+      const value = { f, parsed, at: now(), scope: { principalId: scope.principalId, userId: scope.userId } };
       details.delete(purchaseId); details.set(purchaseId, value);
       if (details.size > 30) details.delete(details.keys().next().value);
       return value;
     }
     async function discover(f) {
       const pkd = f.components.find(c => c.name === 'ProductKeysDownloads');
-      const found = new Set();
-      for (const path of chunkPaths(f, pkd?.module).slice(0, 24)) {
-        let r; try { r = await paced(path, { credentials: 'omit', signal: AbortSignal.timeout(12000) }); } catch { continue; }
-        if (!r.ok) continue;
+      const found = new Set(), paths = chunkPaths(f, pkd?.module), entry = { chunkPaths: paths.length, fetched: 0, unreadable: 0, foundInChunk: null };
+      for (const [index, path] of paths.slice(0, 24).entries()) {
+        let r; try { r = await paced(path, { credentials: 'omit', signal: AbortSignal.timeout(12000) }); } catch { entry.unreadable++; continue; }
+        entry.fetched++;
+        if (!r.ok) { entry.unreadable++; continue; }
         const source = await r.text();
         if (source.length > 4000000) continue;
         for (const a of actionIn(source)) found.add(a);
-        if (found.size) break;
+        if (found.size) { entry.foundInChunk = index + 1; break; }
       }
+      remember(trace.discovery, { ...entry, candidates: found.size, identifierLength: found.size === 1 ? [...found][0].length : null, changed: found.size === 1 && action !== null && !found.has(action) });
       if (found.size !== 1) throw fail('incompatible', 'Could not identify the Library download action.');
       return [...found][0];
     }
@@ -241,6 +354,7 @@
       try {
         return await E().read(paced, '/home/library/' + encodeURIComponent(purchaseId), { method: 'POST', headers: { 'Next-Action': action, 'Content-Type': 'text/plain;charset=UTF-8' }, body: JSON.stringify([[itemId]]) });
       } catch (error) {
+        remember(trace.signing, { outcome: error.status === 404 || error.unexpected ? 'stale-action' : errorCode(error), status: Number.isInteger(error?.status) ? error.status : null, unexpectedType: error?.unexpected === true });
         if (error.status === 404 || error.unexpected) throw fail('stale');
         throw error;
       }
@@ -258,7 +372,9 @@
           if (file.length !== 1) throw fail('file-missing', 'Humble no longer lists this file.');
           try {
             action ??= await discover(d.f);
-            return signedLink(await post(ref.purchaseId, ref.itemId), file[0]);
+            const reply = await post(ref.purchaseId, ref.itemId), shape = signShape(reply, file[0]);
+            try { const url = signedLink(reply, file[0]); remember(trace.signing, { outcome: 'signed', shape }); return url; }
+            catch (error) { remember(trace.signing, { outcome: errorCode(error), shape }); throw error; }
           } catch (error) {
             // A changed page build retires the action: look again once from a fresh page.
             if (error.code !== 'stale' || round) throw error.code === 'stale' ? fail('incompatible', 'Humble’s signing response changed.') : error;
@@ -267,7 +383,8 @@
         }
         throw fail('incompatible');
       },
-      get action() { return action; }
+      get action() { return action; },
+      report: () => JSON.parse(JSON.stringify({ actionKnown: action !== null, ...trace }))
     };
   }
   function errorCode(error) {
@@ -280,18 +397,30 @@
   }
 
   // ------------------------------------------------------------ content-script bridge
-  let bridge = null;
-  function installBridge({ runtime = global.chrome?.runtime, storage = global.chrome?.storage?.local, fetcher } = {}) {
-    if (bridge || !runtime?.onMessage || !storage) return;
+  let bridge = null, watching = false, enabled = false;
+  function installBridge({ runtime = global.chrome?.runtime, storage = global.chrome?.storage?.local, changes = global.chrome?.storage?.onChanged, fetcher } = {}) {
+    if (!runtime?.onMessage || !storage) return;
+    // A tab that was open before downloads were turned on starts answering as soon as they are,
+    // and stops answering when they are turned off, without a reload.
+    if (!watching && changes?.addListener) {
+      watching = true;
+      changes.addListener((change, areaName) => {
+        if (areaName !== 'local' || !change.hclDownloadsExperimental) return;
+        enabled = change.hclDownloadsExperimental.newValue === true;
+        if (enabled && !bridge) installBridge({ runtime, storage, changes, fetcher });
+      });
+    }
+    if (bridge) return;
     bridge = 'pending';
     storage.get({ hclDownloadsExperimental: false }).then(v => {
       if (v.hclDownloadsExperimental !== true) { bridge = null; return; }
       const source = createSource(fetcher ? { fetcher } : {});
-      bridge = source;
+      bridge = source; enabled = true;
       runtime.onMessage.addListener((message, sender, respond) => {
-        if (message?.type !== MESSAGE) return false;
+        if (message?.type !== MESSAGE || !enabled) return false;
         // Only this extension's background may ask; pages and other extensions cannot.
         if (sender?.id !== runtime.id || sender.tab) return false;
+        if (message.op === 'diagnostics') { respond({ ok: true, report: source.report() }); return false; }
         const scope = object(message.scope) ? { principalId: message.scope.principalId, userId: message.scope.userId } : null;
         if (!scope || typeof scope.principalId !== 'string' || typeof scope.userId !== 'string') { respond({ ok: false, code: 'invalid' }); return false; }
         const work = message.op === 'metadata' && key(message.purchaseId) ? source.metadata({ purchaseId: message.purchaseId, scope }).then(detail => ({ ok: true, detail }))
@@ -344,5 +473,5 @@
   }
 
   global.HumbleDownloads = Object.freeze({ PROVIDER, ROOT, MESSAGE, READY, STATE_KEYS, allowUrl, inventory, parseDetail, admit, formatOf, supplemental, encodeLink, relativeLink,
-    actionIn, chunkPaths, signedLink, createSource, installBridge, createRemote, backgroundProvider, errorCode, sameScope });
+    actionIn, chunkPaths, signedLink, detailShape, signShape, createSource, installBridge, createRemote, backgroundProvider, errorCode, sameScope });
 })(globalThis);

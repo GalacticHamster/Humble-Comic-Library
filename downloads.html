@@ -20,7 +20,9 @@
         <div class="actions"><button id="dl-enable" type="button">Allow downloads</button><button id="dl-disable" type="button" hidden>Turn off downloads</button></div>
         <p id="dl-provider" role="status"></p>
         <div class="actions"><button id="dl-open-humble" type="button">Open Humble Library</button></div>
-        <details class="settings-help"><summary>How downloads work</summary><p>The extension asks your open Humble Library tab for a short-lived link to one file at a time, using your existing Humble sign-in, and hands the link to your browser's own download manager. It never reads your Humble password, cookies or keys, and download links are not saved. Files go into a <em>Humble Library</em> folder inside your browser's download folder; existing files are never overwritten. Purchases and ownership records are not changed.</p></details>
+        <div class="actions"><button id="dl-report" type="button">Save compatibility report</button></div>
+        <p id="dl-report-status" role="status"></p>
+        <details class="settings-help"><summary>How downloads work</summary><p>The extension asks your open Humble Library tab for a short-lived link to one file at a time, using your existing Humble sign-in, and hands the link to your browser's own download manager. It never reads your Humble password, cookies or keys, and download links are not saved. Files go into a <em>Humble Library</em> folder inside your browser's download folder; existing files are never overwritten. Purchases and ownership records are not changed.</p><p>A compatibility report describes how Humble's download pages and links are structured (field names, counts, formats, sizes and download hosts) to help diagnose problems. It contains no titles, file names, account details, keys or links, and is saved only to your download folder.</p></details>
       </section>
       <section aria-labelledby="dl-plan-heading">
         <h2 id="dl-plan-heading">Choose purchases</h2>

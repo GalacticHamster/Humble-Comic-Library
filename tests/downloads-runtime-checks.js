@@ -56,6 +56,17 @@ async function installedDownloadChecks(phase, config) {
     checks.push('files signed by the Humble tab downloaded natively and were recorded');
     const stored = JSON.stringify(await chrome.storage.local.get(null));
     check(!stored.includes('SYNTHETIC_SECRET') && !stored.includes('127.0.0.1'), 'no links stored'); checks.push('no signed links are stored');
+    // The compatibility report describes the page and signing structure without any identifier,
+    // title, file name or link.
+    const { report } = await request('diagnostics'), text = JSON.stringify(report);
+    for (const secret of ['purchase-1', 'item-1', 'item-2', 'principal-A', 'hub-A', 'Synthetic', 'prose', 'comic vol', 'SYNTHETIC_SECRET', 'token=', '/files/', ACCOUNT])
+      check(!text.includes(secret), 'the report leaks ' + secret + ': ' + text);
+    const detail = report.provider.details.at(-1), signing = report.provider.signing.filter(e => e.outcome === 'signed');
+    check(detail.outcome === 'parsed' && detail.shape.components === 1 && detail.shape.purchaseIdMatches === true && detail.shape.items === 2 && detail.shape.linkKinds.relative === 4 && detail.shape.labels.EPUB === 1, 'detail shape: ' + JSON.stringify(detail));
+    check(signing.length === 3 && signing.every(e => e.shape.ok === true && e.shape.linkMatch && e.shape.queryParameterNames.includes('token') && Object.keys(e.shape.hosts).length === 1), 'signing shape: ' + JSON.stringify(signing));
+    check(report.provider.discovery.at(-1).candidates === 1 && report.provider.discovery.at(-1).foundInChunk >= 1, 'discovery: ' + JSON.stringify(report.provider.discovery));
+    check(report.storage.local.keysWithLinks.length === 0 && report.history.length === 3 && report.history.every(h => h.sizeCheck === 'matches-expected'), 'report storage and history: ' + JSON.stringify([report.storage, report.history]));
+    checks.push('the compatibility report describes page, discovery and signing structure without identifiers, titles or links');
     const s = await request('state');
     return { checks, targets: s.items.filter(i => i.state === 'completed').map(i => i.target) };
   }

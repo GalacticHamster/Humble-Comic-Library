@@ -98,6 +98,40 @@
       return engine.command(action, ids ?? []);
     },
     async presence({ fileKeys }) { return engine.presence(Array.isArray(fileKeys) ? fileKeys.filter(k => typeof k === 'string') : []); },
+    // A compatibility report for diagnosing Humble changes: response structure, counts, download
+    // hosts and outcomes only. It never contains titles, file names, identifiers, links or keys.
+    async diagnostics() {
+      const tab = await remote.send({ type: H.MESSAGE, op: 'diagnostics' }), provider = tab?.ok ? tab.report : { unavailable: tab?.code ?? 'provider-unavailable' };
+      const tally = (o, k) => { o[k] = (o[k] ?? 0) + 1; return o; };
+      const inv = H.inventory(await state()), saved = await metadata.load(), status = await engine.status(), history = await engine.history();
+      const records = [...saved.values()].filter(r => r.accountId === inv.accountId).map(r => ({
+        observedAt: r.observedAt, items: r.items.length, resolutions: r.items.reduce((o, i) => tally(o, i.resolution), {}), problems: r.items.flatMap(i => i.problems).reduce(tally, {}),
+        files: r.files.length, formats: r.files.reduce((o, f) => tally(o, f.contentType + ':' + f.format), {}), supplemental: r.files.filter(f => f.supplemental).length,
+        withSize: r.files.filter(f => f.expectedSize !== null).length, withChecksum: r.files.filter(f => f.checksums.md5 || f.checksums.sha1).length, redeemElsewhere: r.redeemElsewhere, unparsed: r.unparsed }));
+      // Extension storage must never hold a download link: count, by key name only, any stored value
+      // naming a host the provider signed links for, and any download record holding a web address.
+      const hosts = new Set(['https://dl.humble.com', ...(provider.signing ?? [])].flatMap(e => Object.keys(e.shape?.hosts ?? {})).filter(h => /^https?:\/\/[a-z0-9.-]+(?::\d+)?$/iu.test(h)));
+      const scan = async storageArea => {
+        const all = storageArea ? await storageArea.get(null).catch(() => ({})) : {}, found = [];
+        for (const [k, v] of Object.entries(all)) {
+          const text = JSON.stringify(v) ?? '';
+          if ([...hosts].some(h => text.includes(h.replace(/^https?:\/\//u, ''))) || /^(?:dlq|dlh|dlm|dlqMeta):/u.test(k) && /[a-z][a-z0-9+.-]*:\/\//iu.test(text)) found.push(/^[A-Za-z0-9:_-]{1,60}$/u.test(k) ? k : '(other key)');
+        }
+        return { keys: Object.keys(all).length, keysWithLinks: found.sort() };
+      };
+      return {
+        report: {
+          kind: 'humble-download-compatibility-report', version: 1, createdAt: new Date().toISOString(), browser: navigator.userAgent.match(/(Firefox|Chrome)\/[\d.]+/u)?.[0] ?? 'unknown',
+          permission: Boolean(chrome.downloads), providerTabs: await remote.count(), accountBound: Boolean(inv.scope), savedPurchases: inv.purchases.length,
+          provider, details: records,
+          queue: { paused: status.paused, blocked: status.blocked?.reason ?? null, counts: status.counts,
+            items: status.items.map(i => ({ state: i.state, error: i.error, format: i.format, expectedSize: i.expectedSize, bytes: i.bytes, attempts: i.attempts })) },
+          history: [...history.values()].filter(r => r.accountId === inv.accountId).map(r => ({ evidence: r.evidence, sizeCheck: r.sizeCheck, bytes: r.bytes, expectedSize: r.expectedSize, checksumVerified: r.checksumVerified, renamedByBrowser: r.renamedByBrowser, completedAt: r.completedAt })),
+          storage: { signingHostsChecked: [...hosts], local: await scan(area), session: await scan(chrome.storage.session) }
+        },
+        fileName: H.ROOT + '/compatibility-report-' + new Date().toISOString().replace(/[:.]/gu, '-') + '.json'
+      };
+    },
     async history() {
       const accountId = (await area.get({ humbleAccountId: null })).humbleAccountId, all = await engine.history();
       // Without the provider's file references or any browser file path.
