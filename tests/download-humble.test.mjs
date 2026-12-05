@@ -1,0 +1,220 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {load, copy, ACCOUNT, OTHER} from './download-fixture.mjs';
+
+const FILES = ['library-entitlements.js', 'download-core.js', 'download-humble.js'];
+const ctx = load(FILES), H = ctx.HumbleDownloads, E = ctx.HumbleLibraryEntitlements;
+const SCOPE = {principalId: 'principal-A', userId: 'hub-A'};
+const ACTION = 'a1'.repeat(20), NEXT_ACTION = 'c3'.repeat(20);
+
+// ------------------------------------------------------------ synthetic provider pages
+const file = (name, web, size = 1000, md5 = null) => ({id: 'f-' + web, name, url: {web}, fileSize: size, md5, sha1: null});
+const item = (id, title, files, extra = {}) => ({id, title, type: 'download_drm_free', giftStatus: 'unassigned', revoked: null, temporaryAccess: null,
+  downloads: [{id: 'dl-' + id, platform: extra.platform ?? 'ebook', ...(extra.key ? {key: extra.key} : {}), downloadStruct: files}], ...extra.fields});
+const key = (id, title) => ({id, title, type: 'steam', redemptionData: {keyFormatted: 'SYNTHETIC_KEY_SECRET'}});
+function detailPage({purchaseId = 'purchase-1', principal = 'principal-A', items, keys = [key('k1', 'Game')], chunks = ['static/chunks/app-shell.js', 'static/chunks/product-downloads.js'], parent = {}}) {
+  const modules = [`1:I${JSON.stringify(['1', chunks, 'ProductKeysDownloads'])}`, `2:I${JSON.stringify(['2', [], 'AuthProvider'])}`];
+  const models = [['$', '$L2', null, {user: {id: principal}}], ['$', '$L1', null, {productEntitlementId: purchaseId, userLibraryItem: {id: 'detail', title: 'Synthetic Book Bundle', userId: 'hub-A', entitlements: {downloads: items, keys}, ...parent}}]];
+  return modules.join('\n') + '\n0:' + JSON.stringify(models) + '\n';
+}
+const chunk = id => `self.x=1;(0,r.createServerReference)("${'b2'.repeat(20)}",r.callServer,void 0,r.findSourceMapURL,"revealKey");` +
+  (id ? `let s=(0,r.createServerReference)("${id}",r.callServer,void 0,r.findSourceMapURL,"getSignedUrlsForEntitlements");` : '');
+const signed = (map) => `0:{"a":"$@1","f":"","b":"build"}\n1:${JSON.stringify({ok: true, data: {signedUrls: map}})}\n`;
+const response = (body, {status = 200, type = 'text/x-component', headers = {}} = {}) => ({ok: status >= 200 && status < 300, status, type: 'basic', redirected: false, url: '',
+  headers: {get: k => ({'content-type': type, ...headers})[k.toLowerCase()] ?? null}, text: async () => body});
+
+const BOOK = [item('item-1', 'Synthetic Prose', [file('EPUB', 'synthetic prose.epub', 500, 'a'.repeat(32)), file('PDF', 'synthetic prose (print).pdf', 900)]),
+  item('item-2', 'Synthetic Audio', [file('MP3', 'synthetic_audio_mp3.zip', 9000), file('Supplement', 'synthetic_audio_extras.zip', 50)], {platform: 'audio'})];
+function provider(o = {}) {
+  const requests = [], state = {action: o.action ?? ACTION, items: o.items ?? BOOK, principal: o.principal ?? 'principal-A'};
+  const fetcher = async (path, init = {}) => {
+    requests.push({path, method: init.method ?? 'GET', headers: copy(init.headers ?? {}), body: init.body, credentials: init.credentials});
+    if (path.startsWith('/_next/static/chunks/')) return response(path.endsWith('product-downloads.js') ? chunk(state.action) : 'self.y=2;', {type: 'application/javascript'});
+    if (path.startsWith('/home/library/') && init.method !== 'POST') return response(detailPage({purchaseId: decodeURIComponent(path.split('/').at(-1)), principal: state.principal, items: state.items}));
+    if (init.method === 'POST') {
+      if (o.post) return o.post(init, state);
+      if (init.headers['Next-Action'] !== state.action) return response('Server action not found.', {status: 404, type: 'text/plain'});
+      const [[id]] = JSON.parse(init.body), it = state.items.find(i => i.id === id);
+      const map = {[`synthetic_${id}`]: {[`dk-${id}`]: Object.fromEntries(it.downloads[0].downloadStruct.map(s => [H.encodeLink(s.url.web), `https://dl.humble.com/${encodeURIComponent(s.url.web)}?gamekey=SYNTHETIC_SECRET&ttl=1`]))}};
+      return response(signed(map));
+    }
+    throw Error('Unexpected synthetic request ' + path);
+  };
+  const clock = {t: 0}, sleeps = [];
+  const source = H.createSource({fetcher, now: () => clock.t, sleep: async ms => { sleeps.push(ms); clock.t += ms; }});
+  return {requests, state, fetcher, source, sleeps, clock};
+}
+const refOf = (itemId, link) => ({purchaseId: 'purchase-1', itemId, link, downloadKey: null});
+
+// ------------------------------------------------------------ saved inventory
+function observation(nativeId, title, o = {}) {
+  return {scope: SCOPE, namespace: o.namespace ?? 'download_drm_free', nativeId, title, parentId: o.parentId ?? 'purchase-1', parentTitle: o.parentTitle ?? 'Humble Book Bundle: Synthetic', source: 'authenticated-humble-library',
+    observedAt: '2026-11-01T00:00:00.000Z', firstObservedAt: '2026-11-01T00:00:00.000Z', delivery: o.delivery ?? {platforms: ['ebook'], formats: ['epub', 'pdf']},
+    eligibility: {expired: false, preOrdered: false, outOfStock: false, redeemable: true, directRedeem: false, parentPreOrder: false, revoked: null, temporaryAccess: null, giftStatus: o.gift ?? 'unassigned', parentType: 'bundle',
+      integration: 'none', redemptionGroups: 'none', unavailableBefore: {state: 'none', value: null}, unavailableAfter: {state: 'none', value: null}, redeemedAt: {state: 'none', value: null}}};
+}
+function savedState(observations = [observation('item-1', 'Synthetic Prose'), observation('item-2', 'Synthetic Audio', {delivery: {platforms: ['audio'], formats: ['mp3']}}), observation('k1', 'Game', {namespace: 'steam', delivery: null})], extra = {}) {
+  return {humbleAccountId: ACCOUNT, libraryItems: [], historicalLibraryItems: [], mediaTypeOverrides: {},
+    libraryEntitlements: {version: 1, scopes: [{...SCOPE, localAccountId: ACCOUNT, profileLabel: '', observations, lastScan: null, sync: null}]}, ...extra};
+}
+
+test('signed links are accepted only from HTTPS Humble download hosts', () => {
+  for (const ok of ['https://dl.humble.com/a.epub?t=1', 'https://cdn.humble.com/x', 'https://dl.humblebundle.com/x']) assert.equal(H.allowUrl(new URL(ok)), true, ok);
+  for (const bad of ['http://dl.humble.com/a', 'https://dl.humble.com:8443/a', 'https://humble.com.evil.example/a', 'https://evilhumble.com/a', 'https://127.0.0.1/a', 'ftp://dl.humble.com/a']) assert.equal(H.allowUrl(new URL(bad)), false, bad);
+});
+test('downloadable purchases come only from the active saved account’s existing Library records', () => {
+  const inv = H.inventory(savedState([observation('item-1', 'Synthetic Prose'), observation('gone', 'Gifted Book', {gift: 'gifted'}), observation('k1', 'Game', {namespace: 'steam', delivery: null}), observation('k2', 'Only Key', {namespace: 'steam', delivery: null, parentId: 'keys-only'})]));
+  assert.deepEqual(copy(inv.scope), SCOPE);
+  assert.equal(inv.purchases.length, 1, 'purchases without DRM-free items are not listed');
+  const p = inv.purchases[0];
+  assert.equal(p.otherEntitlements, 1); assert.deepEqual(copy(p.items.map(i => [i.itemId, i.admitted, i.contentType])), [['item-1', true, 'book'], ['gone', false, 'book']]);
+  assert.equal(H.inventory({...savedState(), humbleAccountId: OTHER}).purchases.length, 0, 'another saved account sees nothing');
+  assert.equal(H.inventory({humbleAccountId: ACCOUNT}).scope, null);
+});
+test('purchase details become exact, verified files; everything else is reported, not guessed', () => {
+  const items = [...BOOK,
+    item('item-3', 'Absolute Link', [file('PDF', 'https://dl.humble.com/signed.pdf?gamekey=SYNTHETIC_SECRET')]),
+    item('item-4', 'Traversal', [file('PDF', '../../etc/passwd'), file('EPUB', 'ok.epub')]),
+    item('item-5', 'Twice', [file('PDF', 'a.pdf')]), item('item-5', 'Twice', [file('PDF', 'b.pdf')]),
+    {id: 'item-6', title: 'Broken', type: 'download_drm_free', downloads: 'not-a-list'},
+    item('item-7', 'Not In Saved Library', [file('PDF', 'n.pdf')]),
+    {...item('item-8', 'Gifted Away', [file('PDF', 'g.pdf')]), giftStatus: 'gifted'},
+    {id: null, title: 'No identity', type: 'download_drm_free'}];
+  const f = E.flight(detailPage({items}));
+  const detail = H.parseDetail(f, {purchaseId: 'purchase-1', ...SCOPE});
+  const status = Object.fromEntries(detail.items.filter(i => i.itemId).map(i => [i.itemId, i.status]));
+  assert.deepEqual(status, {'item-1': 'downloadable', 'item-2': 'downloadable', 'item-3': 'unresolved', 'item-4': 'downloadable', 'item-5': 'ambiguous', 'item-6': 'no-files', 'item-7': 'downloadable', 'item-8': 'not-accessible'});
+  assert.equal(detail.otherEntitlements, 1);
+  const obs = ['item-1', 'item-2', 'item-3', 'item-4', 'item-5', 'item-6', 'item-8', 'item-9'].map(id => observation(id, 'T ' + id));
+  const inv = H.inventory(savedState(obs)), purchase = inv.purchases[0];
+  const r = H.admit({purchase, detail, accountId: ACCOUNT, scope: SCOPE, observedAt: '2026-12-01T00:00:00.000Z'});
+  const res = Object.fromEntries(r.items.map(i => [i.itemId, i.resolution]));
+  assert.deepEqual(res, {'item-1': 'verified', 'item-2': 'verified', 'item-3': 'unresolved', 'item-4': 'verified', 'item-5': 'unresolved', 'item-6': 'no-direct-download', 'item-8': 'not-accessible', 'item-9': 'missing-at-provider', 'item-7': 'not-in-library'});
+  assert.deepEqual(copy(r.files.map(f => [f.itemId, f.format, f.supplemental, f.fileName])).sort(), [
+    ['item-1', 'epub', false, 'synthetic prose.epub'], ['item-1', 'pdf', false, 'synthetic prose (print).pdf'], ['item-2', 'mp3', false, 'synthetic_audio_mp3.zip'], ['item-2', 'zip', true, 'synthetic_audio_extras.zip'], ['item-4', 'epub', false, 'ok.epub']].sort());
+  const text = JSON.stringify(r);
+  assert(!text.includes('SYNTHETIC_SECRET') && !text.includes('https://'), 'no links are kept, signed or absolute');
+  assert(!text.includes('SYNTHETIC_KEY_SECRET'));
+  const again = H.admit({purchase, detail: H.parseDetail(E.flight(detailPage({items: [...items].reverse()})), {purchaseId: 'purchase-1', ...SCOPE}), accountId: ACCOUNT, scope: SCOPE, observedAt: '2026-12-02T00:00:00.000Z'});
+  assert.deepEqual(new Set(again.files.map(f => f.fileKey)), new Set(r.files.map(f => f.fileKey)), 'file identities are stable');
+});
+test('redemption keys in the same page are never read', () => {
+  let reads = 0;
+  const guarded = load(FILES);
+  guarded.JSON = {stringify: JSON.stringify, parse: v => { const r = JSON.parse(v); const walk = o => { if (!o || typeof o !== 'object') return; for (const k of Object.keys(o)) { if (k === 'keyFormatted') Object.defineProperty(o, k, {enumerable: true, get() { reads++; throw Error('secret read'); }}); else walk(o[k]); } }; walk(r); return r; }};
+  const detail = guarded.HumbleDownloads.parseDetail(guarded.HumbleLibraryEntitlements.flight(detailPage({items: BOOK, keys: [key('k1', 'A'), key('k2', 'B')]})), {purchaseId: 'purchase-1', ...SCOPE});
+  assert.equal(detail.otherEntitlements, 2); assert.equal(reads, 0);
+});
+test('details from another Humble account or another purchase are refused', () => {
+  assert.throws(() => H.parseDetail(E.flight(detailPage({items: BOOK, principal: 'principal-B'})), {purchaseId: 'purchase-1', ...SCOPE}), e => e.code === 'account');
+  assert.throws(() => H.parseDetail(E.flight(detailPage({items: BOOK, parent: {userId: 'hub-B'}})), {purchaseId: 'purchase-1', ...SCOPE}), e => e.code === 'account');
+  assert.throws(() => H.parseDetail(E.flight(detailPage({items: BOOK, purchaseId: 'purchase-2'})), {purchaseId: 'purchase-1', ...SCOPE}), e => e.code === 'incompatible');
+});
+test('format and link helpers', () => {
+  assert.equal(H.formatOf('MP3', 'x/book_mp3.zip'), 'mp3'); assert.equal(H.formatOf('Supplement', 'x.zip'), 'zip'); assert.equal(H.formatOf('PDF (HD)', 'x_hd.pdf'), 'pdf');
+  assert.equal(H.formatOf('Download', 'x.cbz'), 'cbz'); assert.equal(H.formatOf('EPUB', 'noext'), 'epub'); assert.equal(H.formatOf(null, 'noext'), 'unknown');
+  assert.equal(H.encodeLink("a/b c(1)!'*.cbz"), 'a/b%20c%281%29%21%27%2A.cbz');
+  for (const bad of ['/root.pdf', 'https://x/y', '//x/y', 'a/../b', 'a\\b', 'a//b', '', 'a\nb']) assert.equal(H.relativeLink(bad), null, bad);
+});
+
+// ------------------------------------------------------------ signing
+test('signing discovers the action from the page, signs one entitlement and returns only that file’s link', async () => {
+  const p = provider();
+  const url = await p.source.sign({ref: refOf('item-1', 'synthetic prose (print).pdf'), scope: SCOPE});
+  assert.equal(url, 'https://dl.humble.com/synthetic%20prose%20(print).pdf?gamekey=SYNTHETIC_SECRET&ttl=1');
+  const post = p.requests.find(r => r.method === 'POST');
+  assert.equal(post.path, '/home/library/purchase-1'); assert.equal(post.headers['Next-Action'], ACTION); assert.equal(post.body, '[["item-1"]]'); assert.equal(post.headers['Content-Type'], 'text/plain;charset=UTF-8');
+  assert(p.requests.filter(r => r.path.startsWith('/_next/')).every(r => r.credentials === 'omit'), 'static assets are fetched without credentials');
+  // The page and action are reused for the next file; requests are spaced.
+  await p.source.sign({ref: refOf('item-2', 'synthetic_audio_mp3.zip'), scope: SCOPE});
+  assert.equal(p.requests.filter(r => r.path.startsWith('/_next/')).length, 2);
+  assert(p.sleeps.length > 0 && p.sleeps.every(ms => ms <= 1000));
+});
+test('a changed action identifier is rediscovered once; a persistent mismatch stops as incompatible', async () => {
+  const p = provider(); await p.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE});
+  p.state.action = NEXT_ACTION; p.clock.t += 600000;
+  const url = await p.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE});
+  assert.match(url, /^https:\/\/dl\.humble\.com\//u);
+  assert.deepEqual(p.requests.filter(r => r.method === 'POST').map(r => r.headers['Next-Action']), [ACTION, ACTION, NEXT_ACTION]);
+  const broken = provider({post: () => response('Server action not found.', {status: 404, type: 'text/plain'})});
+  await assert.rejects(broken.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE}), e => e.code === 'incompatible');
+  assert.equal(broken.requests.filter(r => r.method === 'POST').length, 2);
+  for (const source of [chunk(null), chunk(ACTION) + chunk(NEXT_ACTION)]) {
+    const none = provider({post: () => { throw Error('must not sign'); }});
+    const f = none.fetcher;
+    const s = H.createSource({fetcher: async (path, init) => path.endsWith('product-downloads.js') ? response(source, {type: 'application/javascript'}) : f(path, init), now: () => 0, sleep: async () => {}});
+    await assert.rejects(s.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE}), e => e.code === 'incompatible');
+  }
+});
+test('provider failures map to sign-in, rate-limit, transient and refusal outcomes', async () => {
+  const cases = [
+    [() => response(signed({}).replace('{"ok":true,"data":{"signedUrls":{}}}', '{"ok":false,"code":"not_authenticated"}')), 'signin'],
+    [() => response('', {status: 401, type: 'text/html'}), 'signin'],
+    [() => response('', {status: 429, headers: {'retry-after': '120'}}), 'rate-limited'],
+    [() => response('', {status: 503}), 'transient'],
+    [() => response(signed({}).replace('{"ok":true,"data":{"signedUrls":{}}}', '{"ok":false,"code":"upstream_error","retryable":true}')), 'transient'],
+    [() => response(signed({}).replace('{"ok":true,"data":{"signedUrls":{}}}', '{"ok":false,"code":"forbidden"}')), 'refused'],
+    [() => response(signed({})), 'file-missing'],
+    [() => response(signed({a: {x: {'synthetic%20prose.epub': 'https://dl.humble.com/1'}}, b: {y: {'synthetic%20prose.epub': 'https://dl.humble.com/2'}}})), 'ambiguous'],
+    [() => response(signed({a: {x: {'synthetic%20prose.epub': 'http://dl.humble.com/1'}}})), 'unexpected-download-host']
+  ];
+  for (const [post, code] of cases) {
+    const p = provider({post});
+    const error = await p.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE}).then(() => null, e => e);
+    assert.equal(H.errorCode(error), code, code);
+    if (code === 'rate-limited') assert.equal(error.retryAfter, 120000);
+  }
+});
+test('signing re-checks the account and that Humble still lists the exact entitlement and file', async () => {
+  const p = provider({principal: 'principal-B'});
+  assert.equal(H.errorCode(await p.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE}).catch(e => e)), 'account');
+  assert.equal(p.requests.filter(r => r.method === 'POST').length, 0);
+  const q = provider();
+  assert.equal(H.errorCode(await q.source.sign({ref: refOf('item-1', 'removed.epub'), scope: SCOPE}).catch(e => e)), 'file-missing');
+  assert.equal(H.errorCode(await q.source.sign({ref: refOf('item-404', 'x.epub'), scope: SCOPE}).catch(e => e)), 'not-entitled');
+  assert.equal(H.errorCode(await q.source.sign({ref: {...refOf('item-1', 'synthetic prose.epub'), downloadKey: 'other'}, scope: SCOPE}).catch(e => e)), 'file-missing');
+  assert.equal(q.requests.filter(r => r.method === 'POST').length, 0);
+});
+
+// ------------------------------------------------------------ bridge and background provider
+test('the Humble tab bridge is off unless enabled and answers only this extension’s background', async () => {
+  const make = async enabled => {
+    const listeners = [], sent = [], local = load(FILES);
+    const runtime = {id: 'ext', onMessage: {addListener: fn => listeners.push(fn)}, sendMessage: async m => { sent.push(m); }};
+    local.HumbleDownloads.installBridge({runtime, storage: {get: async () => ({hclDownloadsExperimental: enabled})}, fetcher: provider().fetcher});
+    await new Promise(r => setTimeout(r, 5));
+    return {listeners, sent};
+  };
+  const off = await make(false); assert.equal(off.listeners.length, 0); assert.equal(off.sent.length, 0);
+  const on = await make(true); assert.equal(on.listeners.length, 1); assert.equal(on.sent[0].type, H.READY);
+  const ask = (message, sender) => new Promise(resolve => { const handled = on.listeners[0](message, sender, resolve); if (!handled) resolve('ignored'); });
+  const message = {type: H.MESSAGE, op: 'sign', scope: SCOPE, ref: refOf('item-1', 'synthetic prose.epub')};
+  assert.equal(await ask(message, {id: 'ext', tab: {id: 3}}), 'ignored', 'a page or content script cannot ask');
+  assert.equal(await ask(message, {id: 'other-extension'}), 'ignored');
+  assert.equal((await ask({...message, ref: {...message.ref, link: '../x'}}, {id: 'ext'})).code, 'invalid');
+  const reply = await ask(message, {id: 'ext'});
+  assert.equal(reply.ok, true); assert.match(reply.url, /^https:\/\/dl\.humble\.com\//u);
+  const meta = await ask({type: H.MESSAGE, op: 'metadata', purchaseId: 'purchase-1', scope: SCOPE}, {id: 'ext'});
+  assert.equal(meta.ok, true); assert.equal(meta.detail.items.length, 2); assert(!JSON.stringify(meta).includes('SYNTHETIC_SECRET'));
+});
+test('the background provider re-checks account and entitlement before asking a Humble tab', async () => {
+  const sent = [], area = {get: async () => copy(savedState())}, remote = {send: async m => { sent.push(copy(m)); return {ok: true, url: 'https://dl.humble.com/x'}; }};
+  const p = H.backgroundProvider({area, remote});
+  const item = {accountId: ACCOUNT, file: {providerRef: {...refOf('item-1', 'a.epub'), ...SCOPE}}};
+  assert.equal((await p.acquire(item)).ok, true);
+  assert.deepEqual(sent[0], {type: H.MESSAGE, op: 'sign', scope: SCOPE, ref: {purchaseId: 'purchase-1', itemId: 'item-1', link: 'a.epub', downloadKey: null}});
+  assert.equal((await p.acquire({...item, accountId: OTHER})).code, 'account');
+  assert.equal((await p.acquire({...item, file: {providerRef: {...item.file.providerRef, principalId: 'principal-B'}}})).code, 'account');
+  const revoked = H.backgroundProvider({area: {get: async () => copy(savedState([observation('item-1', 'X', {gift: 'gifted'})]))}, remote});
+  assert.equal((await revoked.acquire(item)).code, 'not-entitled');
+  assert.equal(sent.length, 1);
+});
+test('provider tabs fail over and report when none is available', async () => {
+  let store = {};
+  const session = {get: async d => ({...d, ...copy(store)}), set: async v => { store = {...store, ...copy(v)}; }};
+  const tabs = {sendMessage: async id => { if (id === 1) throw Error('Receiving end does not exist'); return {ok: true, tab: id}; }};
+  const remote = H.createRemote({tabs, session});
+  assert.equal((await remote.send({})).code, 'provider-unavailable');
+  await remote.register(2); await remote.register(1);
+  assert.equal((await remote.send({})).tab, 2); assert.equal(await remote.count(), 1);
+});

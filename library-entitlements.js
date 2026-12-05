@@ -1220,5 +1220,5 @@
   }
   global.HumbleLibraryEntitlements = Object.freeze({ ENABLED, MAX_RECORDS, MAX_PAGES, MAX_REFRESH_PAGES, PAGE_SIZES, BATCH_ROWS, SYNC_DEFAULTS, collection, observation, refreshObservation, identity, scopeKey, admission, scan, checkpoint, syncBegin, advance, settle, syncSettings,
     matchingItems, companionRecords, sharedRecord, resolvedMedia, nativeMediaKey, historicalKinds, syncReport, providerMedia, purchaseViews, syncView, projectForGL, flight, collect, createSync, installPanel,
-    orderHistory, orderDates, readOrderHistory, ORDER_PAGES_PER_SYNC });
+    orderHistory, orderDates, readOrderHistory, ORDER_PAGES_PER_SYNC, read, principal });
 })(globalThis);
