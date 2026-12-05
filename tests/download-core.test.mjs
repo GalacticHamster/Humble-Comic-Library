@@ -197,6 +197,21 @@ test('user pause, resume, cancel and retry', async () => {
   await s.engine.enqueue([entry(file(9))]); await settle(); assert.equal((await states(s.engine))['item-9'], 'queued');
   await s.engine.command('cancel', [items[0].id]); assert.equal((await s.engine.command('pause', [items[0].id])).changed, 0, 'a cancelled file cannot be paused');
 });
+test('Firefox-style pause (interrupted, USER_CANCELED, paused) is a pause, not a cancellation', async () => {
+  const s = setup(); await s.engine.enqueue([entry(file(1))]); await settle();
+  const id = (await s.engine.status()).items[0].id;
+  await s.engine.command('pause', [id]);
+  Object.assign(s.api.items.get(1), {state: 'interrupted', error: 'USER_CANCELED', paused: true, canResume: true});
+  await s.engine.changed({id: 1, state: {previous: 'in_progress', current: 'interrupted'}, error: {current: 'USER_CANCELED'}, paused: {current: true}}); await settle();
+  assert.equal((await states(s.engine))['item-1'], 'paused');
+  // A browser-initiated pause reported the same way, then a restart, still reads as paused.
+  const restarted = s.make(); await restarted.pump(); await settle(); assert.equal((await states(restarted))['item-1'], 'paused');
+  await restarted.command('resume', [id]); assert.equal((await states(restarted))['item-1'], 'downloading');
+  await restarted.changed(s.api.finish(1)); await settle(); assert.equal((await states(restarted))['item-1'], 'completed');
+  // A genuine cancellation in the browser (not paused) is still a cancellation.
+  const c = setup(); await c.engine.enqueue([entry(file(2))]); await settle();
+  await c.engine.changed(c.api.interrupt(1, 'USER_CANCELED')); await settle(); assert.equal((await states(c.engine))['item-2'], 'cancelled');
+});
 test('a file cancelled while its link is requested is never started', async () => {
   let release; const gate = new Promise(r => { release = r; });
   const s = setup({results: async () => { await gate; return null; }}); await s.engine.enqueue([entry(file(1))]); await settle();
@@ -253,6 +268,12 @@ test('without the downloads permission nothing starts; granting it later continu
   off.setDownloads(api); await off.reconcile(); await settle(); assert.equal(api.calls.length, 1);
   off.setDownloads(null); await off.changed(api.finish(1)); await settle(); assert.equal((await off.status()).items[0].state, 'downloading', 'events are ignored while revoked');
   off.setDownloads(api); await off.reconcile(); await settle(); assert.equal((await off.status()).items[0].state, 'completed', 'and reconciled when granted again');
+});
+test('a missed completion event is picked up by the next scheduled pump', async () => {
+  const s = setup(); await s.engine.enqueue([entry(file(1))]); await settle();
+  s.api.finish(1, 100); // the browser finished, but no event reached the engine
+  await s.engine.pump(); await settle();
+  assert.equal((await states(s.engine))['item-1'], 'completed');
 });
 test('state transitions are explicit', () => {
   for (const [from, list] of Object.entries(L.TRANSITIONS)) { assert(L.STATES.includes(from)); for (const to of list) assert(L.STATES.includes(to), to); }

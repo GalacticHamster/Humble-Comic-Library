@@ -317,6 +317,7 @@
       return serial(async () => {
         if (!api) return [];
         if (!reconciled) await reconcileLocked();
+        else await sweepLocked();
         const items = await queue.load(), m = await meta(), active = await account().catch(() => null), t = now(), claimed = [];
         if (m.paused || m.blocked || m.cooldownUntil > t || !active) { scheduleNext(items, m); return []; }
         const running = [...items.values()].filter(it => ACTIVE.has(it.state)).length;
@@ -420,9 +421,14 @@
         if (!it || !api) return;
         const state = delta.state?.current, paused = delta.paused?.current;
         if (state === 'complete') { const [d] = await api.search({ id: it.downloadId }).catch(() => []); return complete(it, d); }
-        if (state === 'interrupted') { const [d] = await api.search({ id: it.downloadId }).catch(() => []); return interrupted(it, d, delta.error?.current); }
-        if (paused === true && it.state === 'downloading') { move(it, 'paused', { error: null }); await queue.write([it.id]); }
-        else if (paused === false && it.state === 'paused') { move(it, 'downloading'); await queue.write([it.id]); }
+        if (state === 'interrupted') {
+          const [d] = await api.search({ id: it.downloadId }).catch(() => []);
+          // Firefox reports a paused download as interrupted (USER_CANCELED) with paused set.
+          if (d?.paused === true || paused === true) { if (it.state === 'downloading') { move(it, 'paused', { error: null }); await queue.write([it.id]); } return; }
+          return interrupted(it, d, delta.error?.current);
+        }
+        if ((paused === true) && it.state === 'downloading') { move(it, 'paused', { error: null }); await queue.write([it.id]); }
+        else if ((paused === false || state === 'in_progress') && it.state === 'paused') { move(it, 'downloading'); await queue.write([it.id]); }
       }).then(() => pump());
     }
 
@@ -448,9 +454,19 @@
       }
       if (changedIds.length) await queue.write(changedIds);
     }
+    // Cheap check of the few running transfers on every pump, so a missed browser event (a dropped
+    // listener, a stopped background) never leaves an item waiting forever.
+    async function sweepLocked() {
+      const items = await queue.load(), changedIds = [];
+      for (const it of [...items.values()].filter(i => i.state === 'downloading' && Number.isInteger(i.downloadId)).slice(0, 20)) {
+        const [d] = await api.search({ id: it.downloadId }).catch(() => []);
+        if (d && await applyBrowserState(it, d)) changedIds.push(it.id);
+      }
+      if (changedIds.length) await queue.write(changedIds);
+    }
     async function applyBrowserState(it, d) {
       if (d.state === 'complete') { await complete(it, d); return true; }
-      if (d.state === 'interrupted') { await interrupted(it, d, d.error); return true; }
+      if (d.state === 'interrupted' && !d.paused) { await interrupted(it, d, d.error); return true; }
       if (d.paused && it.state === 'downloading') { move(it, 'paused'); return true; }
       if (!d.paused && it.state === 'paused') { move(it, 'downloading'); return true; }
       return false;
