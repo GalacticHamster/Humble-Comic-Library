@@ -45,6 +45,8 @@ function finishGalacticRendering(diagnostic){
   'use strict';
   watchProviderModals();
   watchPagePurchaseBar();
+  // Experimental downloads: signs files for the background only when the user enabled the feature.
+  globalThis.HumbleDownloads?.installBridge();
 
   if (globalThis.HumbleLibraryEntitlements?.ENABLED && location.pathname.startsWith('/home/library')) { if(isRedesignedHumble())initialiseRedesignedHumble();else HumbleLibraryEntitlements.installPanel(); return; }
 

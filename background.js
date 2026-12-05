@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Galactic Hamster
 /* Opening review uses Chrome's trusted options route, not a page-supplied URL. */
-if (typeof importScripts === 'function') importScripts('purchase-snapshot.js','purchase-transfer.js','purchase-sync.js','purchase-adapters.js','theme.js','library-entitlements.js','shared.js','collection-mappings.js','entitlement-share.js');
+if (typeof importScripts === 'function') importScripts('purchase-snapshot.js','purchase-transfer.js','purchase-sync.js','purchase-adapters.js','theme.js','library-entitlements.js','shared.js','collection-mappings.js','entitlement-share.js','download-core.js','download-humble.js');
 const libraryStore=HumbleComicLibrary.createSyncStore(chrome.storage.local,{onInvalidated:events=>purchaseSync.notifyInvalidated(events)});
 const appearanceService=GalacticHamsterTheme.createService({runtime:chrome.runtime,companion:true,
   read:async()=>{const value=await chrome.storage.local.get({galacticHamsterAppearance:null});return value.galacticHamsterAppearance;},
@@ -112,3 +112,5 @@ chrome.storage.onChanged?.addListener((changes,area)=>{
  if(area!=='local'||!changes.libraryEntitlements&&!(changes.hclLibraryEntitlementLease&&!changes.hclLibraryEntitlementLease.newValue))return;
  chrome.storage.local.get({hclLibraryEntitlementLease:null}).then(state=>{if(!state.hclLibraryEntitlementLease)return purchaseSync.mark('humble');}).catch(()=>{});
 });
+// Experimental download management; inactive without the optional downloads permission.
+if (typeof importScripts === 'function') importScripts('download-background.js');

@@ -10,7 +10,10 @@
       "shared.js",
       "collection-mappings.js",
       "entitlement-share.js",
-      "background.js"
+      "download-core.js",
+      "download-humble.js",
+      "background.js",
+      "download-background.js"
     ]
   },
   "browser_specific_settings": {

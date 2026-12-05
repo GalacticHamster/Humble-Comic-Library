@@ -9,6 +9,9 @@
     "unlimitedStorage",
     "alarms"
   ],
+  "optional_permissions": [
+    "downloads"
+  ],
   "background": {
     "service_worker": "background.js"
   },
@@ -36,6 +39,8 @@
         "library-entitlements.js",
         "library-browser.js",
         "shared.js",
+        "download-core.js",
+        "download-humble.js",
         "collection-mappings.js",
         "ownership.js",
         "content.js"

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en" class="gh-app" data-gh-app="hb" data-gh-theme="light">
+  <head><script src="theme.js"></script><link rel="stylesheet" href="theme.css"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Humble Library downloads (experimental)</title><link rel="icon" type="image/png" sizes="16x16" href="icons/icon16.png"><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="theme-app.css">
+  <style>
+    .dl-table { width: 100%; border-collapse: collapse; font-size: .92em; }
+    .dl-table th, .dl-table td { text-align: left; padding: .3em .4em; border-bottom: 1px solid color-mix(in srgb, currentColor 15%, transparent); vertical-align: top; }
+    .dl-table td.num { text-align: right; white-space: nowrap; }
+    .dl-list { max-height: 26em; overflow: auto; }
+    .dl-purchases label { display: block; padding: .15em 0; }
+    .dl-muted { opacity: .75; }
+    progress { width: 8em; }
+  </style></head>
+  <body>
+    <main class="settings">
+      <h1>Downloads (experimental)</h1>
+      <p>Download DRM-free files from purchases in your saved Humble Library to your browser's download folder. This is an early test version: start with one small purchase.</p>
+      <section aria-labelledby="dl-setup-heading">
+        <h2 id="dl-setup-heading">Setup</h2>
+        <p id="dl-permission" role="status"></p>
+        <div class="actions"><button id="dl-enable" type="button">Allow downloads</button><button id="dl-disable" type="button" hidden>Turn off downloads</button></div>
+        <p id="dl-provider" role="status"></p>
+        <div class="actions"><button id="dl-open-humble" type="button">Open Humble Library</button></div>
+        <details class="settings-help"><summary>How downloads work</summary><p>The extension asks your open Humble Library tab for a short-lived link to one file at a time, using your existing Humble sign-in, and hands the link to your browser's own download manager. It never reads your Humble password, cookies or keys, and download links are not saved. Files go into a <em>Humble Library</em> folder inside your browser's download folder; existing files are never overwritten. Purchases and ownership records are not changed.</p></details>
+      </section>
+      <section aria-labelledby="dl-plan-heading">
+        <h2 id="dl-plan-heading">Choose purchases</h2>
+        <label>Find purchases <input id="dl-search" type="search" placeholder="Filter by purchase name"></label>
+        <p id="dl-inventory-status" role="status"></p>
+        <div id="dl-purchases" class="dl-purchases dl-list"></div>
+        <div class="actions"><button id="dl-load" type="button">Read download details for selected purchases</button></div>
+        <p id="dl-load-status" role="status"></p>
+        <div class="actions">
+          <label>Formats <select id="dl-mode"><option value="preferred">Preferred format for each title</option><option value="all">All available formats</option></select></label>
+          <label><input id="dl-supplemental" type="checkbox" checked> Include supplements and bonus files</label>
+          <label>Folders <select id="dl-layout"><option value="type-purchase">By media type, then purchase</option><option value="purchase">By purchase</option></select></label>
+          <label><input id="dl-redownload" type="checkbox"> Download again files this browser already downloaded</label>
+        </div>
+        <div class="actions"><button id="dl-plan" type="button">Show download plan</button></div>
+        <p id="dl-plan-summary" role="status"></p>
+        <div id="dl-plan-list" class="dl-list"></div>
+        <details class="settings-help" id="dl-unresolved-box" hidden><summary id="dl-unresolved-summary">Items that cannot be downloaded here</summary><ul id="dl-unresolved"></ul></details>
+        <div class="actions"><button id="dl-start" type="button" disabled>Download selected files</button></div>
+        <p id="dl-start-status" role="status"></p>
+      </section>
+      <section aria-labelledby="dl-queue-heading">
+        <h2 id="dl-queue-heading">Download queue</h2>
+        <p id="dl-queue-status" role="status"></p>
+        <div class="actions"><button id="dl-pause-all" type="button">Pause all</button><button id="dl-resume-all" type="button">Resume all</button><button id="dl-clear" type="button">Remove finished from list</button></div>
+        <div id="dl-queue" class="dl-list"></div>
+      </section>
+      <section aria-labelledby="dl-history-heading">
+        <h2 id="dl-history-heading">Downloaded files</h2>
+        <p class="dl-muted">Recorded when your browser reported the download complete. A file you later moved or deleted may still be listed; the size check compares with the size Humble reports and is not a checksum.</p>
+        <div id="dl-history" class="dl-list"></div>
+      </section>
+    </main>
+    <script src="download-core.js"></script><script src="downloads.js"></script>
+  </body>
+</html>

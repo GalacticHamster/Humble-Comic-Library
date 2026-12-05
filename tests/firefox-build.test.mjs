@@ -18,6 +18,11 @@ const runtimeFiles = [
 
   'background.js',
   'entitlement-share.js',
+  'download-core.js',
+  'download-humble.js',
+  'download-background.js',
+  'downloads.html',
+  'downloads.js',
   'collection-mappings.js',
   'ownership.js',
   'content.js',
@@ -117,7 +122,7 @@ test('Chrome and Firefox packages have deterministic, target-specific manifests 
 
     assert.equal(path.basename(chromePath), `Humble-Comic-Library-${chromeManifest.version}.zip`);
     assert.equal(path.basename(firefoxPath), `Humble-Comic-Library-${chromeManifest.version}-firefox.zip`);
-    for(const artifact of [chrome,firefox]){for(const id of ['bjjpfofmcmiipeghcbhdfjedpldmkcii','pdknncacndkicpogbebdfanniibnnpic','ieoobffekgbfjfoiheejkfihneooiadb'])assert(artifact.shared.includes(id));const manifest=JSON.parse(artifact.manifest);assert.equal(manifest.externally_connectable,undefined);assert.equal(manifest.key,undefined);assert.deepEqual(manifest.permissions,['storage','unlimitedStorage','alarms']);}
+    for(const artifact of [chrome,firefox]){for(const id of ['bjjpfofmcmiipeghcbhdfjedpldmkcii','pdknncacndkicpogbebdfanniibnnpic','ieoobffekgbfjfoiheejkfihneooiadb'])assert(artifact.shared.includes(id));const manifest=JSON.parse(artifact.manifest);assert.equal(manifest.externally_connectable,undefined);assert.equal(manifest.key,undefined);assert.deepEqual(manifest.permissions,['storage','unlimitedStorage','alarms']);assert.deepEqual(manifest.optional_permissions,['downloads'],'downloads stays an optional permission');}
     assert.deepEqual(chrome.entries, runtimeFiles);
     assert.deepEqual(firefox.entries, runtimeFiles);
     // Packages carry the repository manifest with LF line endings, whatever the checkout's conversion.
