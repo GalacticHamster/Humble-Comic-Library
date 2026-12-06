@@ -16,7 +16,7 @@
 // identifiers or links. Files go to "HB download validation" in the profile's download folder.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {readFile, writeFile, mkdir, stat, access} from 'node:fs/promises';
+import {readFile, writeFile, mkdir, stat, access, readdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {homedir} from 'node:os';
 import {setTimeout as pause} from 'node:timers/promises';
@@ -33,6 +33,15 @@ const binary = process.env.CHROME_BIN ?? 'C:/Program Files/Google/Chrome/Applica
 const say = (...a) => console.log('[live]', ...a);
 
 const ledger = await readFile(LEDGER, 'utf8').then(JSON.parse, () => ({bytes: 0, files: []}));
+// Everything in the validation folder counts against the budget, whatever the ledger says, so files
+// written by a defect are never forgotten.
+const DOWNLOADS_DIR = arg('downloads', join(homedir(), 'Downloads'));
+async function folderBytes() {
+  let total = 0, count = 0;
+  const walk = async dir => { for (const e of await readdir(dir, {withFileTypes: true}).catch(() => [])) { const f = join(dir, e.name); if (e.isDirectory()) await walk(f); else { total += (await stat(f).catch(() => ({size: 0}))).size; count++; } } };
+  await walk(join(DOWNLOADS_DIR, VALIDATION_FOLDER)); return {bytes: total, count};
+}
+{ const on = await folderBytes(); if (on.bytes > ledger.bytes) { ledger.files.push({at: new Date().toISOString(), note: 'validation folder holds more than recorded', bytes: on.bytes - ledger.bytes, files: on.count}); ledger.bytes = on.bytes; await mkdir(BASE, {recursive: true}); await writeFile(LEDGER, JSON.stringify(ledger, null, 2)); } }
 say(`live downloads so far: ${ledger.files.length} files, ${(ledger.bytes / 1048576).toFixed(1)} MiB of the ${BUDGET / 1048576} MiB budget`);
 
 const extension = await buildValidationPackage({chrome: true});
@@ -44,6 +53,8 @@ if (fresh) await mkdir(join(PROFILE, 'Default'));
 const prefsFile = join(PROFILE, 'Default', 'Preferences'), prefs = await readFile(prefsFile, 'utf8').then(JSON.parse, () => ({}));
 prefs.download = {...prefs.download, default_directory: DOWNLOADS, prompt_for_download: false, directory_upgrade: true};
 prefs.session = {...prefs.session, restore_on_startup: 1};
+// Chrome disables unpacked extensions at startup unless developer mode is on in the profile.
+prefs.extensions = {...prefs.extensions, ui: {...prefs.extensions?.ui, developer_mode: true}};
 await writeFile(prefsFile, JSON.stringify(prefs));
 
 const child = spawn(binary, ['--no-first-run', '--no-default-browser-check', `--user-data-dir=${PROFILE}`, '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe']});
@@ -58,6 +69,17 @@ try {
     if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
     return r.result.value;
   };
+  // Before any Humble tab can sign links: cancel whatever an earlier run left unfinished, so it is
+  // never resumed behind this run's back.
+  {
+    const early = await open(`chrome-extension://${id}/downloads.html`);
+    for (let n = 0; n < 100 && !await evaluate(early, `!!globalThis.chrome?.runtime?.sendMessage && document.readyState === 'complete'`).catch(() => false); n++) await pause(200);
+    const send = message => evaluate(early, `chrome.runtime.sendMessage(${JSON.stringify(message)})`);
+    const st = await send({type: 'HCL_DL', op: 'state'});
+    const left = (st?.result?.items ?? []).filter(i => !['completed', 'cancelled'].includes(i.state));
+    if (left.length) { const r = await send({type: 'HCL_DL', op: 'command', action: 'cancel', ids: left.map(i => i.id)}); say(`cancelled ${left.length} unfinished queue entries left by an earlier run (${r?.ok ? 'done' : 'failed: ' + r?.error})`); }
+    await driver.send('Target.closeTarget', {targetId: (await driver.send('Target.getTargetInfo', {}, early)).targetInfo.targetId}).catch(() => {});
+  }
   const humble = await open('https://www.humblebundle.com/home/library');
   const panelReady = () => evaluate(humble, `location.hostname === 'www.humblebundle.com' && location.pathname.startsWith('/home/library') && [...document.querySelectorAll('strong')].some(s => s.textContent.includes('download validation copy'))`).catch(() => false);
   if (!await panelReady()) {
@@ -74,9 +96,19 @@ try {
   }
   say('Humble Library page is signed in and the validation panel is present.');
   let page;
+  // After a reload the extension takes a moment to come back; a page opened too early is an error
+  // page, so open a fresh one until the extension's own page answers.
   const openPage = async () => {
-    page = await open(`chrome-extension://${id}/downloads.html`);
-    for (let n = 0; n < 100 && !await evaluate(page, `document.readyState === 'complete' && !!globalThis.LibraryDownloads`).catch(() => false); n++) await pause(100);
+    for (let attempt = 0; attempt < 10; attempt++) {
+      page = await open(`chrome-extension://${id}/downloads.html`);
+      for (let n = 0; n < 50; n++) {
+        if (await evaluate(page, `document.readyState === 'complete' && !!globalThis.LibraryDownloads && !!globalThis.chrome?.runtime?.getManifest`).catch(() => false)) return;
+        await pause(200);
+      }
+      await driver.send('Target.closeTarget', {targetId: (await driver.send('Target.getTargetInfo', {}, page)).targetInfo.targetId}).catch(() => {});
+      await pause(1000);
+    }
+    throw Error('the validation extension page did not open');
   };
   // A profile that already knows this unpacked extension may keep running an older copy: reload it
   // from disk, then confirm which build is running.
@@ -170,8 +202,18 @@ try {
     const q = await request('enqueue', {purchaseIds: [purchaseId], policy: ALL, fileKeys: [entry.fileKey]});
     // Already queued by an earlier, held round: that queue entry is the one to follow.
     if (q.added !== 1) assert((await request('state')).items.some(i => i.fileKey === entry.fileKey && !['completed', 'cancelled'].includes(i.state)), 'exactly one file queued');
-    const until = Date.now() + 20 * 60000; let item;
+    const until = Date.now() + 20 * 60000, before = await folderBytes(); let item;
     for (;;) {
+      // Tripwire: more than the one planned file landing (a re-download loop, another queued file)
+      // stops every transfer at once.
+      const now = await folderBytes();
+      if (now.count > before.count + 1 || now.bytes > before.bytes + entry.expectedSize * 1.25 + 1048576) {
+        await request('command', {action: 'pause-all'}).catch(() => {});
+        const st = await request('state').catch(() => ({items: []}));
+        await request('command', {action: 'cancel', ids: st.items.filter(i => !['completed', 'cancelled'].includes(i.state)).map(i => i.id)}).catch(() => {});
+        ledger.bytes += now.bytes - before.bytes; ledger.files.push({at: new Date().toISOString(), note: 'tripwire', bytes: now.bytes - before.bytes, files: now.count - before.count}); await writeFile(LEDGER, JSON.stringify(ledger, null, 2));
+        throw Error(`tripwire: ${now.count - before.count} files, ${((now.bytes - before.bytes) / 1048576).toFixed(2)} MiB arrived for one planned file; queue paused and cancelled`);
+      }
       item = (await request('state')).items.find(i => i.fileKey === entry.fileKey);
       if (['completed', 'failed', 'unresolved', 'cancelled', 'needs-signin'].includes(item?.state)) break;
       if (Date.now() > until) throw Error('download did not finish: ' + item?.state);
@@ -188,7 +230,8 @@ try {
       state: item.state, error: item.error, attempts: item.attempts, expectedSize: entry.expectedSize, browserBytes: mine[0]?.fileSize ?? null, diskBytes: disk,
       sizeCheck: history?.sizeCheck ?? null, renamedByBrowser: history?.renamedByBrowser ?? null, evidence: history?.evidence ?? null, downloadHost: mine[0]?.host ?? null, mime: mine[0]?.mime ?? null};
     results.downloads.push(row); say('result: ' + JSON.stringify(row));
-    if (item.state === 'completed') { ledger.bytes += disk ?? entry.expectedSize; ledger.files.push({at: new Date().toISOString(), contentType: entry.contentType, format: entry.format, bytes: disk ?? entry.expectedSize}); await writeFile(LEDGER, JSON.stringify(ledger, null, 2)); }
+    const arrived = (await folderBytes()).bytes - before.bytes;
+    if (arrived > 0 || item.state === 'completed') { ledger.bytes += Math.max(arrived, 0); ledger.files.push({at: new Date().toISOString(), contentType: entry.contentType, format: entry.format, bytes: Math.max(arrived, 0)}); await writeFile(LEDGER, JSON.stringify(ledger, null, 2)); }
     return row;
   }
 
@@ -207,7 +250,11 @@ try {
   say(`live downloads now: ${ledger.files.length} files, ${(ledger.bytes / 1048576).toFixed(1)} MiB`);
   }
   // Each round's failure is reported, and the browser (and its Humble sign-in) stays open for the next.
-  const round = async select => { try { const st = await request('state'); if (st.blocked) { say('queue was held (' + st.blocked.reason + '); resuming it'); await request('command', {action: 'resume-all'}); } await work(select); } catch (error) { exitCode = 1; say('round stopped: ' + error.message); try { const {report} = await request('diagnostics'); await writeFile(join(OUT, `live-report-${Date.now()}.json`), JSON.stringify(report, null, 2)); say('compatibility report saved after the failure'); } catch {} } };
+  const round = async select => { try {
+    const st = await request('state'), left = st.items.filter(i => !['completed', 'cancelled'].includes(i.state));
+    if (left.length) { await request('command', {action: 'cancel', ids: left.map(i => i.id)}); say(`cancelled ${left.length} unfinished queue entries left by an earlier run`); }
+    if (st.blocked || st.paused) { say('queue was held (' + (st.blocked?.reason ?? 'paused') + '); resuming it'); await request('command', {action: 'resume-all'}); }
+    await work(select); } catch (error) { exitCode = 1; say('round stopped: ' + error.message); try { const {report} = await request('diagnostics'); await writeFile(join(OUT, `live-report-${Date.now()}.json`), JSON.stringify(report, null, 2)); say('compatibility report saved after the failure'); } catch {} } };
   await round(SELECT);
   // Further rounds: write {"id": n, "select": [...], "maxMb": n, "inspect": n} or {"id": n, "quit": true}
   // to dist/download-validation-chrome/control.json. Idle for two hours ends the session.

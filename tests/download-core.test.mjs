@@ -268,6 +268,8 @@ test('only this extension’s download of the planned file is adopted, trusted o
   await restarted.changed(api.finish(saved.downloadId, 5)); await settle();
   assert(!(await restarted.history()).has(file(2).fileKey), 'an unrelated download never records a completion');
   await restarted.pump(); await settle();
+  assert.equal(acquired.filter(i => i === 'item-2').length, 1, 'a lost download waits for the retry backoff');
+  clock.t += 5000; await restarted.pump(); await settle();
   assert.equal(acquired.filter(i => i === 'item-2').length, 2, 'item 2 is downloaded again');
   // Presence counts only this extension's copy of the planned file.
   const own = (await restarted.status()).items.find(i => i.fileKey === file(1).fileKey);
@@ -276,6 +278,34 @@ test('only this extension’s download of the planned file is adopted, trusted o
   for (const d of api.items.values()) if (d.byExtensionId === EXT && d.filename.endsWith('synthetic_title_1.epub')) d.exists = false;
   assert.equal((await restarted.presence([file(1).fileKey]))[file(1).fileKey], 'browser-reports-missing', 'the user’s and the other extension’s copies do not count');
 });
+// Live Chrome on Windows (Phase 2): an EPUB served as application/zip was saved as ".zip". The
+// engine took its own download for an unrelated one and restarted it at once, without limit.
+test('a file the browser saves under another extension completes once; a lost download is retried with a limit', async () => {
+  const EXT = 'validation-extension', area = memoryArea(), api = fakeDownloads({extensionId: EXT});
+  const clock = {t: Date.parse('2026-12-01T00:00:00Z')}, acquired = [];
+  const provider = {id: 'humble', allowUrl: u => u.hostname === 'dl.example', async acquire(item) { acquired.push(item.file.itemId); return {ok: true, url: `https://dl.example/${item.file.itemId}?token=SYNTHETIC_SECRET`}; }};
+  const engine = L.createEngine({area, downloads: api, provider, extensionId: EXT, account: async () => ACCOUNT, now: () => clock.t});
+  await engine.enqueue([1, 2].map(n => entry(file(n)))); await settle();
+  const ids = [...api.items.keys()];
+  // Chrome's renaming, including its " (n)" suffix: the stem and folder are kept, the extension is not.
+  for (const id of ids) { const d = api.items.get(id); d.filename = d.filename.replace(/\.epub$/u, id === ids[1] ? ' (1).zip' : '.zip'); }
+  for (const id of ids) { await engine.changed(api.finish(id, 100)); await settle(); }
+  assert.deepEqual(await states(engine), {'item-1': 'completed', 'item-2': 'completed'});
+  for (let n = 0; n < 5; n++) { clock.t += 600000; await engine.pump(); await settle(); }
+  assert.deepEqual(acquired, ['item-1', 'item-2'], 'each file is downloaded exactly once');
+  assert.equal((await engine.history()).get(file(1).fileKey).renamedByBrowser, true);
+  assert.equal((await engine.presence([file(1).fileKey]))[file(1).fileKey], 'browser-reports-present');
+  // A download that keeps vanishing is retried after a wait, and stops after the attempt limit.
+  await engine.enqueue([entry(file(3))]); await settle();
+  for (let n = 0; n < 20; n++) {
+    const it = (await engine.status()).items.find(i => i.fileKey === file(3).fileKey);
+    // Its saved ID comes to name an unrelated download (as after a Firefox renumbering).
+    if (it.state === 'downloading') { const d = [...api.items.values()].find(x => x.filename.includes('synthetic_title_3') && x.state === 'in_progress'); d.filename = 'C:\\Users\\tester\\Downloads\\holiday.jpg'; await engine.changed(api.finish(d.id, 5)); await settle(); }
+    await engine.pump(); await settle(); clock.t += 600000;
+  }
+  assert.equal(acquired.filter(i => i === 'item-3').length, 4, 'at most maxAttempts tries');
+  assert.equal((await engine.status()).items.find(i => i.fileKey === file(3).fileKey).state, 'failed');
+});
 test('restart reconciles downloads that finished, failed or vanished while the background was stopped', async () => {
   const area = memoryArea(), api = fakeDownloads(); const s = setup({area, api, settings: {backoffMs: [1000]}});
   await s.engine.enqueue([1, 2].map(n => entry(file(n)))); await settle();
@@ -283,8 +313,10 @@ test('restart reconciles downloads that finished, failed or vanished while the b
   const restarted = s.make(); await restarted.pump(); await settle();
   const st = await restarted.status();
   assert.equal(st.items[0].state, 'completed'); assert.equal((await restarted.history()).get(file(1).fileKey).sizeCheck, 'differs-from-expected');
-  // A transfer removed from the browser's list is requested again with a fresh link.
-  assert.equal(st.items[1].state, 'downloading'); assert.equal(s.acquired.filter(i => i.file.itemId === 'item-2').length, 2);
+  // A transfer removed from the browser's list is requested again with a fresh link, after the backoff.
+  assert.equal(st.items[1].state, 'retry-wait'); assert.equal(st.items[1].error, 'download-removed-from-browser');
+  s.clock.t += 1000; await restarted.pump(); await settle();
+  assert.equal((await restarted.status()).items[1].state, 'downloading'); assert.equal(s.acquired.filter(i => i.file.itemId === 'item-2').length, 2);
 });
 test('work never runs under another saved account and resumes when that account is active again', async () => {
   const s = setup(); s.setAccount(OTHER); await s.engine.enqueue([entry(file(1))]); await settle();

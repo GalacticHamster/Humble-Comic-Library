@@ -450,7 +450,10 @@
         }
         if ((ACTIVE.has(it.state) || it.state === 'paused') && it.downloadId !== null && it.downloadId !== undefined) {
           const [d] = await api.search({ id: it.downloadId }).catch(() => []);
-          if (!d || !ours(it, d)) { move(it, it.state === 'paused' ? 'failed' : 'retry-wait', { error: 'download-removed-from-browser', downloadId: null, nextAttemptAt: now() }); changedIds.push(it.id); continue; }
+          if (!d || !ours(it, d)) {
+            if (it.state === 'paused') { move(it, 'failed', { error: 'download-removed-from-browser', downloadId: null }); changedIds.push(it.id); } else await lost(it);
+            continue;
+          }
           if (await applyBrowserState(it, d)) changedIds.push(it.id);
         }
       }
@@ -462,7 +465,7 @@
       const items = await queue.load(), changedIds = [];
       for (const it of [...items.values()].filter(i => i.state === 'downloading' && Number.isInteger(i.downloadId)).slice(0, 20)) {
         const [d] = await api.search({ id: it.downloadId }).catch(() => []);
-        if (d && !ours(it, d)) { move(it, 'retry-wait', { error: 'download-removed-from-browser', downloadId: null, nextAttemptAt: now() }); changedIds.push(it.id); continue; }
+        if (d && !ours(it, d)) { await lost(it); continue; }
         if (d && await applyBrowserState(it, d)) changedIds.push(it.id);
       }
       if (changedIds.length) await queue.write(changedIds);
@@ -493,15 +496,16 @@
       if (extensionId && d.byExtensionId !== extensionId && (d.byExtensionId !== undefined || requireName)) return false;
       const f = String(d.filename ?? '').replace(/\\/gu, '/');
       if (!f) return !requireName;
-      const name = it.target.split('/').at(-1), dot = name.lastIndexOf('.'), stem = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : '';
-      const pattern = new RegExp('^' + stem.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '(?: ?\\(\\d+\\))?' + ext.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '$', 'u');
+      // The browser may add " (n)" and may change the extension: Chrome on Windows replaces one the
+      // system does not know (.epub) with the server's content type (.zip).
+      const name = it.target.split('/').at(-1), dot = name.lastIndexOf('.'), stem = dot > 0 ? name.slice(0, dot) : name;
+      const pattern = new RegExp('^' + stem.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '(?: ?\\(\\d+\\))?(?:\\.[^./]+)?$', 'u');
       const dirs = it.target.split('/').slice(0, -1).join('/').toLowerCase();
       return pattern.test(f.split('/').at(-1) ?? '') && f.toLowerCase().includes('/' + dirs + '/');
     }
-    async function lost(it) {
-      move(it, 'retry-wait', { error: 'download-removed-from-browser', downloadId: null, nextAttemptAt: now() });
-      await queue.write([it.id]);
-    }
+    // A tracked download that is gone or no longer this item's is retried like any other failure:
+    // counted and backed off, never restarted at once without limit.
+    async function lost(it) { await retryOrFail(it, 'download-removed-from-browser', { downloadId: null }); }
 
     async function command(op, ids = []) {
       return serial(async () => {
