@@ -29,14 +29,16 @@ undocumented and may change.
 ```
 downloads.html / downloads.js        experimental manager page (extension page)
         │  HCL_DL messages (own pages only)
-download-background.js               queue service: plan, enqueue, commands, history
-        │                     │
-download-core.js              download-humble.js
-(provider-neutral)            (Humble adapter)
- planner, queue engine,        inventory, detail parsing, admission,
- path rules, history           action discovery, link signing, tab bridge
-        │                     │  HCL_DL_PROVIDER messages to a Humble tab
-chrome.downloads              content.js → HumbleDownloads.installBridge()
+download-background.js               wiring: database, migration, engine, discovery, policies, folders
+        │                                  │
+provider-neutral                          download-humble.js (Humble adapter)
+ download-store.js      record store       inventory, detail parsing, admission,
+ download-migrate.js    migration          action discovery, link signing, tab bridge
+ download-paths.js      organization             │  HCL_DL_PROVIDER messages to a Humble tab
+ download-core.js       planning, queue     content.js → HumbleDownloads.installBridge()
+ download-discovery.js  metadata discovery
+        │
+chrome.downloads, IndexedDB (hcl-downloads-humble)
 ```
 
 ### Metadata and admission
@@ -46,47 +48,85 @@ chrome.downloads              content.js → HumbleDownloads.installBridge()
 - Each item resolves to one of: `verified`, `not-accessible`, `missing-at-provider`,
   `no-direct-download`, `unresolved`, `not-in-library`. Only `verified` items produce files.
   Identity is by provider identifiers. Title similarity never authorizes a download.
-- Records are saved per account in sharded storage (`dlm:humble`). They hold file facts and a
-  `providerRef` (`purchaseId`, `itemId`, relative link, `downloadKey`, platform, scope), never a
-  signed link. Redemption keys are not read. Only a count is kept.
+- Records are saved per account in the download database:
+  - one `files` record per file;
+  - one `purchases` record per purchase, holding item resolutions, freshness (`observedAt`) and
+    completeness (`status`).
+
+  File records hold file facts and a `providerRef` (`purchaseId`, `itemId`, relative link,
+  `downloadKey`, platform, scope), never a signed link. Redemption keys are not read; only a
+  count is kept.
+- An incomplete later reply never removes files verified before: an unresolved item keeps its
+  earlier files, marked `staleSince`.
+- Discovery is bounded, paced and resumable per purchase (`download-discovery.js`), and never
+  downloads.
 
 ### Planning (deterministic)
 
 - The input is normalized files: `fileKey`, purchase and item titles, content type, format, label,
   size and checksums. `fileKey = humble:<itemId>:<hash(platform|key|link)>`.
-- Policy: format order per content type (books epub > pdf; comics cbz > cbr > pdf > epub;
-  audiobooks mp3 > m4b > m4a > flac > ogg > wav), mode, supplements, layout, and re-download.
+- Policy: format order per content type, mode, supplements, and new copy. The format orders are:
+
+  | Content type | Order |
+  |---|---|
+  | Book | EPUB > PDF |
+  | Comic | CBZ > CBR > PDF > EPUB |
+  | Audiobook | MP3 > M4B > M4A > FLAC > OGG > WAV > ZIP |
+- Preferences choose among each type's edition formats only. Other formats (source code, extras,
+  unknown) are companions and are kept.
 - When an item has several distinct files in the chosen format, all of them are kept. Items with
   no preferred format keep every format. Identical content (same md5 and size) is kept once.
-- Paths: `Humble Library/<Category>/<Purchase>/<file>`. Names are sanitized: reserved device names,
-  shortcut extensions, control and format characters, separators, and leading or trailing dots.
-  Text is NFC-normalized. Limits: segment 80, file 120, path 200. A name clash moves the file into
-  a title folder. A remaining clash gets a ` [hash6]` suffix.
+- Paths come from the saved organization policy (`download-paths.js`):
+  - five layouts;
+  - date prefixes from the purchase date;
+  - bundle and file naming styles;
+  - a configurable root;
+  - a `reference-compatible` preset.
+- A purchase keeps the folder first assigned to it under a policy. A new folder that would match
+  another purchase's gets a stable identity-derived suffix.
+- Names are sanitized:
+  - reserved device names;
+  - shortcut extensions;
+  - control and format characters;
+  - separators;
+  - leading or trailing dots.
+
+  Text is NFC-normalized. Limits: segment 100, file 150, path 200; long paths shorten folders,
+  never the file name.
+- Name clashes are resolved over all of a purchase's files: a clash moves the file into a title
+  folder, and a remaining clash gets a ` [hash6]` suffix.
 - Every entry gets a status: `new`, `completed-before`, `changed-since-download` or
   `already-queued`. Pages send purchase IDs, a policy and chosen `fileKey`s. The background re-plans
   from saved, account-checked metadata. Paths and file facts are never taken from a page.
 
 ### Queue and native downloads
 
-- States: `queued`, `signing`, `starting`, `downloading`, `paused`, `retry-wait`, `completed`,
-  `failed`, `cancelled`, `needs-signin`, `unresolved`. Transitions are checked against an explicit
-  table.
-- Storage: queue `dlq:<provider>:<n>` (32 shards), history `dlh:<provider>:<n>`, control
-  `dlqMeta:<provider>` (`seq`, `paused`, `blocked`, `cooldownUntil`). Operations are serialized.
-  Link signing runs outside the lock and is fenced by an attempt token.
+- States: `queued`, `signing`, `starting`, `downloading`, `paused`, `retry-wait`, `review`,
+  `completed`, `failed`, `cancelled`, `needs-signin`, `unresolved`. Transitions are checked against
+  an explicit table. `review` holds an entry whose outcome cannot be established.
+- Storage: IndexedDB stores `queue`, `attempts`, `history`, `sessions` and `control`, one record per
+  entry, attempt or completed file. Related updates share one transaction. Link signing runs
+  outside transactions and is fenced by a claim token.
+- Each confirmed plan is a session. Held sessions (from migration or an account change) start
+  nothing until released. *Resume all* and new plans never release them.
 - At most 2 concurrent transfers. Each pump runs on a 1-minute alarm and on events.
-- The `starting` state is saved before `downloads.download()` is called. The signed link is passed
-  straight to the browser and never stored.
-- `conflictAction: 'uniquify'` and `saveAs: false`. An existing file is never overwritten. A
-  browser rename is recorded (`renamedByBrowser`). Chrome on Windows may also replace an extension
-  the system doesn't know: Humble's EPUBs, served as `application/zip`, are saved as `.zip`.
-- A browser download belongs to a queue item only if:
+- An attempt record with a one-way URL digest is saved before `downloads.download()` is called. The
+  signed link is passed straight to the browser and never stored.
+- Per-file limits survive restarts: 4 link requests, 3 transfer initiations, 5 resumes. A circuit
+  breaker stops new initiations after repeated replacement or lost transfers, or when a session
+  exceeds its plan's allowance.
+- `conflictAction: 'uniquify'` and `saveAs: false`. An existing file is never overwritten.
+- The intended and browser-assigned names are recorded separately (`nameDiffers`). Chrome takes the
+  extension from the server's own file name (`Content-Disposition` or URL), so Humble EPUBs may be
+  saved as `.zip`. A name difference never causes another transfer.
+- A browser download belongs to a queue entry only if:
   - `byExtensionId` names this extension;
-  - it is in the planned folder;
-  - its name has the planned stem, allowing a ` (n)` suffix and a changed extension.
+  - its URL digest matches the attempt's.
 
-  A download that disappears or stops matching is retried under the transient policy: counted and
-  backed off, never restarted at once.
+  Records from the older download store have no digest, and fall back to the planned folder and stem. A
+  download ID belongs to at most one entry.
+- A transfer that disappears, or whose ID names another download, is looked up again by digest.
+  Otherwise it is held for review, never restarted automatically.
 - Interruptions are classified as:
   - user: cancelled;
   - disk: failed, and the queue is held with `disk-full`;
@@ -109,14 +149,16 @@ chrome.downloads              content.js → HumbleDownloads.installBridge()
 At startup, when the permission is granted, and on every pump, the engine reconciles with
 `downloads.search`:
 
-- `signing` returns to `queued`.
-- `starting` without a download ID searches this extension's downloads by start time and planned
-  name, using the same ownership rule:
-  - exactly one match is adopted;
-  - no match is re-queued;
-  - several matches fail as `ambiguous-start`.
+- `signing` returns to `queued`, and the link request stays counted.
+- `starting` without a saved download ID searches this extension's downloads started since the
+  attempt:
+  - exactly one URL-digest match is adopted;
+  - several matches, or only name-based candidates, are held for review (`ambiguous-start`);
+  - nothing at all is re-queued, with the initiation still counted.
 - Running transfers are compared with the browser's state, so a missed event cannot leave an item
   waiting.
+- Download records from the older download store (`dlq:`, `dlh:`, `dlm:`, `dlqMeta:` in `storage.local`)
+  are migrated once, verified before removal; pending work is held for review.
 
 ### Humble adapter boundary
 
@@ -187,7 +229,8 @@ at once each apply their own concurrency limit.
 | Headless test grant | Needs a test package that moves `downloads` into required permissions | `extensions.webextOptionalPermissionPrompts=false`; the page button is clicked |
 | File contents or checksums | Not readable | Not readable |
 | File existence | `exists` field (best effort) | `exists` field (best effort) |
-| Saved extension | Replaced by content type when the system doesn't know it (`.epub` → `.zip`), seen live on Windows | Not observed live |
+| Saved extension when the server names another one (`Content-Disposition`, final URL) | The server's extension replaces the requested one, even with an `onDeterminingFilename` suggestion; content type alone does not rename | The requested name is kept |
+| Duplicate name from `uniquify` | `name (1).ext` | `name(1).ext` |
 | Live provider validation | Ebook, comic and audiobook samples | Not done |
 
 
@@ -206,19 +249,24 @@ at once each apply their own concurrency limit.
   - manager requests are accepted only from the extension's own pages;
   - Humble registration is accepted only from the top frame of `https://www.humblebundle.com`;
   - the content-script bridge accepts only the extension itself and no tab sender.
-- Account isolation: every metadata record, queue item and history record carries `accountId`.
-  Plans and history show only the active account. Signing re-checks account and scope, and a
-  change holds the queue as `needs-signin`.
+- Account isolation: every account-owned record is keyed by `[accountId, …]`, so provider
+  identifiers are never assumed unique across accounts. Plans and history show only the active
+  account. Signing re-checks account and scope, and a change holds the queue as `needs-signin`.
+  An account change holds the other account's sessions until they are released.
+- Attempts keep a one-way digest of the signed URL (`fnv64:…`) to recognize the transfer, never the
+  URL. The compatibility report's link scan covers `storage.local`, `storage.session` and every
+  download database store.
 - Release seams `TEST_ORIGINS = []` and `TEST_PROVIDER = false` are changed only in development test
   packages, and each test asserts that its replacement applied exactly once.
 - No telemetry, external services, native helper or full-library download. Every download is
   chosen from a plan that the user confirms (above 25 files or 5 GB).
 
-
 Residual risks:
 
 - Completion is reported by the browser, without checksum verification.
-- A user with shell access to the profile can read queue metadata (titles and relative provider
+- Exactly-once transfer is not possible with browser download APIs. Each selected file is
+  transferred at most three times per decision.
+- A user with shell access to the profile can read download metadata (titles and relative provider
   links, no signed links).
 - Provider markup changes break metadata reading until the parser is updated. Such failures are
   reported as `incompatible` and never guessed.
