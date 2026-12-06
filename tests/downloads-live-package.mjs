@@ -21,7 +21,10 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export async function buildValidationPackage({chrome = false} = {}) {
   const out = join(root, 'dist', chrome ? 'download-validation-chrome' : 'download-validation'), stage = join(out, 'package'), extension = join(out, 'extension');
-  await rm(out, {recursive: true, force: true, maxRetries: 10, retryDelay: 200}); await mkdir(stage, {recursive: true}); await mkdir(extension, {recursive: true});
+  // Only the package and extension folders are replaced: live results and the control file beside
+  // them survive a rebuild.
+  for (const dir of [stage, extension]) await rm(dir, {recursive: true, force: true, maxRetries: 10, retryDelay: 200});
+  await mkdir(stage, {recursive: true}); await mkdir(extension, {recursive: true});
   execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(root, 'scripts/package-release.ps1'), '-Target', chrome ? 'Chrome' : 'Firefox', '-OutputDirectory', stage], {windowsHide: true, stdio: 'pipe'});
   const version = JSON.parse(await readFile(join(root, 'manifest.json'), 'utf8')).version;
   execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Expand-Archive -LiteralPath $env:HCL_ZIP -DestinationPath $env:HCL_DIR -Force'], {windowsHide: true, env: {...process.env, HCL_ZIP: join(stage, `Humble-Comic-Library-${version}${chrome ? '' : '-firefox'}.zip`), HCL_DIR: extension}});
