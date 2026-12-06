@@ -144,6 +144,8 @@ test('without module chunk references, the action is found from the purchase pag
   assert(p.requests.filter(r => r.path.startsWith('/_next/')).every(r => r.credentials === 'omit'));
   const d = p.source.report().discovery.at(-1);
   assert.equal(d.source, 'page-scripts'); assert.equal(d.chunkPaths, 0); assert.equal(d.htmlChunkPaths, 3); assert.equal(d.candidates, 1);
+  // Only a shape of where it was found: no hash or number from the path.
+  assert.equal(d.foundIsRouteChunk, true); assert(!/\d/u.test(d.foundPathShape) && d.foundPathShape.startsWith('/_next/static/chunks/app/'), d.foundPathShape);
   assert.deepEqual([...H.htmlChunkPaths('<script src="/_next/static/chunks/a.js"></script><script src="/_next/static/chunks/app/x/page-1.js"></script>')], ['/_next/static/chunks/app/x/page-1.js', '/_next/static/chunks/a.js']);
 });
 test('a changed action identifier is rediscovered once; a persistent mismatch stops as incompatible', async () => {

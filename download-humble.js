@@ -376,7 +376,12 @@
         const source = await r.text();
         if (source.length > 4000000) continue;
         for (const a of actionIn(source)) found.add(a);
-        if (found.size) { entry.foundInChunk = index + 1; break; }
+        if (found.size) {
+          // Where the action was found, as a path shape only (hashes and numbers replaced), to tune the reading order.
+          entry.foundInChunk = index + 1; entry.foundPathShape = path.replace(/[0-9a-f]{8,}/giu, 'h').replace(/\d+/gu, 'n').slice(0, 120);
+          entry.foundIsRouteChunk = path.includes('/chunks/app/');
+          break;
+        }
       }
       remember(trace.discovery, { ...entry, candidates: found.size, identifierLength: found.size === 1 ? [...found][0].length : null, changed: found.size === 1 && action !== null && !found.has(action) });
       if (found.size !== 1) throw fail('incompatible', 'Could not identify the Library download action.');
@@ -467,7 +472,9 @@
 
   // ------------------------------------------------------------ background side
   // Humble tabs that announced themselves; the most recent first. Kept for the browser session only.
-  function createRemote({ tabs, session, timeoutMs = 90000 }) {
+  // A first request in a fresh Humble tab may discover the action from up to 40 paced scripts
+  // (about a minute) before signing: the reply is awaited long enough not to be dropped.
+  function createRemote({ tabs, session, timeoutMs = 180000 }) {
     const KEY_TABS = 'hclDownloadProviderTabs';
     const list = async () => { try { return (await session.get({ [KEY_TABS]: [] }))[KEY_TABS].filter(Number.isInteger); } catch { return []; } };
     const save = async v => { try { await session.set({ [KEY_TABS]: v.slice(0, 5) }); } catch {} };
