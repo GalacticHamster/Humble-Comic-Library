@@ -16,7 +16,7 @@ import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 
 const ALL = {mode: 'all', supplemental: true, layout: 'type-purchase', redownload: false}, PREFERRED = {mode: 'preferred', supplemental: true, layout: 'type-purchase', redownload: false};
-const WANT = {ebook: {type: 'book', formats: ['epub', 'pdf']}, comic: {type: 'comic', formats: ['cbz', 'cbr', 'pdf']}, audiobook: {type: 'audiobook', formats: ['mp3', 'm4b', 'm4a']}, supplement: {type: null, formats: null}};
+const WANT = {ebook: {type: 'book', formats: ['epub', 'pdf']}, comic: {type: 'comic', formats: ['cbz', 'cbr', 'pdf']}, audiobook: {type: 'audiobook', formats: ['mp3', 'm4b', 'm4a', 'zip']}, supplement: {type: null, formats: null}};
 const UNFINISHED = i => !['completed', 'cancelled'].includes(i.state);
 
 export async function run(ctx, cmd) {
@@ -145,24 +145,30 @@ export async function run(ctx, cmd) {
     const want = WANT[kind]; assert(want, 'unknown kind ' + kind);
     const candidates = recent(inventory.purchases.filter(p => !want.type || p.contentTypes.includes(want.type))).slice(0, INSPECT);
     const limit = Math.min(MAX_FILE, BUDGET - ledger.bytes, ledger.files.some(f => f.contentType) ? Infinity : 50 * 1024 * 1024);
-    let best = null;
+    let best = null; const smallest = {};
     for (const p of candidates) {
       const d = await details(p); if (!d.all) continue;
       const plan = await request('plan', {purchaseIds: [p.purchaseId], policy: ALL});
       for (const e of plan.entries) {
-        if (e.expectedSize === null || e.expectedSize > limit || e.status !== 'new') continue;
         if (kind === 'supplement' ? !e.supplemental : e.supplemental || e.contentType !== want.type || !want.formats.includes(e.format)) continue;
+        if (e.expectedSize !== null && e.status === 'new') smallest[e.format] = Math.min(smallest[e.format] ?? Infinity, e.expectedSize);
+        if (e.expectedSize === null || e.expectedSize > limit || e.status !== 'new') continue;
         if (!best || e.expectedSize < best.entry.expectedSize) best = {purchaseId: p.purchaseId, entry: e};
       }
       if (best) break;
     }
+    if (!best) say(`smallest matching ${kind} file by format (MiB): ${JSON.stringify(Object.fromEntries(Object.entries(smallest).map(([k, v]) => [k, +(v / 1048576).toFixed(2)])))}`);
     return {best, limit};
   }
   async function download({purchaseId, entry}) {
     say(`downloading one ${entry.contentType} ${entry.format}${entry.supplemental ? ' supplement' : ''} file of ${(entry.expectedSize / 1048576).toFixed(2)} MiB (Humble's size)…`);
     const before = await folderBytes();
+    // Earlier (cancelled) entries for the same file stay listed: follow only the new one.
+    const earlier = new Set((await request('state')).items.filter(i => i.fileKey === entry.fileKey).map(i => i.id));
     const q = await request('enqueue', {purchaseIds: [purchaseId], policy: ALL, fileKeys: [entry.fileKey]});
     assert.equal(q.added, 1, 'exactly one file queued');
+    const fresh = (await request('state')).items.filter(i => i.fileKey === entry.fileKey && !earlier.has(i.id));
+    assert.equal(fresh.length, 1, 'one new queue entry'); const itemId = fresh[0].id;
     const until = Date.now() + 20 * 60000; let item;
     for (;;) {
       // Tripwire: anything beyond the one planned file stops every transfer at once.
@@ -174,7 +180,8 @@ export async function run(ctx, cmd) {
         ledger.bytes += now.bytes - before.bytes; ledger.files.push({at: new Date().toISOString(), note: 'tripwire', bytes: now.bytes - before.bytes, files: now.count - before.count}); await saveLedger();
         throw Error(`tripwire: ${now.count - before.count} files, ${((now.bytes - before.bytes) / 1048576).toFixed(2)} MiB arrived for one planned file; queue paused and cancelled`);
       }
-      item = (await request('state')).items.find(i => i.fileKey === entry.fileKey);
+      item = (await request('state')).items.find(i => i.id === itemId);
+      if (item?.state !== s.lastState) { say(`  queue entry: ${item?.state}${item?.error ? ' (' + item.error + ')' : ''}`); s.lastState = item?.state; }
       if (['completed', 'failed', 'unresolved', 'cancelled', 'needs-signin'].includes(item?.state)) break;
       if (Date.now() > until) throw Error('download did not finish: ' + item?.state);
       await pause(1000);
@@ -208,6 +215,8 @@ export async function run(ctx, cmd) {
       if (row.state !== 'completed') break;
     }
   } finally {
+    const queue = await request('state').catch(() => null);
+    if (queue) say(`queue: ${JSON.stringify(queue.items.reduce((o, i) => { o[i.state] = (o[i.state] ?? 0) + 1; return o; }, {}))}${queue.paused ? ' (paused)' : ''}${queue.blocked ? ' (held: ' + queue.blocked.reason + ')' : ''}`);
     const {report} = await request('diagnostics').catch(() => ({}));
     const stamp = new Date().toISOString().replace(/[:.]/gu, '-'), file = join(OUT, `live-results-${stamp}.json`);
     await writeFile(file, JSON.stringify({command: cmd, results, report: report ?? null}, null, 2));
