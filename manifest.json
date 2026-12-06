@@ -39,6 +39,7 @@
         "library-entitlements.js",
         "library-browser.js",
         "shared.js",
+        "download-paths.js",
         "download-core.js",
         "download-humble.js",
         "collection-mappings.js",

@@ -7,10 +7,13 @@ export const copy = v => JSON.parse(JSON.stringify(v));
 export const ACCOUNT = '11111111-1111-4111-8111-111111111111', OTHER = '22222222-2222-4222-8222-222222222222';
 export const settle = async (n = 40) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
 
-export function load(files, extra = {}) {
+// Loads source files into a fresh context. sources: file -> replacement source text, appended after
+// files (negative controls run a deliberately altered copy of a module).
+export function load(files, extra = {}, sources = {}) {
   const context = vm.createContext({console, URL, TextEncoder, TextDecoder, FormData, AbortSignal, Date, crypto: webcrypto, setTimeout, clearTimeout, structuredClone, ...extra});
   context.globalThis = context;
   for (const file of files) vm.runInContext(fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8'), context, {filename: file});
+  for (const [file, source] of Object.entries(sources)) vm.runInContext(source, context, {filename: file});
   return context;
 }
 

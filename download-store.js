@@ -66,27 +66,32 @@
   const prefixRange = (prefix, after) => ({ lower: after !== undefined ? [...prefix, after] : prefix, lowerOpen: after !== undefined, upper: [...prefix, []] });
 
   // ---------------------------------------------------------------- memory backend
+  // Each store keeps its records and, per index (and for the primary key, '$'), an ordered array of
+  // [index key, primary key, encoded primary key] maintained on every write, so lookups and range
+  // queries are binary searches, as in a B-tree, rather than scans.
   function memory(name = 'memory') {
-    const data = Object.fromEntries(Object.keys(SCHEMA).map(s => [s, new Map()]));
-    const stats = { transactions: 0, puts: 0, deletes: 0, bytesWritten: 0 };
-    let tail = Promise.resolve(), failNext = null;
     const encode = k => JSON.stringify(k);
     const clone = v => structuredClone(v);
-    function check(store, value, pending) {
-      const s = SCHEMA[store], key = keyOf(value, s.keyPath);
-      if (!validKey(key)) throw Object.assign(Error(`DataError: invalid key for ${store}`), { name: 'DataError' });
-      for (const [iname, idx] of Object.entries(s.indexes ?? {})) {
-        if (!idx.unique) continue;
-        const ik = keyOf(value, idx.keyPath); if (!validKey(ik)) continue;
-        for (const [k, other] of pending) if (k !== encode(key) && other && validKey(keyOf(other, idx.keyPath)) && cmp(keyOf(other, idx.keyPath), ik) === 0) throw Object.assign(Error(`ConstraintError: ${store}.${iname}`), { name: 'ConstraintError' });
-      }
-      return key;
+    const empty = s => ({ rows: new Map(), order: Object.fromEntries(['$', ...Object.keys(SCHEMA[s].indexes ?? {})].map(i => [i, []])) });
+    let data = Object.fromEntries(Object.keys(SCHEMA).map(s => [s, empty(s)]));
+    const stats = { transactions: 0, puts: 0, deletes: 0, bytesWritten: 0 };
+    let tail = Promise.resolve(), failNext = null;
+    const pathOf = (s, i) => i === '$' ? SCHEMA[s].keyPath : SCHEMA[s].indexes[i].keyPath;
+    const entryCmp = (a, b) => cmp(a[0], b[0]) || cmp(a[1], b[1]);
+    // First position whose entry is not below target (or above it, when after is set).
+    function bound(arr, k, after = false) {
+      let lo = 0, hi = arr.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1, c = cmp(arr[mid][0], k); if (c < 0 || after && c === 0) lo = mid + 1; else hi = mid; }
+      return lo;
     }
-    function inRange(k, r) {
-      if (!r) return true;
-      if (r.lower !== undefined) { const c = cmp(k, r.lower); if (c < 0 || c === 0 && r.lowerOpen) return false; }
-      if (r.upper !== undefined) { const c = cmp(k, r.upper); if (c > 0 || c === 0 && r.upperOpen) return false; }
-      return true;
+    function locate(arr, entry) { let lo = 0, hi = arr.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (entryCmp(arr[mid], entry) < 0) lo = mid + 1; else hi = mid; } return lo; }
+    function unindex(st, s, value) {
+      const pk = keyOf(value, SCHEMA[s].keyPath);
+      for (const i of Object.keys(st.order)) { const k = keyOf(value, pathOf(s, i)); if (!validKey(k)) continue; const arr = st.order[i], at = locate(arr, [k, pk]); if (arr[at] && entryCmp(arr[at], [k, pk]) === 0) arr.splice(at, 1); }
+    }
+    function index(st, s, value) {
+      const pk = keyOf(value, SCHEMA[s].keyPath), enc = encode(pk);
+      for (const i of Object.keys(st.order)) { const k = keyOf(value, pathOf(s, i)); if (!validKey(k)) continue; const arr = st.order[i]; arr.splice(locate(arr, [k, pk]), 0, [k, pk, enc]); }
     }
     function tx(stores, mode, fn) {
       const names = [].concat(stores);
@@ -94,29 +99,46 @@
       const run = async () => {
         stats.transactions++;
         // Writes go to a working copy of each touched store and replace the originals only on success.
-        const work = new Map(), view = s => { if (!names.includes(s)) throw Error(`Store ${s} is not in this transaction.`); if (!work.has(s)) work.set(s, new Map(data[s])); return work.get(s); };
+        const work = new Map();
+        const read = s => { if (!names.includes(s)) throw Error(`Store ${s} is not in this transaction.`); return work.get(s) ?? data[s]; };
+        const write = s => { read(s); if (!work.has(s)) { const st = data[s]; work.set(s, { rows: new Map(st.rows), order: Object.fromEntries(Object.entries(st.order).map(([i, a]) => [i, a.slice()])) }); } return work.get(s); };
         let written = 0, puts = 0, deletes = 0;
         const t = {
-          async get(s, key) { const v = view(s).get(encode(key)); return v === undefined ? undefined : clone(v); },
+          async get(s, key) { const v = read(s).rows.get(encode(key)); return v === undefined ? undefined : clone(v); },
           async put(s, value) {
             if (mode !== 'readwrite') throw Error('ReadOnlyError');
             if (failNext && failNext(s, value)) { failNext = null; throw Object.assign(Error('Simulated storage failure'), { name: 'AbortError' }); }
-            const copy = clone(value), m = view(s), key = check(s, copy, m);
-            m.set(encode(key), copy); written += JSON.stringify(copy).length; puts++;
+            const copy = clone(value), key = keyOf(copy, SCHEMA[s].keyPath);
+            if (!validKey(key)) throw Object.assign(Error(`DataError: invalid key for ${s}`), { name: 'DataError' });
+            const st = write(s), enc = encode(key);
+            for (const [i, idx] of Object.entries(SCHEMA[s].indexes ?? {})) {
+              if (!idx.unique) continue;
+              const k = keyOf(copy, idx.keyPath); if (!validKey(k)) continue;
+              const arr = st.order[i], at = bound(arr, k);
+              if (arr[at] && cmp(arr[at][0], k) === 0 && arr[at][2] !== enc) throw Object.assign(Error(`ConstraintError: ${s}.${i}`), { name: 'ConstraintError' });
+            }
+            const old = st.rows.get(enc); if (old) unindex(st, s, old);
+            st.rows.set(enc, copy); index(st, s, copy);
+            written += JSON.stringify(copy).length; puts++;
           },
-          async delete(s, key) { if (mode !== 'readwrite') throw Error('ReadOnlyError'); view(s).delete(encode(key)); deletes++; },
-          async query(s, { index, prefix, after, range, limit = Infinity, reverse = false } = {}) {
-            const def = SCHEMA[s], kp = index ? def.indexes[index].keyPath : def.keyPath, r = prefix ? prefixRange(prefix, after) : range;
-            const rows = [];
-            for (const v of view(s).values()) { const k = keyOf(v, kp); if (validKey(k) && inRange(k, r)) rows.push([k, keyOf(v, def.keyPath), v]); }
-            rows.sort((a, b) => cmp(a[0], b[0]) || cmp(a[1], b[1]));
-            if (reverse) rows.reverse();
-            return rows.slice(0, limit).map(x => clone(x[2]));
+          async delete(s, key) { if (mode !== 'readwrite') throw Error('ReadOnlyError'); const st = write(s), enc = encode(key), old = st.rows.get(enc); if (old) { unindex(st, s, old); st.rows.delete(enc); } deletes++; },
+          async query(s, { index: idx, prefix, after, range, limit = Infinity, reverse = false } = {}) {
+            const st = read(s), arr = st.order[idx ?? '$'], r = prefix ? prefixRange(prefix, after) : range ?? {};
+            let from = r.lower === undefined ? 0 : bound(arr, r.lower, Boolean(r.lowerOpen));
+            let to = r.upper === undefined ? arr.length : bound(arr, r.upper, !r.upperOpen);
+            const out = [];
+            if (!reverse) for (let i = from; i < to && out.length < limit; i++) out.push(clone(st.rows.get(arr[i][2])));
+            else for (let i = to - 1; i >= from && out.length < limit; i--) out.push(clone(st.rows.get(arr[i][2])));
+            return out;
           },
-          async count(s, o = {}) { return (await t.query(s, o)).length; }
+          async count(s, { index: idx, prefix, after, range } = {}) {
+            const arr = read(s).order[idx ?? '$'], r = prefix ? prefixRange(prefix, after) : range ?? {};
+            const from = r.lower === undefined ? 0 : bound(arr, r.lower, Boolean(r.lowerOpen)), to = r.upper === undefined ? arr.length : bound(arr, r.upper, !r.upperOpen);
+            return Math.max(0, to - from);
+          }
         };
         const result = await fn(t);
-        for (const [s, m] of work) data[s] = m;
+        for (const [s, st] of work) data[s] = st;
         stats.puts += puts; stats.deletes += deletes; stats.bytesWritten += written;
         return result;
       };
@@ -127,8 +149,8 @@
       name, backend: 'memory', tx, stats,
       // Test hook: the next put matching the predicate fails, aborting its transaction.
       failNextPut(predicate) { failNext = predicate; },
-      async close() {}, async destroy() { for (const s of Object.keys(data)) data[s] = new Map(); },
-      snapshot() { return Object.fromEntries(Object.entries(data).map(([s, m]) => [s, [...m.values()].map(clone)])); }
+      async close() {}, async destroy() { data = Object.fromEntries(Object.keys(SCHEMA).map(s => [s, empty(s)])); },
+      snapshot() { return Object.fromEntries(Object.entries(data).map(([s, st]) => [s, [...st.rows.values()].map(clone)])); }
     };
   }
 

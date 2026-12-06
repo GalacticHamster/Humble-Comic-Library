@@ -65,6 +65,7 @@ async function installedDownloadChecks(phase, config) {
     check(detail.outcome === 'parsed' && detail.shape.components === 1 && detail.shape.purchaseIdMatches === true && detail.shape.items === 2 && detail.shape.linkKinds.relative === 4 && detail.shape.labels.EPUB === 1, 'detail shape: ' + JSON.stringify(detail));
     check(signing.length === 3 && signing.every(e => e.shape.ok === true && e.shape.linkMatch && e.shape.queryParameterNames.includes('token') && Object.keys(e.shape.hosts).length === 1), 'signing shape: ' + JSON.stringify(signing));
     check(report.provider.discovery.at(-1).candidates === 1 && report.provider.discovery.at(-1).foundInChunk >= 1, 'discovery: ' + JSON.stringify(report.provider.discovery));
+    check(report.storage.database.storesWithLinks.length === 0 && report.storage.database.stores.attempts === 3, 'the download database holds no link: ' + JSON.stringify(report.storage.database));
     check(report.storage.local.keysWithLinks.length === 0 && report.history.length === 3 && report.history.every(h => h.sizeCheck === 'matches-expected'), 'report storage and history: ' + JSON.stringify([report.storage, report.history]));
     checks.push('the compatibility report describes page, discovery and signing structure without identifiers, titles or links');
     const s = await request('state');
@@ -85,15 +86,27 @@ async function installedDownloadChecks(phase, config) {
     check(queued.added === 3, 'three files queued');
     await until('three completed downloads', async () => (await request('state')).counts.completed === 3);
     const history = await request('history');
-    check(history.length === 3 && history.every(h => h.evidence === 'browser-reported-complete' && h.sizeCheck === 'matches-expected' && !h.renamedByBrowser), 'completion records: ' + JSON.stringify(history));
+    check(history.length === 3 && history.every(h => h.evidence === 'browser-reported-complete' && h.sizeCheck === 'matches-expected' && !h.nameDiffers && h.actualName === h.intendedName), 'completion records: ' + JSON.stringify(history));
     checks.push('native downloads started from just-in-time links and recorded on completion');
     const again = await request('enqueue', { purchaseIds: ['purchase-1'], policy: {}, fileKeys: plan.entries.filter(e => e.include).map(e => e.fileKey) });
     check(again.added === 0 && again.skipped.every(s => s.reason === 'completed-before'), 'completed files are not downloaded again'); checks.push('incremental: completed files are skipped');
     await planAndQueue('purchase-1', ['prose.epub'], { redownload: true });
-    await until('redownload', async () => (await request('history')).some(h => h.target.endsWith('/prose.epub') && h.renamedByBrowser));
-    checks.push('an explicit redownload never overwrites: the browser renamed the new copy');
+    await until('redownload', async () => (await request('history')).some(h => h.intendedPath.endsWith('/prose.epub') && h.nameDiffers && /^prose ?\(1\)\.epub$/u.test(h.actualName)));
+    checks.push('an explicit new copy never overwrites: the browser renamed it, and the actual name is recorded beside the intended one');
 
-    await request('metadata', { purchaseId: 'purchase-2' });
+    // Organization: the reference-compatible folders, and stable folder assignments.
+    const ref = await request('preview', { purchaseIds: ['purchase-1'], organization: { preset: 'reference-compatible' } });
+    check(ref.folders[0].folder === '000000_SyntheticShelf' && ref.folders[0].example.startsWith('Humble Library/Books/Comics/000000_SyntheticShelf/') && ref.folders[0].state === 'new', 'reference-compatible preview: ' + JSON.stringify(ref));
+    const same = await request('preview', { purchaseIds: ['purchase-1'] });
+    check(same.folders[0].state === 'existing' && same.folders[0].folder === 'Humble Book Bundle_ Synthetic Shelf', 'the folder first used is kept: ' + JSON.stringify(same));
+    checks.push('folder previews: the reference-compatible convention, and a purchase keeps the folder it was first given');
+
+    // Background discovery reads the purchase not read yet, and starts nothing.
+    const queuedBefore = (await request('state')).items.length;
+    const marked = await request('discover', { mode: 'new' });
+    check(marked.marked === 1, 'one new purchase to read: ' + JSON.stringify(marked));
+    await until('background discovery finished', async () => { const d = (await request('state')).discovery; return d && d.counts.pending === 0 && d.counts.complete === 2 && !d.running; });
+    check((await request('state')).items.length === queuedBefore, 'discovery queued nothing'); checks.push('background discovery reads new purchases and never queues a download');
     await planAndQueue('purchase-2', ['expiring.epub']);
     await until('expired link replaced', async () => (await item('expiring.epub'))?.state === 'completed');
     check(signs['expiring.epub'] === 2, 'a fresh link was requested after the expired one'); checks.push('an expired link (HTTP 403) is replaced by a fresh one and completes');
@@ -125,10 +138,16 @@ async function installedDownloadChecks(phase, config) {
     await planAndQueue('purchase-1', ['comic vol 2.cbz'], { redownload: true });
     await chrome.storage.local.set({ humbleAccountId: OTHER });
     await request('command', { action: 'resume-all' }); await sleep(1500);
-    const held = await item('comic vol 2.cbz');
-    check(held.state === 'queued' && held.held, 'held while another saved account is active: ' + held.state); checks.push('queued work never runs under another saved account');
-    await chrome.storage.local.set({ humbleAccountId: ACCOUNT }); await request('command', { action: 'resume-all' });
-    await until('runs when its account is active again', async () => (await item('comic vol 2.cbz'))?.state === 'completed');
+    // The queue view belongs to the active account: the other account's entry is not listed, and no link was requested for it.
+    const signedBefore = signs['comic vol 2.cbz'] ?? 0;
+    check(!(await item('comic vol 2.cbz')) && (signs['comic vol 2.cbz'] ?? 0) === signedBefore, 'held while another saved account is active'); checks.push('queued work never runs under another saved account, and is not shown under it');
+    await chrome.storage.local.set({ humbleAccountId: ACCOUNT }); await request('command', { action: 'resume-all' }); await sleep(1500);
+    check((await item('comic vol 2.cbz')).state === 'queued', 'switching back does not silently release it');
+    const waiting = (await request('sessions')).filter(x => x.status === 'held' && x.held.reason === 'account-changed' && x.open);
+    check(waiting.length >= 1, 'held sessions are listed for review: ' + JSON.stringify(await request('sessions')));
+    for (const x of waiting) await request('session-command', { action: 'release', sessionId: x.id });
+    await until('runs once released', async () => (await item('comic vol 2.cbz'))?.state === 'completed');
+    checks.push('switching back to the account does not silently release its work; releasing the reviewed session does');
 
     const stored = JSON.stringify(await chrome.storage.local.get(null));
     check(!stored.includes('SYNTHETIC_SECRET') && !stored.includes('127.0.0.1'), 'no download links in extension storage'); checks.push('no signed links are stored');
@@ -158,7 +177,7 @@ async function installedDownloadChecks(phase, config) {
   }
   if (phase === 'restart') {
     await until('download finished across the background restart is recorded', async () => (await item('restart.epub'))?.state === 'completed');
-    const h = (await request('history')).find(r => r.target.endsWith('/restart.epub'));
+    const h = (await request('history')).find(r => r.intendedPath.endsWith('/restart.epub'));
     check(h?.sizeCheck === 'matches-expected', 'restart completion recorded'); checks.push('a transfer that finished while the background was stopped is reconciled');
     const s = await request('state');
     return { checks, targets: s.items.filter(i => i.state === 'completed').map(i => i.target), counts: s.counts };

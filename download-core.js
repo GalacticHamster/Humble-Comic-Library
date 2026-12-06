@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Galactic Hamster
-/* Provider-neutral download management: the downloadable-file model, path sanitization, planning,
-   sharded persistent storage, the download queue and native browser download integration.
+/* Provider-neutral download management: the downloadable-file model, planning, and the download
+   queue on a record store (download-store.js), with native browser download integration.
    Nothing here knows how a provider authenticates, lists entitlements or signs links. A provider
    adapter supplies normalized files and a just-in-time `acquire` that returns a short-lived URL.
-   Signed URLs are never stored, exported or logged by this module. */
+   Signed URLs are never stored, exported or logged by this module: a transfer keeps only a one-way
+   digest of its URL, to recognize it in the browser's download list.
+
+   Safeguards against unintended repeated transfers, independent of one another:
+   - every native transfer initiation is written to the attempt journal before the browser is asked;
+   - per-file limits on link requests, initiations and resumes survive restarts;
+   - a transfer whose outcome cannot be established is held for review, never restarted;
+   - a circuit breaker stops new initiations after repeated anomalies (replacement or lost
+     transfers), or when a session initiates more transfers than its confirmed plan allows. */
 (function (global) {
   'use strict';
+  const P = global.LibraryDownloadPaths;
+  if (!P) throw Error('download-paths.js must load before download-core.js.');
   const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
   const int = (v, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(v) && v >= 0 && v <= max ? v : null;
   const iso = v => typeof v === 'string' && Number.isFinite(Date.parse(v)) ? new Date(v).toISOString() : null;
@@ -14,53 +24,7 @@
   const TOKEN = /^[a-z0-9][a-z0-9_-]{0,31}$/u;
   const CONTENT_TYPES = new Set(['book', 'comic', 'audiobook', 'video', 'software', 'game', 'unknown']);
   const cleanText = (v, max = 300) => typeof v === 'string' ? v.replace(/[\p{Cc}\p{Cf}]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, max) : '';
-
-  // 64-bit FNV-1a as 16 hex characters. Used for storage sharding and short stable suffixes only,
-  // never as an identity or integrity check.
-  function hash(value) {
-    let h = 0xcbf29ce484222325n;
-    for (const byte of new TextEncoder().encode(String(value))) { h ^= BigInt(byte); h = (h * 0x100000001b3n) & 0xffffffffffffffffn; }
-    return h.toString(16).padStart(16, '0');
-  }
-
-  // ---------------------------------------------------------------- paths
-  // Relative paths under the browser's download directory. Each segment is rewritten so that Chrome
-  // and Firefox accept it unchanged on Windows, macOS and Linux: no separators, traversal, reserved
-  // device names, control/format characters, leading or trailing dots and spaces.
-  const RESERVED = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)$/iu;
-  const SHORTCUT = /^(?:lnk|local|url|scf|desktop|webloc|inetloc)$/iu;
-  const LIMITS = Object.freeze({ segment: 80, file: 120, path: 200 });
-  const codePoints = (s, max) => { const cp = [...s]; return cp.length > max ? cp.slice(0, max).join('') : s; };
-  function segment(raw, { max = LIMITS.segment, fallback = 'Untitled' } = {}) {
-    let s = typeof raw === 'string' ? raw : '';
-    s = s.normalize('NFC').replace(/[\ud800-\udfff]/gu, '_'); // with the u flag only lone surrogates match
-    s = s.replace(/[\p{Cc}\p{Cf}\p{Co}]+/gu, ' ').replace(/[<>:"/\\|?*]/gu, '_').replace(/\s+/gu, ' ').trim();
-    s = s.replace(/^[.\s]+/u, '').replace(/[.\s]+$/u, '');
-    if (!s) s = fallback;
-    if (RESERVED.test(s.split('.')[0].trim())) s = '_' + s;
-    s = codePoints(s, max).replace(/[.\s]+$/u, '');
-    return s || fallback;
-  }
-  function fileName(raw, { max = LIMITS.file, fallback = 'download' } = {}) {
-    const base = (typeof raw === 'string' ? raw : '').split(/[\\/]/u).filter(Boolean).at(-1) ?? '';
-    const m = /^(.*?)(?:\.([A-Za-z0-9]{1,10}))?$/su.exec(base.trim());
-    let stem = m?.[1] ?? '', ext = m?.[2] ?? '';
-    if (!stem && ext) { stem = ext; ext = ''; }
-    if (ext && SHORTCUT.test(ext)) { stem = stem + '_' + ext; ext = ''; }
-    const s = segment(stem, { max: Math.max(1, max - (ext ? ext.length + 1 : 0)), fallback });
-    return ext ? `${s}.${ext}` : s;
-  }
-  // Joins already sanitized segments; refuses anything that could escape the download directory.
-  function joinPath(segments) {
-    if (!Array.isArray(segments) || !segments.length || segments.length > 8) throw Error('Invalid download path.');
-    for (const s of segments) if (typeof s !== 'string' || !s || s === '.' || s === '..' || /[\\/:\u0000-\u001f]/u.test(s) || s !== s.trim() || /^\.|\.$/u.test(s)) throw Error('Invalid download path segment.');
-    const path = segments.join('/');
-    if ([...path].length > LIMITS.path) throw Error('Download path is too long.');
-    return path;
-  }
-  function validRelativePath(path) {
-    try { return typeof path === 'string' && joinPath(path.split('/')) === path; } catch { return false; }
-  }
+  const { hash, segment, fileName, joinPath, validRelativePath, LIMITS } = P;
 
   // ---------------------------------------------------------------- files
   // A downloadable file as every provider must describe it. `providerRef` is opaque to the engine:
@@ -97,24 +61,30 @@
     preferences: Object.freeze({
       book: Object.freeze(['epub', 'pdf']),
       comic: Object.freeze(['cbz', 'cbr', 'pdf', 'epub']),
-      audiobook: Object.freeze(['mp3', 'm4b', 'm4a', 'flac', 'ogg', 'wav'])
+      audiobook: Object.freeze(['mp3', 'm4b', 'm4a', 'flac', 'ogg', 'wav', 'zip'])
     }),
     // Content types whose every preferred format is kept, not only the first one available.
     keepAllPreferred: Object.freeze([]),
     selectedFormats: Object.freeze([]),
     supplemental: true,
-    layout: 'type-purchase', // type-purchase | purchase
     redownload: false
   });
-  const CATEGORY = { book: 'Books', comic: 'Comics', audiobook: 'Audiobooks', video: 'Video', software: 'Software', game: 'Games' };
+  // Formats that are alternative editions of the same content, per type. Preferences choose among
+  // these only; any other format (source code, extras, unknown) is a companion file and is kept.
+  const EDITIONS = Object.freeze({
+    book: new Set(['epub', 'pdf', 'mobi', 'azw3', 'azw', 'prc', 'kfx', 'fb2', 'djvu', 'txt', 'lit']),
+    comic: new Set(['cbz', 'cbr', 'cb7', 'pdf', 'epub', 'mobi', 'azw3']),
+    audiobook: new Set(['mp3', 'm4b', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wav', 'zip'])
+  });
   function policyOf(raw = {}) {
     const p = { ...DEFAULT_POLICY, ...(object(raw) ? raw : {}) };
-    if (!['preferred', 'all', 'selected'].includes(p.mode) || !['type-purchase', 'purchase'].includes(p.layout)) throw Error('Invalid download policy.');
+    if (!['preferred', 'all', 'selected'].includes(p.mode)) throw Error('Invalid download policy.');
     const formats = v => Array.isArray(v) ? [...new Set(v.filter(x => typeof x === 'string' && /^[a-z0-9]{1,12}$/u.test(x)))] : [];
     p.preferences = Object.fromEntries(Object.entries(object(p.preferences) ? p.preferences : {}).filter(([k]) => CONTENT_TYPES.has(k)).map(([k, v]) => [k, formats(v)]));
     p.selectedFormats = formats(p.selectedFormats);
     p.keepAllPreferred = Array.isArray(p.keepAllPreferred) ? p.keepAllPreferred.filter(k => CONTENT_TYPES.has(k)) : [];
     p.supplemental = p.supplemental !== false; p.redownload = p.redownload === true;
+    delete p.layout;
     return p;
   }
   // Chooses files for one item (a title within a purchase). Every distinct file of a chosen format is
@@ -122,15 +92,19 @@
   function chooseForItem(files, policy) {
     const chosen = [], excluded = [], notes = [];
     const main = files.filter(f => !f.supplemental), extra = files.filter(f => f.supplemental);
+    const type = main[0]?.contentType, editions = EDITIONS[type];
     const formats = [...new Set(main.map(f => f.format))];
     let keep;
     if (policy.mode === 'all') keep = new Set(formats);
     else if (policy.mode === 'selected') keep = new Set(formats.filter(f => policy.selectedFormats.includes(f)));
     else {
-      const prefs = policy.preferences[main[0]?.contentType] ?? [];
-      const available = prefs.filter(f => formats.includes(f));
-      if (!prefs.length || !available.length) { keep = new Set(formats); if (prefs.length && formats.length) notes.push('no-preferred-format'); }
-      else keep = new Set(policy.keepAllPreferred.includes(main[0].contentType) ? available : available.slice(0, 1));
+      const prefs = policy.preferences[type] ?? [];
+      const alternatives = editions ? formats.filter(f => editions.has(f)) : formats;
+      const companions = editions ? formats.filter(f => !editions.has(f)) : [];
+      const available = prefs.filter(f => alternatives.includes(f));
+      if (!prefs.length || !available.length) { keep = new Set(formats); if (prefs.length && alternatives.length) notes.push('no-preferred-format'); }
+      else keep = new Set([...(policy.keepAllPreferred.includes(type) ? available : available.slice(0, 1)), ...companions]);
+      if (companions.length && available.length) notes.push('companion-files-kept');
     }
     for (const f of main) (keep.has(f.format) ? chosen : excluded).push(keep.has(f.format) ? f : { file: f, reason: 'format-not-selected' });
     for (const f of extra) (policy.supplemental ? chosen : excluded).push(policy.supplemental ? f : { file: f, reason: 'supplemental-excluded' });
@@ -139,39 +113,15 @@
     if ([...perFormat.values()].some(n => n > 1)) notes.push('multiple-files-same-format');
     return { chosen, excluded, notes };
   }
-  // Paths: <root>/<category>/<purchase>/<file>, or <root>/<purchase>/<file>. Distinct files that
-  // would share a name move into a title folder; any remaining clash gets a short stable suffix.
-  function layoutPaths(files, { root, layout }) {
-    const dir = f => [segment(root, { fallback: 'Downloads' }), ...(layout === 'type-purchase' ? [CATEGORY[f.contentType] ?? 'Other'] : []), segment(f.purchaseTitle)];
-    const key = parts => parts.join('/').toLowerCase();
-    const first = new Map();
-    for (const f of files) { const k = key([...dir(f), f.fileName]); first.set(k, (first.get(k) ?? 0) + 1); }
-    const paths = new Map(), used = new Set(), conflicts = [];
-    for (const f of files) {
-      let parts = [...dir(f), f.fileName];
-      if (first.get(key(parts)) > 1) { parts = [...dir(f), segment(f.itemTitle), f.fileName]; conflicts.push(f.fileKey); }
-      if (used.has(key(parts))) {
-        const name = f.fileName, dot = name.lastIndexOf('.'), tag = ' [' + hash(f.fileKey).slice(0, 6) + ']';
-        parts[parts.length - 1] = dot > 0 ? fileName(name.slice(0, dot) + tag + name.slice(dot)) : fileName(name + tag);
-      }
-      used.add(key(parts));
-      // A path over the limit shortens its purchase and title folders before failing.
-      let path;
-      try { path = joinPath(parts); }
-      catch { parts = parts.map((p, i) => i === parts.length - 1 ? p : segment(p, { max: 32 })); path = joinPath(parts); }
-      paths.set(f.fileKey, path);
-    }
-    return { paths, conflicts };
-  }
-  // files: normalized files. history: Map fileKey -> completion record. unresolved: adapter-reported
-  // items without downloadable files, passed through to the report unchanged.
-  function plan({ files = [], policy: rawPolicy, history = new Map(), unresolved = [], root = 'Downloads', active = new Set() } = {}) {
+  // files: normalized files. paths: Map fileKey -> relative path (from download-paths.js).
+  // history: Map fileKey -> completion record for the same account. unresolved: adapter-reported items
+  // without downloadable files, passed through unchanged. active: file keys already queued.
+  function plan({ files = [], policy: rawPolicy, paths = new Map(), history = new Map(), unresolved = [], active = new Set() } = {}) {
     const policy = policyOf(rawPolicy), seen = new Set(), duplicates = [];
     const byItem = new Map(), cmp = (a, b) => a < b ? -1 : a > b ? 1 : 0;
-    // Input order never affects the result (which duplicate is kept, which name gets a suffix).
+    // Input order never affects the result.
     const ordered = [...files].sort((a, b) => cmp(a.purchaseId, b.purchaseId) || cmp(a.itemId, b.itemId) || cmp(a.fileKey, b.fileKey));
     for (const f of ordered) {
-      // Exact duplicates (same provider file) are planned once.
       if (seen.has(f.fileKey)) { duplicates.push(f.fileKey); continue; }
       seen.add(f.fileKey);
       const k = JSON.stringify([f.purchaseId, f.itemId]);
@@ -191,12 +141,14 @@
       selected.push(...r.chosen); excluded.push(...r.excluded);
       for (const n of r.notes) notes.push({ purchaseId: list[0].purchaseId, itemId: list[0].itemId, note: n });
     }
-    const { paths, conflicts } = layoutPaths(selected, { root, layout: policy.layout });
-    const entries = selected.map(f => {
+    const entries = [];
+    for (const f of selected) {
+      const target = paths.get(f.fileKey);
+      if (!validRelativePath(target)) { excluded.push({ file: f, reason: 'no-path' }); continue; }
       const done = history.get(f.fileKey), sig = signature(f);
       const status = active.has(f.fileKey) ? 'already-queued' : done ? (done.signature && sig && done.signature !== sig ? 'changed-since-download' : 'completed-before') : 'new';
-      return { file: f, target: paths.get(f.fileKey), status, include: status === 'new' || status === 'changed-since-download' || status === 'completed-before' && policy.redownload };
-    });
+      entries.push({ file: f, target, status, include: status === 'new' || status === 'changed-since-download' || status === 'completed-before' && policy.redownload });
+    }
     const included = entries.filter(e => e.include);
     const size = included.reduce((n, e) => n + (e.file.expectedSize ?? 0), 0);
     return {
@@ -205,7 +157,7 @@
         purchases: new Set(included.map(e => e.file.purchaseId)).size, items: new Set(included.map(e => e.file.purchaseId + '\u0000' + e.file.itemId)).size,
         files: included.length, knownBytes: size, unknownSize: included.filter(e => e.file.expectedSize === null).length,
         completedBefore: entries.filter(e => e.status === 'completed-before').length, alreadyQueued: entries.filter(e => e.status === 'already-queued').length,
-        excluded: excluded.length, unresolved: unresolved.length, renamedForConflicts: conflicts.length
+        excluded: excluded.length, unresolved: unresolved.length
       }
     };
   }
@@ -216,44 +168,21 @@
     return i ? `${n.toFixed(n < 10 ? 1 : 0)} ${units[i]}` : `${n} bytes`;
   }
 
-  // ---------------------------------------------------------------- storage
-  // A record map spread over a fixed number of storage keys, so one change rewrites one shard and
-  // large libraries never rewrite every record. Only the owning context (the background) writes it.
-  function createShardedMap(area, prefix, shards = 32) {
-    const keyOf = id => `${prefix}:${parseInt(hash(id).slice(-4), 16) % shards}`;
-    const keys = Array.from({ length: shards }, (_, i) => `${prefix}:${i}`);
-    let cache = null;
-    return {
-      keys,
-      async load() {
-        if (cache) return cache;
-        const raw = await area.get(keys), map = new Map();
-        for (const k of keys) if (object(raw[k])) for (const [id, v] of Object.entries(raw[k])) map.set(id, v);
-        cache = map; return map;
-      },
-      async write(ids) {
-        const map = await this.load(), dirty = new Set([...ids].map(keyOf)), patch = {};
-        for (const k of dirty) patch[k] = {};
-        for (const [id, v] of map) { const k = keyOf(id); if (dirty.has(k)) patch[k][id] = v; }
-        if (dirty.size) await area.set(patch);
-      },
-      forget() { cache = null; },
-      async clear() { cache = new Map(); await area.remove(keys); }
-    };
-  }
-
   // ---------------------------------------------------------------- queue
-  const STATES = ['queued', 'signing', 'starting', 'downloading', 'paused', 'retry-wait', 'completed', 'failed', 'cancelled', 'needs-signin', 'unresolved'];
+  // review: the engine cannot establish whether a transfer finished, and will not start another one
+  // until someone decides.
+  const STATES = ['queued', 'signing', 'starting', 'downloading', 'paused', 'retry-wait', 'review', 'completed', 'failed', 'cancelled', 'needs-signin', 'unresolved'];
   const ACTIVE = new Set(['signing', 'starting', 'downloading']);
   const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'unresolved']);
-  const OPEN = new Set(STATES.filter(s => !TERMINAL.has(s)));
+  const OPEN = STATES.filter(s => !TERMINAL.has(s));
   const TRANSITIONS = {
-    queued: ['signing', 'paused', 'cancelled'],
+    queued: ['signing', 'paused', 'cancelled', 'failed'],
     signing: ['starting', 'queued', 'retry-wait', 'needs-signin', 'unresolved', 'failed', 'cancelled', 'paused'],
-    starting: ['downloading', 'queued', 'retry-wait', 'failed', 'cancelled', 'completed'],
-    downloading: ['completed', 'paused', 'retry-wait', 'failed', 'cancelled', 'downloading'],
-    paused: ['queued', 'downloading', 'cancelled', 'retry-wait', 'completed', 'failed'],
-    'retry-wait': ['queued', 'signing', 'downloading', 'cancelled', 'paused', 'failed'],
+    starting: ['downloading', 'queued', 'retry-wait', 'failed', 'cancelled', 'completed', 'review'],
+    downloading: ['completed', 'paused', 'retry-wait', 'failed', 'cancelled', 'downloading', 'review'],
+    paused: ['queued', 'downloading', 'cancelled', 'retry-wait', 'completed', 'failed', 'review'],
+    'retry-wait': ['queued', 'signing', 'downloading', 'cancelled', 'paused', 'failed', 'review'],
+    review: ['queued', 'completed', 'cancelled'],
     'needs-signin': ['queued', 'cancelled'],
     failed: ['queued', 'cancelled'],
     unresolved: ['queued', 'cancelled'],
@@ -268,328 +197,603 @@
     // The link was refused or changed: a fresh URL is needed, resuming cannot help.
     resign: new Set(['SERVER_FORBIDDEN', 'SERVER_UNAUTHORIZED', 'SERVER_BAD_CONTENT', 'SERVER_NO_RANGE', 'SERVER_CONTENT_LENGTH_MISMATCH', 'SERVER_CROSS_ORIGIN_REDIRECT', 'SERVER_CERT_PROBLEM', 'FILE_HASH_MISMATCH', 'FILE_TOO_SHORT'])
   };
-  const DEFAULTS = Object.freeze({ concurrency: 2, maxAttempts: 4, backoffMs: Object.freeze([5000, 30000, 120000, 600000]), resumeWindowMs: 20 * 60000, cooldownMs: 120000 });
+  const DEFAULTS = Object.freeze({
+    concurrency: 2,
+    // Link requests per file (transient failures), backed off.
+    maxAttempts: 4, backoffMs: Object.freeze([5000, 30000, 120000, 600000]),
+    // Native transfers started per file: the first, then at most two replacements.
+    maxInitiations: 3,
+    // Browser resumes of an interrupted transfer, per file.
+    maxResumes: 5,
+    // Provider holds (tab missing, page changed, rate limits) per file before it fails.
+    maxHolds: 20,
+    resumeWindowMs: 20 * 60000, cooldownMs: 120000,
+    // Circuit breaker: anomalies (replacement or lost transfers) within the window.
+    breakerEvents: 6, breakerWindowMs: 15 * 60000,
+    // A session may initiate its planned files plus this margin (at least breakerMinMargin).
+    breakerPlanMargin: 0.1, breakerMinMargin: 3
+  });
   const redact = v => String(v ?? '').replace(/[a-z][a-z0-9+.-]*:\/\/\S+/giu, '[link]').replace(/[A-Za-z]:\\\S*|\/(?:home|Users)\/\S*/gu, '[path]').slice(0, 160);
+  const baseName = p => typeof p === 'string' ? p.split(/[\\/]/u).at(-1) : null;
+  const urlDigest = url => 'fnv64:' + hash(url);
 
-  // downloads: chrome.downloads / browser.downloads (or null when the permission is missing).
-  // provider: { id, acquire(item) -> {ok:true,url} | {ok:false,code,retryAfterMs?}, allowUrl(url) }.
-  // account: async () -> the active local account id; work for any other account is held.
-  function createEngine({ area, downloads, provider, account, extensionId = null, now = Date.now, uuid = () => global.crypto.randomUUID(), schedule = () => {}, settings = {} } = {}) {
-    if (!area || !provider || typeof provider.acquire !== 'function' || typeof provider.allowUrl !== 'function' || typeof account !== 'function') throw Error('Download engine is not configured.');
+  // db: a LibraryDownloadStore database. downloads: chrome.downloads / browser.downloads (or null
+  // without the permission). provider: { id, acquire(item) -> {ok:true,url} | {ok:false,code,...},
+  // allowUrl(url) }. account: async () -> the active local account id.
+  function createEngine({ db, downloads, provider, account, extensionId = null, now = Date.now, uuid = () => global.crypto.randomUUID(), schedule = () => {}, settings = {} } = {}) {
+    if (!db?.tx || !provider || typeof provider.acquire !== 'function' || typeof provider.allowUrl !== 'function' || typeof account !== 'function') throw Error('Download engine is not configured.');
     const config = { ...DEFAULTS, ...settings };
-    const queue = createShardedMap(area, 'dlq:' + provider.id, 32), history = createShardedMap(area, 'dlh:' + provider.id, 32), metaKey = 'dlqMeta:' + provider.id;
-    let tail = Promise.resolve(), reconciled = false, api = downloads;
-    const serial = fn => { const run = tail.then(fn, fn); tail = run.catch(() => {}); return run; };
-    const meta = async () => ({ seq: 0, paused: false, blocked: null, cooldownUntil: 0, ...(await area.get({ [metaKey]: null }))[metaKey] });
-    const saveMeta = m => area.set({ [metaKey]: m });
+    let reconciled = false, api = downloads, pumping = null, pumpAgain = false, lastError = null;
     const stamp = () => new Date(now()).toISOString();
+    const Q = ['queue', 'attempts', 'history', 'sessions', 'control'];
+    const control = async (t, key, fallback) => ({ key, ...fallback, ...(await t.get('control', key)) });
+    const QUEUE_DEFAULT = { seq: 0, paused: false, blocked: null, cooldownUntil: 0 };
     function move(item, to, patch = {}) {
       if (item.state !== to && !TRANSITIONS[item.state]?.includes(to)) throw Error(`Invalid download transition ${item.state} -> ${to}.`);
       Object.assign(item, patch, { state: to, updatedAt: stamp() });
       if (patch.error !== undefined) item.error = patch.error === null ? null : redact(patch.error);
+      // A browser download ID is tracked only while the transfer may still change.
+      if (!ACTIVE.has(to) && to !== 'paused') item.downloadId = null;
       return item;
     }
-    const byDownload = items => { const m = new Map(); for (const it of items.values()) if (Number.isInteger(it.downloadId) && (ACTIVE.has(it.state) || it.state === 'paused')) m.set(it.downloadId, it); return m; };
+    const tx = (fn, stores = Q) => db.tx(stores, 'readwrite', fn);
+    const byIds = async (t, ids) => (await Promise.all(ids.map(id => t.get('queue', id)))).filter(Boolean);
+    // Open items across accounts in one state, oldest first.
+    const inState = (t, accountId, state, limit = 200) => t.query('queue', { index: 'state', prefix: [accountId, state], limit });
 
-    async function enqueue(entries, { redownload = false } = {}) {
-      return serial(async () => {
-        const items = await queue.load(), done = await history.load(), m = await meta(), changed = [], skipped = [];
-        const open = new Map([...items.values()].filter(it => OPEN.has(it.state)).map(it => [it.accountId + '\u0000' + it.file.fileKey, it]));
+    // ---------------------------------------------------------------- circuit breaker
+    async function anomaly(t, kind, detail) {
+      const b = await control(t, 'breaker', { tripped: null, events: [] }), at = now();
+      b.events = [...b.events.filter(e => at - e.at < config.breakerWindowMs), { at, kind }].slice(-50);
+      if (!b.tripped && b.events.length >= config.breakerEvents) b.tripped = { reason: 'repeated-anomalies', at: stamp(), detail: `${b.events.length} replacement or lost transfers within ${Math.round(config.breakerWindowMs / 60000)} minutes` };
+      await t.put('control', b);
+      return b;
+    }
+    async function tripBreaker(t, reason, detail) {
+      const b = await control(t, 'breaker', { tripped: null, events: [] });
+      if (!b.tripped) { b.tripped = { reason, at: stamp(), detail: redact(detail) }; await t.put('control', b); }
+    }
+
+    // ---------------------------------------------------------------- sessions and enqueue
+    // entries: [{file, target}] from a confirmed plan. A new session is created for them unless
+    // sessionId names an active session of the same account. folders: stable folder assignments to
+    // record with them ([{accountId, policyKey, purchaseId, folder}]).
+    async function enqueue(entries, { redownload = false, newCopy = false, sessionId = null, folders = [], label = null } = {}) {
+      const r = await tx(async t => {
+        const m = await control(t, 'queue', QUEUE_DEFAULT), skipped = [], added = [];
+        const valid = [];
         for (const raw of entries) {
           let file;
           try { file = normalizeFile(raw.file); } catch { skipped.push({ fileKey: raw?.file?.fileKey ?? null, reason: 'invalid' }); continue; }
           if (file.provider !== provider.id) { skipped.push({ fileKey: file.fileKey, reason: 'wrong-provider' }); continue; }
           if (!validRelativePath(raw.target)) { skipped.push({ fileKey: file.fileKey, reason: 'invalid-path' }); continue; }
-          if (open.has(file.accountId + '\u0000' + file.fileKey)) { skipped.push({ fileKey: file.fileKey, reason: 'already-queued' }); continue; }
-          const previous = done.get(file.fileKey);
-          if (previous && previous.accountId === file.accountId && previous.signature === signature(file) && !redownload) { skipped.push({ fileKey: file.fileKey, reason: 'completed-before' }); continue; }
-          const at = stamp(), item = { id: uuid(), seq: ++m.seq, accountId: file.accountId, file, target: raw.target, state: 'queued', attempts: 0, attempt: 0,
-            downloadId: null, startedAt: null, nextAttemptAt: null, resumeId: null, error: null, createdAt: at, updatedAt: at, completedAt: null, bytes: null };
-          items.set(item.id, item); open.set(file.accountId + '\u0000' + file.fileKey, item); changed.push(item.id);
+          valid.push({ file, target: raw.target });
         }
-        if (changed.length) { await queue.write(changed); await saveMeta(m); }
-        return { added: changed.length, skipped };
-      }).then(r => { pump(); return r; });
+        const accounts = new Set(valid.map(v => v.file.accountId));
+        if (accounts.size > 1) throw Error('One plan belongs to one account.');
+        let session = sessionId ? await t.get('sessions', sessionId) : null;
+        if (session && (session.status !== 'active' || !accounts.has(session.accountId))) session = null;
+        const seen = new Set();
+        for (const { file, target } of valid) {
+          const k = file.accountId + '\u0000' + file.fileKey;
+          if (seen.has(k)) { skipped.push({ fileKey: file.fileKey, reason: 'duplicate' }); continue; }
+          seen.add(k);
+          const open = (await t.query('queue', { index: 'file', prefix: [file.accountId, file.fileKey] })).filter(it => !TERMINAL.has(it.state));
+          if (open.length) { skipped.push({ fileKey: file.fileKey, reason: 'already-queued' }); continue; }
+          const previous = await t.get('history', [file.accountId, file.fileKey]);
+          if (previous && previous.signature === signature(file) && !redownload && !newCopy) { skipped.push({ fileKey: file.fileKey, reason: 'completed-before' }); continue; }
+          if (!session) { session = { id: uuid(), accountId: file.accountId, createdAt: stamp(), status: 'active', held: null, label: label ? cleanText(label, 80) : null, planned: 0, initiations: 0 }; }
+          const at = stamp(), item = {
+            id: uuid(), seq: ++m.seq, accountId: file.accountId, sessionId: session.id, fileKey: file.fileKey, file, target, state: 'queued',
+            kind: newCopy ? 'new-copy' : previous ? 'redownload' : 'initial',
+            signings: 0, initiations: 0, resumes: 0, holds: 0, claim: 0, downloadId: null, attemptId: null, resumeId: null,
+            nextAttemptAt: null, error: null, createdAt: at, updatedAt: at, completedAt: null, bytes: null
+          };
+          await t.put('queue', item); added.push(item.id); session.planned++;
+        }
+        if (session && added.length) await t.put('sessions', session);
+        for (const f of folders) await t.put('folders', { accountId: f.accountId, policyKey: f.policyKey, purchaseId: f.purchaseId, folder: f.folder, folderKey: P.pathKey(f.folder), assignedAt: stamp() });
+        if (added.length) await t.put('control', m);
+        return { added: added.length, skipped, sessionId: added.length ? session.id : null };
+      }, [...Q, 'folders']);
+      pump(); return r;
     }
 
-    // Claims work under the lock, then acquires URLs outside it so a slow provider never blocks events.
+    // ---------------------------------------------------------------- pump
+    // Claims work in one transaction, then acquires URLs outside it, so a slow provider never blocks
+    // events. Re-entrant calls while a pump runs are folded into one follow-up pump.
     function pump() {
-      return serial(async () => {
-        if (!api) return [];
-        if (!reconciled) await reconcileLocked();
-        else await sweepLocked();
-        const items = await queue.load(), m = await meta(), active = await account().catch(() => null), t = now(), claimed = [];
-        if (m.paused || m.blocked || m.cooldownUntil > t || !active) { scheduleNext(items, m); return []; }
-        const running = [...items.values()].filter(it => ACTIVE.has(it.state)).length;
-        const ready = [...items.values()].filter(it => it.accountId === active && (it.state === 'queued' || it.state === 'retry-wait' && it.nextAttemptAt <= t)).sort((a, b) => a.seq - b.seq);
-        for (const it of ready.slice(0, Math.max(0, config.concurrency - running))) {
-          if (it.state === 'retry-wait' && it.resumeId !== null && t - Date.parse(it.updatedAt) < config.resumeWindowMs) {
-            // A network or shutdown interruption the browser can resume: continue the same transfer.
-            try { await api.resume(it.resumeId); move(it, 'downloading', { downloadId: it.resumeId, resumeId: null, error: null }); await queue.write([it.id]); continue; }
-            catch { await discard(it.resumeId); it.resumeId = null; }
-          } else if (it.resumeId !== null) { await discard(it.resumeId); it.resumeId = null; }
-          move(it, 'signing', { attempt: it.attempt + 1, attempts: it.attempts + 1, nextAttemptAt: null });
-          claimed.push({ id: it.id, attempt: it.attempt, snapshot: JSON.parse(JSON.stringify(it)) });
+      if (pumping) { pumpAgain = true; return pumping; }
+      pumping = (async () => {
+        try {
+          do { pumpAgain = false; await pumpOnce(); } while (pumpAgain);
+        } catch (error) {
+          // A storage or browser failure ends this pump; the next event or alarm tries again.
+          lastError = redact(error?.message ?? error);
+        } finally { pumping = null; }
+      })();
+      return pumping;
+    }
+    async function pumpOnce() {
+      if (!api) return;
+      if (!reconciled) { reconciled = true; await reconcile(); }
+      else await sweep();
+      const active = await account().catch(() => null), t0 = now();
+      const claimed = await tx(async t => {
+        const m = await control(t, 'queue', QUEUE_DEFAULT), b = await control(t, 'breaker', { tripped: null, events: [] });
+        // Sessions of another account are held when the active account changes: switching back
+        // does not silently release them.
+        const sessions = await t.query('sessions', {});
+        if (active) for (const s of sessions) if (s.status === 'active' && s.accountId !== active) { s.status = 'held'; s.held = { reason: 'account-changed', at: stamp() }; await t.put('sessions', s); }
+        if (m.paused || m.blocked || m.cooldownUntil > t0 || !active || b.tripped) return { claimed: [], pending: true, m };
+        const live = new Map(sessions.filter(s => s.status === 'active' && s.accountId === active).map(s => [s.id, s]));
+        let running = 0;
+        for (const s of ACTIVE) running += (await inState(t, active, s, 50)).length;
+        const ready = [...await inState(t, active, 'queued', 100), ...(await inState(t, active, 'retry-wait', 200)).filter(it => it.nextAttemptAt <= t0)]
+          .filter(it => live.has(it.sessionId)).sort((a, b) => a.seq - b.seq).slice(0, Math.max(0, config.concurrency - running));
+        const out = [];
+        for (const it of ready) {
+          if (it.state === 'retry-wait' && it.resumeId !== null && t0 - Date.parse(it.updatedAt) < config.resumeWindowMs && it.resumes < config.maxResumes) { out.push({ resume: it }); continue; }
+          if (it.signings >= config.maxAttempts) { move(it, 'failed', { error: it.error ?? 'link-request-limit' }); await t.put('queue', it); continue; }
+          move(it, 'signing', { claim: it.claim + 1, signings: it.signings + 1, nextAttemptAt: null });
+          await t.put('queue', it);
+          out.push({ id: it.id, claim: it.claim, snapshot: JSON.parse(JSON.stringify(it)) });
         }
-        if (claimed.length) await queue.write(claimed.map(c => c.id));
-        scheduleNext(items, m);
-        return claimed;
-      }).then(claimed => { for (const c of claimed) acquire(c); return claimed.length; });
+        return { claimed: out, pending: true, m };
+      });
+      try { schedule(claimed.pending && !claimed.m.paused ? 'soon' : null); } catch {}
+      for (const c of claimed.claimed) {
+        if (c.resume) await resumeTransfer(c.resume);
+        else acquire(c);
+      }
     }
     async function discard(id) { try { await api?.cancel(id); } catch {} }
-    function scheduleNext(items, m) {
-      const pending = [...items.values()].some(it => it.state === 'queued' || it.state === 'retry-wait' || ACTIVE.has(it.state));
-      try { schedule(pending && !m.paused ? 'soon' : null); } catch {}
+    async function resumeTransfer(it) {
+      // A network or shutdown interruption the browser can resume: the same transfer continues, so
+      // no new initiation is counted.
+      let ok = false;
+      try { await api.resume(it.resumeId); ok = true; } catch {}
+      await tx(async t => {
+        const cur = await t.get('queue', it.id);
+        if (!cur || cur.state !== 'retry-wait' || cur.resumeId !== it.resumeId) return;
+        if (ok) move(cur, 'downloading', { downloadId: cur.resumeId, resumeId: null, resumes: cur.resumes + 1, error: null });
+        else { cur.resumeId = null; cur.nextAttemptAt = now(); }
+        await t.put('queue', cur);
+      });
+      if (!ok) await discard(it.resumeId);
+      pump();
     }
-    async function acquire({ id, attempt, snapshot }) {
+    // A failure anywhere in one acquisition (storage included) returns the entry to the queue when
+    // storage allows; nothing was started, and the link request stays counted.
+    async function acquire(claimed) {
+      try { await acquireOnce(claimed); }
+      catch (error) {
+        lastError = redact(error?.message ?? error);
+        await tx(async t => { const it = await t.get('queue', claimed.id); if (it?.state === 'signing' && it.claim === claimed.claim) { move(it, 'queued', { error: 'storage-error' }); await t.put('queue', it); } }).catch(() => {});
+      }
+      pump();
+    }
+    async function acquireOnce({ id, claim, snapshot }) {
       let result;
       try { result = await provider.acquire(snapshot); } catch { result = { ok: false, code: 'transient' }; }
       if (!object(result)) result = { ok: false, code: 'transient' };
-      await serial(async () => {
-        const items = await queue.load(), it = items.get(id), m = await meta();
-        if (!it || it.state !== 'signing' || it.attempt !== attempt) return; // cancelled or superseded meanwhile
-        if (!result.ok) return failAcquire(it, result, m);
-        let url;
-        try { url = new URL(result.url); } catch { url = null; }
-        if (!url || url.username || url.password || !provider.allowUrl(url)) { move(it, 'unresolved', { error: 'unexpected-download-host' }); await queue.write([id]); return; }
-        // Intent is saved before the browser is asked, so a restart in between is reconciled rather
-        // than starting a second copy blindly.
-        if (!api) { move(it, 'queued', { error: 'downloads-permission-missing', attempts: Math.max(0, it.attempts - 1) }); await queue.write([id]); return; }
-        move(it, 'starting', { startedAt: stamp(), downloadId: null }); await queue.write([id]);
-        try {
-          const downloadId = await api.download({ url: url.href, filename: it.target, conflictAction: 'uniquify', saveAs: false });
-          move(it, 'downloading', { downloadId, error: null });
-        } catch (error) { move(it, 'failed', { error: 'browser-rejected: ' + (error?.message ?? error) }); }
-        await queue.write([id]);
+      let url = null;
+      if (result.ok) { try { url = new URL(result.url); } catch { url = null; } }
+      // Intent is recorded before the browser is asked, in the attempt journal, so a restart in
+      // between is reconciled from evidence rather than by starting a second transfer.
+      const start = await tx(async t => {
+        const it = await t.get('queue', id);
+        if (!it || it.state !== 'signing' || it.claim !== claim) return null; // cancelled or superseded meanwhile
+        if (!result.ok) { await failAcquire(t, it, result); return null; }
+        if (!url || url.username || url.password || !provider.allowUrl(url)) { move(it, 'unresolved', { error: 'unexpected-download-host' }); await t.put('queue', it); return null; }
+        if (!api) { move(it, 'queued', { error: 'downloads-permission-missing' }); await t.put('queue', it); return null; }
+        const b = await control(t, 'breaker', { tripped: null, events: [] });
+        if (b.tripped) { move(it, 'queued', { error: 'safety-stop' }); await t.put('queue', it); return null; }
+        if (it.initiations >= config.maxInitiations) { move(it, 'failed', { error: 'transfer-limit' }); await t.put('queue', it); return null; }
+        const session = await t.get('sessions', it.sessionId);
+        if (!session || session.status !== 'active') { move(it, 'queued', { error: null }); await t.put('queue', it); return null; }
+        // Plan enforcement: a session never initiates far more transfers than it planned files.
+        const allowance = session.planned + Math.max(config.breakerMinMargin, Math.ceil(session.planned * config.breakerPlanMargin));
+        if (session.initiations >= allowance) { await tripBreaker(t, 'plan-exceeded', `${session.initiations} transfers for ${session.planned} planned files`); move(it, 'queued', { error: 'safety-stop' }); await t.put('queue', it); return null; }
+        const number = it.initiations + 1, kind = number > 1 ? 'replacement' : it.kind;
+        const attempt = { id: uuid(), itemId: it.id, number, kind, accountId: it.accountId, fileKey: it.fileKey, sessionId: it.sessionId, requestedAt: stamp(), intendedPath: it.target, urlDigest: urlDigest(url.href), downloadId: null, outcome: 'requested', actualName: null, bytes: null, finishedAt: null, error: null };
+        await t.put('attempts', attempt);
+        if (number > 1) await anomaly(t, 'replacement');
+        session.initiations++; await t.put('sessions', session);
+        move(it, 'starting', { initiations: number, attemptId: attempt.id, startedAt: attempt.requestedAt, downloadId: null });
+        await t.put('queue', it);
+        return { it, attempt };
       });
-      pump();
-    }
-    async function failAcquire(it, result, m) {
-      const code = typeof result.code === 'string' ? result.code : 'transient';
-      if (code === 'signin' || code === 'account') {
-        move(it, 'needs-signin', { error: code });
-        await queue.write([it.id]); await saveMeta({ ...m, blocked: { reason: code, accountId: it.accountId, at: stamp() } }); return;
-      }
-      if (code === 'provider-unavailable' || code === 'incompatible') {
-        move(it, 'queued', { error: code, attempts: Math.max(0, it.attempts - 1) });
-        await queue.write([it.id]); await saveMeta({ ...m, blocked: { reason: code, accountId: it.accountId, at: stamp() } }); return;
-      }
-      if (code === 'rate-limited') {
-        const wait = Math.max(config.cooldownMs, int(result.retryAfterMs) ?? 0);
-        move(it, 'retry-wait', { error: code, nextAttemptAt: now() + wait, attempts: Math.max(0, it.attempts - 1) });
-        await queue.write([it.id]); await saveMeta({ ...m, cooldownUntil: now() + wait }); return;
-      }
-      if (code === 'transient') return retryOrFail(it, code);
-      move(it, 'unresolved', { error: code }); await queue.write([it.id]);
-    }
-    async function retryOrFail(it, code, patch = {}) {
-      if (it.attempts >= config.maxAttempts) move(it, 'failed', { error: code, ...patch });
-      else move(it, 'retry-wait', { error: code, nextAttemptAt: now() + config.backoffMs[Math.min(it.attempts, config.backoffMs.length) - 1], ...patch });
-      await queue.write([it.id]);
-    }
-
-    async function complete(it, d) {
-      const done = await history.load(), name = typeof d?.filename === 'string' ? d.filename.split(/[\\/]/u).at(-1) : null;
-      const bytes = int(d?.fileSize) ?? int(d?.bytesReceived);
-      const record = {
-        fileKey: it.file.fileKey, provider: provider.id, accountId: it.accountId, purchaseId: it.file.purchaseId, itemId: it.file.itemId,
-        purchaseTitle: it.file.purchaseTitle, itemTitle: it.file.itemTitle, target: it.target, completedAt: stamp(), bytes,
-        expectedSize: it.file.expectedSize, signature: signature(it.file),
-        // What is known, and how: the browser reported completion. Size agreement is a weak check,
-        // never checksum verification, and says nothing about the file's later existence.
-        evidence: 'browser-reported-complete',
-        sizeCheck: it.file.expectedSize === null || bytes === null ? 'unknown' : bytes === it.file.expectedSize ? 'matches-expected' : 'differs-from-expected',
-        checksumVerified: false, renamedByBrowser: name !== null && name !== it.target.split('/').at(-1)
-      };
-      done.set(it.file.fileKey, record);
-      move(it, 'completed', { completedAt: record.completedAt, bytes, error: null });
-      await history.write([it.file.fileKey]); await queue.write([it.id]);
-    }
-    async function interrupted(it, d, reason) {
-      const code = String(reason ?? d?.error ?? 'FAILED');
-      if (INTERRUPT.user.has(code)) { if (it.state !== 'cancelled') { move(it, 'cancelled', { error: 'cancelled-in-browser' }); await queue.write([it.id]); } return; }
-      if (INTERRUPT.space.has(code)) { move(it, 'failed', { error: code }); await queue.write([it.id]); const m = await meta(); await saveMeta({ ...m, blocked: { reason: 'disk-full', accountId: it.accountId, at: stamp() } }); return; }
-      if (INTERRUPT.fatal.has(code)) { move(it, 'failed', { error: code }); await queue.write([it.id]); return; }
-      const resumable = !INTERRUPT.resign.has(code) && d?.canResume === true;
-      if (!resumable) await discard(it.downloadId);
-      await retryOrFail(it, code, { resumeId: resumable ? it.downloadId : null, downloadId: null });
-    }
-    // Browser download events. Only downloads this engine started are considered.
-    function changed(delta) {
-      return serial(async () => {
-        const items = await queue.load(), it = byDownload(items).get(delta?.id);
-        if (!it || !api) return;
-        const state = delta.state?.current, paused = delta.paused?.current;
-        const [d] = await api.search({ id: it.downloadId }).catch(() => []);
-        // The ID now names a download this item did not start (Firefox may renumber after a restart).
-        if (d && !ours(it, d)) return lost(it);
-        if (state === 'complete') return complete(it, d);
-        if (state === 'interrupted') {
-          // Firefox reports a paused download as interrupted (USER_CANCELED) with paused set.
-          if (d?.paused === true || paused === true) { if (it.state === 'downloading') { move(it, 'paused', { error: null }); await queue.write([it.id]); } return; }
-          return interrupted(it, d, delta.error?.current);
-        }
-        if ((paused === true) && it.state === 'downloading') { move(it, 'paused', { error: null }); await queue.write([it.id]); }
-        else if ((paused === false || state === 'in_progress') && it.state === 'paused') { move(it, 'downloading'); await queue.write([it.id]); }
-      }).then(() => pump());
-    }
-
-    // After a background restart, browser restart or a regained permission: bring every unfinished
-    // item into agreement with the browser's own download list.
-    async function reconcileLocked() {
-      reconciled = true;
-      const items = await queue.load(), changedIds = [];
-      for (const it of items.values()) {
-        if (it.state === 'signing') { move(it, 'queued', { error: 'restarted' }); changedIds.push(it.id); continue; }
-        if (it.state === 'starting' && (it.downloadId === null || it.downloadId === undefined)) {
-          const found = await findStarted(it);
-          if (found.length === 0) move(it, 'queued', { error: 'restarted' });
-          else if (found.length > 1) move(it, 'failed', { error: 'ambiguous-start' });
-          else { it.downloadId = found[0].id; move(it, 'downloading'); await applyBrowserState(it, found[0]); }
-          changedIds.push(it.id); continue;
-        }
-        if ((ACTIVE.has(it.state) || it.state === 'paused') && it.downloadId !== null && it.downloadId !== undefined) {
-          const [d] = await api.search({ id: it.downloadId }).catch(() => []);
-          if (!d || !ours(it, d)) {
-            if (it.state === 'paused') { move(it, 'failed', { error: 'download-removed-from-browser', downloadId: null }); changedIds.push(it.id); } else await lost(it);
-            continue;
+      if (start) {
+        let downloadId = null, error = null;
+        try { downloadId = await api.download({ url: url.href, filename: start.it.target, conflictAction: 'uniquify', saveAs: false }); } catch (e) { error = e; }
+        await tx(async t => {
+          const it = await t.get('queue', id), attempt = await t.get('attempts', start.attempt.id);
+          if (error) { attempt.outcome = 'rejected'; attempt.error = redact(error?.message ?? error); attempt.finishedAt = stamp(); await t.put('attempts', attempt); }
+          else { attempt.downloadId = downloadId; attempt.outcome = 'started'; await t.put('attempts', attempt); }
+          if (!it || it.attemptId !== attempt.id || it.state !== 'starting') {
+            // Cancelled while the browser was starting it: stop the transfer that did start.
+            if (!error) await t.put('control', { key: 'discard:' + downloadId, downloadId, at: stamp() });
+            return;
           }
-          if (await applyBrowserState(it, d)) changedIds.push(it.id);
-        }
+          if (error) move(it, 'failed', { error: 'browser-rejected: ' + (error?.message ?? error) });
+          else move(it, 'downloading', { downloadId, error: null });
+          await t.put('queue', it);
+        });
+        if (!error) await discardOrphans();
       }
-      if (changedIds.length) await queue.write(changedIds);
     }
-    // Cheap check of the few running transfers on every pump, so a missed browser event (a dropped
-    // listener, a stopped background) never leaves an item waiting forever.
-    async function sweepLocked() {
-      const items = await queue.load(), changedIds = [];
-      for (const it of [...items.values()].filter(i => i.state === 'downloading' && Number.isInteger(i.downloadId)).slice(0, 20)) {
-        const [d] = await api.search({ id: it.downloadId }).catch(() => []);
-        if (d && !ours(it, d)) { await lost(it); continue; }
-        if (d && await applyBrowserState(it, d)) changedIds.push(it.id);
-      }
-      if (changedIds.length) await queue.write(changedIds);
+    async function discardOrphans() {
+      const orphans = await db.tx(['control'], 'readonly', t => t.query('control', { range: { lower: 'discard:', upper: 'discard;' } }));
+      for (const o of orphans) { await discard(o.downloadId); await tx(t => t.delete('control', o.key), ['control']); }
     }
-    async function applyBrowserState(it, d) {
-      if (d.state === 'complete') { await complete(it, d); return true; }
-      if (d.state === 'interrupted' && !d.paused) { await interrupted(it, d, d.error); return true; }
-      if (d.paused && it.state === 'downloading') { move(it, 'paused'); return true; }
-      if (!d.paused && it.state === 'paused') { move(it, 'downloading'); return true; }
-      return false;
+    async function failAcquire(t, it, result) {
+      const code = typeof result.code === 'string' ? result.code : 'transient', m = await control(t, 'queue', QUEUE_DEFAULT);
+      // A provider-wide condition holds the queue; it is not the file's fault, but each file still
+      // has a limit on how often it can be held.
+      const hold = async (to, patch, metaPatch) => {
+        if (it.holds + 1 > config.maxHolds) move(it, 'failed', { error: code });
+        else move(it, to, { ...patch, holds: it.holds + 1, signings: Math.max(0, it.signings - 1) });
+        await t.put('queue', it); await t.put('control', { ...m, ...metaPatch });
+      };
+      if (code === 'signin' || code === 'account') return hold('needs-signin', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
+      if (code === 'provider-unavailable' || code === 'incompatible') return hold('queued', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
+      if (code === 'rate-limited') { const wait = Math.max(config.cooldownMs, int(result.retryAfterMs) ?? 0); return hold('retry-wait', { error: code, nextAttemptAt: now() + wait }, { cooldownUntil: now() + wait }); }
+      if (code === 'transient') return retryOrFail(t, it, code);
+      move(it, 'unresolved', { error: code }); await t.put('queue', it);
     }
-    // Downloads begun around the saved start time whose file name is the planned one, allowing the
-    // browser's " (n)" de-duplication suffix. Exactly one match is adopted; none means the browser
-    // never started it; several are left for the user rather than guessed.
-    // Restart recovery adopts only a download this extension started for this item's planned file,
-    // and never one another queue item already tracks.
-    async function findStarted(it) {
-      const after = new Date(Date.parse(it.startedAt ?? it.updatedAt) - 5000).toISOString();
-      const list = await api.search({ startedAfter: after, limit: 200 }).catch(() => []);
-      const tracked = new Set([...(await queue.load()).values()].filter(o => o.id !== it.id && Number.isInteger(o.downloadId)).map(o => o.downloadId));
-      return list.filter(d => !tracked.has(d.id) && ours(it, d, true));
+    async function retryOrFail(t, it, code, patch = {}) {
+      if (it.signings >= config.maxAttempts) move(it, 'failed', { error: code, ...patch });
+      else move(it, 'retry-wait', { error: code, nextAttemptAt: now() + config.backoffMs[Math.min(Math.max(it.signings, 1), config.backoffMs.length) - 1], ...patch });
+      await t.put('queue', it);
     }
-    // Whether a browser download is the one this item started: made by this extension (when the
-    // browser says which extension started it) and saved at the item's planned place, allowing the
-    // browser's " (n)" rename. A download ID alone is not trusted. Before the browser has chosen a
-    // file name only the extension check applies, unless a name is required.
-    function ours(it, d, requireName = false) {
-      if (extensionId && d.byExtensionId !== extensionId && (d.byExtensionId !== undefined || requireName)) return false;
+
+    // ---------------------------------------------------------------- browser evidence
+    // Whether browser download d is the transfer attempt a started: started by this extension (when
+    // the browser reports it), and, when both are known, for the same URL (by digest). The saved
+    // file name is not evidence either way: browsers may change it. Records from before URL digests
+    // were kept fall back to the planned folder and name stem.
+    function ours(it, a, d) {
+      if (!d) return false;
+      // Chrome and Firefox report the starting extension for extension downloads; a download
+      // without it was started by the user.
+      if (extensionId && d.byExtensionId !== extensionId) return false;
+      if (a?.urlDigest && typeof d.url === 'string' && d.url) return urlDigest(d.url) === a.urlDigest;
+      return nameMatches(it.target, d);
+    }
+    function nameMatches(target, d) {
       const f = String(d.filename ?? '').replace(/\\/gu, '/');
-      if (!f) return !requireName;
-      // The browser may add " (n)" and may change the extension: Chrome on Windows replaces one the
-      // system does not know (.epub) with the server's content type (.zip).
-      const name = it.target.split('/').at(-1), dot = name.lastIndexOf('.'), stem = dot > 0 ? name.slice(0, dot) : name;
+      if (!f) return false;
+      const name = target.split('/').at(-1), dot = name.lastIndexOf('.'), stem = dot > 0 ? name.slice(0, dot) : name;
       const pattern = new RegExp('^' + stem.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '(?: ?\\(\\d+\\))?(?:\\.[^./]+)?$', 'u');
-      const dirs = it.target.split('/').slice(0, -1).join('/').toLowerCase();
+      const dirs = target.split('/').slice(0, -1).join('/').toLowerCase();
       return pattern.test(f.split('/').at(-1) ?? '') && f.toLowerCase().includes('/' + dirs + '/');
     }
-    // A tracked download that is gone or no longer this item's is retried like any other failure:
-    // counted and backed off, never restarted at once without limit.
-    async function lost(it) { await retryOrFail(it, 'download-removed-from-browser', { downloadId: null }); }
+    // Browser downloads that may be attempt a's transfer when its ID was never recorded or no longer
+    // matches: this extension's downloads started since the attempt was requested, not tracked by
+    // any other entry. Exact: the URL digest matches. Otherwise only name-based candidates remain.
+    async function candidatesFor(it, a) {
+      const after = new Date(Date.parse(a?.requestedAt ?? it.startedAt ?? it.updatedAt) - 5000).toISOString();
+      const list = await api.search({ startedAfter: after, limit: 500 }).catch(() => []);
+      const mine = list.filter(d => !extensionId || d.byExtensionId === extensionId);
+      const exact = a?.urlDigest ? mine.filter(d => typeof d.url === 'string' && urlDigest(d.url) === a.urlDigest) : [];
+      const named = mine.filter(d => !exact.includes(d) && nameMatches(it.target, d));
+      return { exact, named };
+    }
 
-    async function command(op, ids = []) {
-      return serial(async () => {
-        const items = await queue.load(), changedIds = [], m = await meta();
+    async function complete(t, it, d, evidence = 'browser-reported-complete') {
+      const a = it.attemptId ? await t.get('attempts', it.attemptId) : null, actual = baseName(d?.filename), intended = it.target.split('/').at(-1);
+      const bytes = int(d?.fileSize) ?? int(d?.bytesReceived);
+      const record = {
+        accountId: it.accountId, fileKey: it.fileKey, provider: provider.id, purchaseId: it.file.purchaseId, itemId: it.file.itemId,
+        purchaseTitle: it.file.purchaseTitle, itemTitle: it.file.itemTitle, format: it.file.format, intendedPath: it.target, intendedName: intended, actualName: actual,
+        // The browser may change a name (a " (n)" suffix, or an extension from the server's own file
+        // name). The difference is recorded and shown; it never causes another transfer.
+        nameDiffers: actual !== null && actual !== intended, completedAt: stamp(), bytes, expectedSize: it.file.expectedSize, signature: signature(it.file),
+        // What is known, and how: the browser reported completion (or a person confirmed the file).
+        // Size agreement is a weak check, never checksum verification, and says nothing about the
+        // file's later existence.
+        evidence, sizeCheck: it.file.expectedSize === null || bytes === null ? 'unknown' : bytes === it.file.expectedSize ? 'matches-expected' : 'differs-from-expected',
+        checksumVerified: false, attemptId: it.attemptId, sessionId: it.sessionId, downloads: ((await t.get('history', [it.accountId, it.fileKey]))?.downloads ?? 0) + 1
+      };
+      await t.put('history', record);
+      if (a) { Object.assign(a, { outcome: evidence === 'browser-reported-complete' ? 'completed' : 'confirmed', actualName: actual, bytes, finishedAt: stamp(), downloadId: a.downloadId ?? d?.id ?? null }); await t.put('attempts', a); }
+      move(it, 'completed', { completedAt: record.completedAt, bytes, error: null, actualName: actual, nameDiffers: record.nameDiffers });
+      await t.put('queue', it);
+    }
+    async function interrupted(t, it, d, reason) {
+      const code = String(reason ?? d?.error ?? 'FAILED'), a = it.attemptId ? await t.get('attempts', it.attemptId) : null;
+      if (a) { a.outcome = 'interrupted'; a.error = code; a.finishedAt = stamp(); await t.put('attempts', a); }
+      if (INTERRUPT.user.has(code)) { if (it.state !== 'cancelled') { move(it, 'cancelled', { error: 'cancelled-in-browser' }); await t.put('queue', it); } return null; }
+      if (INTERRUPT.space.has(code)) { move(it, 'failed', { error: code }); await t.put('queue', it); const m = await control(t, 'queue', QUEUE_DEFAULT); await t.put('control', { ...m, blocked: { reason: 'disk-full', accountId: it.accountId, at: stamp() } }); return null; }
+      if (INTERRUPT.fatal.has(code)) { move(it, 'failed', { error: code }); await t.put('queue', it); return null; }
+      const resumable = !INTERRUPT.resign.has(code) && d?.canResume === true && it.resumes < config.maxResumes;
+      const id = it.downloadId;
+      // A replacement transfer needs a new link and counts against the file's transfer limit.
+      if (!resumable && it.initiations >= config.maxInitiations) move(it, 'failed', { error: code });
+      else move(it, 'retry-wait', { error: code, resumeId: resumable ? id : null, nextAttemptAt: now() + (resumable ? 0 : config.backoffMs[0]) });
+      await t.put('queue', it);
+      return resumable ? null : id;
+    }
+    function review(it, reason) { move(it, 'review', { error: reason, review: { reason, at: stamp() } }); }
+
+    // Browser download events. Only downloads this engine tracks are considered.
+    async function changed(delta) {
+      if (!api || !Number.isInteger(delta?.id)) return;
+      const tracked = await db.tx(['queue'], 'readonly', t => t.query('queue', { index: 'download', range: { lower: delta.id, upper: delta.id } }));
+      if (!tracked.length) return;
+      const [d] = await api.search({ id: delta.id }).catch(() => []);
+      let toDiscard = null, recheck = null;
+      await tx(async t => {
+        const it = (await t.query('queue', { index: 'download', range: { lower: delta.id, upper: delta.id } }))[0];
+        if (!it) return;
+        const a = it.attemptId ? await t.get('attempts', it.attemptId) : null;
+        // The ID now names a download this item did not start (Firefox may renumber after a restart).
+        if (d && !ours(it, a, d)) { recheck = it.id; return; }
+        const state = delta.state?.current, paused = delta.paused?.current;
+        if (state === 'complete') return complete(t, it, d);
+        if (state === 'interrupted') {
+          // Firefox reports a paused download as interrupted (USER_CANCELED) with paused set.
+          if (d?.paused === true || paused === true) { if (it.state === 'downloading') { move(it, 'paused', { error: null }); await t.put('queue', it); } return; }
+          toDiscard = await interrupted(t, it, d, delta.error?.current); return;
+        }
+        if (paused === true && it.state === 'downloading') { move(it, 'paused', { error: null }); await t.put('queue', it); }
+        else if ((paused === false || state === 'in_progress') && it.state === 'paused') { move(it, 'downloading'); await t.put('queue', it); }
+      });
+      if (toDiscard !== null) await discard(toDiscard);
+      if (recheck) await relocate(recheck);
+      pump();
+    }
+    // A tracked transfer whose ID is gone or names another download: find it again by its URL digest.
+    // Exactly one match is followed; anything else is held for review, never restarted.
+    async function relocate(id) {
+      const snap = await db.tx(['queue', 'attempts'], 'readonly', async t => { const it = await t.get('queue', id); return it ? { it, a: it.attemptId ? await t.get('attempts', it.attemptId) : null } : null; });
+      if (!snap) return;
+      const { exact } = await candidatesFor(snap.it, snap.a);
+      const others = await db.tx(['queue'], 'readonly', async t => { const out = new Set(); for (const d of exact) if ((await t.query('queue', { index: 'download', range: { lower: d.id, upper: d.id } })).some(o => o.id !== id)) out.add(d.id); return out; });
+      const free = exact.filter(d => !others.has(d.id));
+      await tx(async t => {
+        const it = await t.get('queue', id);
+        if (!it || it.attemptId !== snap.it.attemptId || !(ACTIVE.has(it.state) || it.state === 'paused')) return;
+        if (free.length === 1) {
+          const a = await t.get('attempts', it.attemptId); a.downloadId = free[0].id; await t.put('attempts', a);
+          it.downloadId = free[0].id; await t.put('queue', it);
+          await applyBrowserState(t, it, free[0]);
+          return;
+        }
+        await anomaly(t, 'lost');
+        review(it, free.length > 1 ? 'ambiguous-transfer' : 'transfer-not-found'); await t.put('queue', it);
+      });
+    }
+    async function applyBrowserState(t, it, d) {
+      if (d.state === 'complete') { await complete(t, it, d); return null; }
+      if (d.state === 'interrupted' && !d.paused) return interrupted(t, it, d, d.error);
+      if (d.paused && it.state === 'downloading') { move(it, 'paused'); await t.put('queue', it); }
+      else if (!d.paused && it.state === 'paused') { move(it, 'downloading'); await t.put('queue', it); }
+      return null;
+    }
+
+    // ---------------------------------------------------------------- recovery
+    // After a background or browser restart, an extension reload or a regained permission: bring
+    // every unfinished entry into agreement with the browser's download list, from evidence.
+    async function reconcile() {
+      if (!api) return;
+      const accounts = await db.tx(['sessions'], 'readonly', async t => [...new Set((await t.query('sessions', {})).map(s => s.accountId))]);
+      for (const accountId of accounts) {
+        // An interrupted link request never reached the browser: queue it again (it was counted).
+        for (const it of await db.tx(['queue'], 'readonly', t => inState(t, accountId, 'signing', 500))) {
+          await tx(async t => { const cur = await t.get('queue', it.id); if (cur?.state === 'signing') { move(cur, 'queued', { error: 'restarted' }); await t.put('queue', cur); } });
+        }
+        // Interrupted between recording the intent and saving the browser's ID: the crash window.
+        for (const it of await db.tx(['queue'], 'readonly', t => inState(t, accountId, 'starting', 500))) await recoverStart(it);
+        for (const state of ['downloading', 'paused']) {
+          for (const it of await db.tx(['queue'], 'readonly', t => inState(t, accountId, state, 2000))) await check(it);
+        }
+      }
+    }
+    async function recoverStart(it) {
+      const a = it.attemptId ? await db.tx(['attempts'], 'readonly', t => t.get('attempts', it.attemptId)) : null;
+      if (a?.downloadId !== null && a?.downloadId !== undefined) {
+        const [d] = await api.search({ id: a.downloadId }).catch(() => []);
+        await tx(async t => { const cur = await t.get('queue', it.id); if (cur?.state !== 'starting') return; if (d && ours(cur, a, d)) { cur.downloadId = d.id; move(cur, 'downloading'); await t.put('queue', cur); await applyBrowserState(t, cur, d); } else { await anomaly(t, 'lost'); review(cur, 'transfer-not-found'); await t.put('queue', cur); } });
+        return;
+      }
+      const { exact, named } = await candidatesFor(it, a);
+      const tracked = await db.tx(['queue'], 'readonly', async t => { const out = new Set(); for (const d of [...exact, ...named]) if ((await t.query('queue', { index: 'download', range: { lower: d.id, upper: d.id } })).length) out.add(d.id); return out; });
+      const free = exact.filter(d => !tracked.has(d.id)), loose = named.filter(d => !tracked.has(d.id));
+      await tx(async t => {
+        const cur = await t.get('queue', it.id);
+        if (!cur || cur.state !== 'starting' || cur.attemptId !== it.attemptId) return;
+        const attempt = cur.attemptId ? await t.get('attempts', cur.attemptId) : null;
+        if (free.length === 1) {
+          if (attempt) { attempt.downloadId = free[0].id; attempt.outcome = 'adopted'; await t.put('attempts', attempt); }
+          cur.downloadId = free[0].id; move(cur, 'downloading'); await t.put('queue', cur); await applyBrowserState(t, cur, free[0]); return;
+        }
+        if (free.length > 1 || loose.length) { await anomaly(t, 'lost'); review(cur, 'ambiguous-start'); await t.put('queue', cur); return; }
+        // Nothing in the browser's list could be this transfer: it never started. The initiation
+        // stays counted.
+        if (attempt) { attempt.outcome = 'not-started'; attempt.finishedAt = stamp(); await t.put('attempts', attempt); }
+        if (cur.initiations >= config.maxInitiations) move(cur, 'failed', { error: 'transfer-limit' }); else move(cur, 'queued', { error: 'restarted' });
+        await t.put('queue', cur);
+      });
+    }
+    // One tracked transfer against the browser's current record of it.
+    async function check(it) {
+      const a = it.attemptId ? await db.tx(['attempts'], 'readonly', t => t.get('attempts', it.attemptId)) : null;
+      const [d] = Number.isInteger(it.downloadId) ? await api.search({ id: it.downloadId }).catch(() => []) : [];
+      if (!d || !ours(it, a, d)) return relocate(it.id);
+      let toDiscard = null;
+      await tx(async t => { const cur = await t.get('queue', it.id); if (cur && cur.downloadId === it.downloadId && (cur.state === 'downloading' || cur.state === 'paused')) toDiscard = await applyBrowserState(t, cur, d); });
+      if (toDiscard !== null) await discard(toDiscard);
+    }
+    // Cheap check of the running transfers on every pump, so a missed browser event (a dropped
+    // listener, a stopped background) never leaves an entry waiting forever.
+    async function sweep() {
+      const active = await account().catch(() => null);
+      if (!active) return;
+      for (const it of await db.tx(['queue'], 'readonly', t => inState(t, active, 'downloading', 20))) await check(it);
+    }
+
+    // ---------------------------------------------------------------- commands
+    async function command(op, ids = [], options = {}) {
+      const toCancel = [], toPause = [], toResume = [];
+      // Read before the transaction: an IndexedDB transaction may only await its own requests.
+      const active = await account().catch(() => null);
+      const r = await tx(async t => {
+        const m = await control(t, 'queue', QUEUE_DEFAULT); let changedCount = 0;
         if (op === 'pause-all' || op === 'resume-all') {
-          await saveMeta({ ...m, paused: op === 'pause-all', ...(op === 'resume-all' ? { blocked: null, cooldownUntil: 0 } : {}) });
-          if (op === 'pause-all') for (const it of items.values()) if (it.state === 'downloading') { try { await api?.pause(it.downloadId); } catch {} move(it, 'paused'); changedIds.push(it.id); }
+          // resume-all clears the queue-wide pause and provider holds; it never releases a held session.
+          await t.put('control', { ...m, paused: op === 'pause-all', ...(op === 'resume-all' ? { blocked: null, cooldownUntil: 0 } : {}) });
+          if (op === 'pause-all') {
+            if (active) for (const it of await inState(t, active, 'downloading', 2000)) { toPause.push(it.downloadId); move(it, 'paused'); await t.put('queue', it); changedCount++; }
+          }
         }
+        if (op === 'reset-safety-stop') { const b = await control(t, 'breaker', { tripped: null, events: [] }); await t.put('control', { ...b, tripped: null, events: [] }); changedCount++; }
         if (op === 'clear-finished') {
-          for (const it of [...items.values()]) if (it.state === 'completed' || it.state === 'cancelled') { items.delete(it.id); changedIds.push(it.id); }
+          if (active) for (const s of ['completed', 'cancelled']) for (const it of await inState(t, active, s, 5000)) { await t.delete('queue', it.id); changedCount++; }
         }
-        for (const id of ids) {
-          const it = items.get(id); if (!it) continue;
+        for (const it of await byIds(t, ids.slice(0, 50000))) {
           if (op === 'pause') {
-            if (it.state === 'downloading') { try { await api?.pause(it.downloadId); } catch {} move(it, 'paused'); }
+            if (it.state === 'downloading') { toPause.push(it.downloadId); move(it, 'paused'); }
             else if (['queued', 'retry-wait'].includes(it.state)) move(it, 'paused');
             else continue;
           } else if (op === 'resume') {
             if (it.state !== 'paused') continue;
-            if (it.downloadId !== null) { try { await api?.resume(it.downloadId); move(it, 'downloading'); } catch { await discard(it.downloadId); move(it, 'queued', { downloadId: null }); } }
-            else move(it, 'queued');
+            if (it.downloadId !== null) { toResume.push(it.id); continue; }
+            move(it, 'queued');
           } else if (op === 'cancel') {
             if (TERMINAL.has(it.state)) continue;
-            if (it.downloadId !== null) await discard(it.downloadId);
-            if (it.resumeId !== null) await discard(it.resumeId);
-            move(it, 'cancelled', { downloadId: null, resumeId: null, error: null });
+            if (it.downloadId !== null) toCancel.push(it.downloadId);
+            if (it.resumeId !== null) toCancel.push(it.resumeId);
+            move(it, 'cancelled', { resumeId: null, error: null });
           } else if (op === 'retry') {
+            // An explicit decision: the file gets a fresh set of attempts.
             if (!['failed', 'unresolved', 'cancelled', 'needs-signin'].includes(it.state)) continue;
-            move(it, 'queued', { attempts: 0, error: null, downloadId: null, resumeId: null, nextAttemptAt: null });
+            move(it, 'queued', { signings: 0, initiations: 0, resumes: 0, holds: 0, error: null, resumeId: null, nextAttemptAt: null, kind: 'retry' });
+          } else if (op === 'review-download-again') {
+            // A person decided another transfer is wanted although the last one's outcome is unknown.
+            if (it.state !== 'review') continue;
+            move(it, 'queued', { signings: 0, initiations: 0, holds: 0, error: null, review: null, kind: 'new-copy' });
+          } else if (op === 'review-mark-complete') {
+            if (it.state !== 'review') continue;
+            await complete(t, it, null, 'user-confirmed'); changedCount++; continue;
           } else continue;
-          changedIds.push(it.id);
+          await t.put('queue', it); changedCount++;
         }
-        if (op === 'retry' && m.blocked) await saveMeta({ ...(await meta()), blocked: null });
-        if (changedIds.length) await queue.write(changedIds);
-        return { changed: changedIds.length };
-      }).then(r => { pump(); return r; });
+        if (op === 'retry' && m.blocked) await t.put('control', { ...(await control(t, 'queue', QUEUE_DEFAULT)), blocked: null });
+        return { changed: changedCount };
+      });
+      for (const id of toPause) { try { await api?.pause(id); } catch {} }
+      for (const id of toCancel) await discard(id);
+      for (const id of toResume) {
+        const it = await db.tx(['queue'], 'readonly', t => t.get('queue', id));
+        let ok = false; try { await api?.resume(it.downloadId); ok = true; } catch {}
+        if (!ok) await discard(it.downloadId);
+        await tx(async t => { const cur = await t.get('queue', id); if (cur?.state !== 'paused') return; if (ok) move(cur, 'downloading'); else move(cur, 'queued'); await t.put('queue', cur); });
+        r.changed++;
+      }
+      pump(); return r;
+    }
+    // Pending work, by session, for review: what is waiting, and whether it may run.
+    async function sessions(accountId) {
+      return db.tx(['sessions', 'queue'], 'readonly', async t => {
+        const out = [];
+        for (const s of await t.query('sessions', { index: 'account', prefix: [accountId] })) {
+          const items = await t.query('queue', { index: 'session', prefix: [s.id] }), counts = {};
+          for (const it of items) counts[it.state] = (counts[it.state] ?? 0) + 1;
+          const open = items.filter(it => !TERMINAL.has(it.state)).length;
+          out.push({ id: s.id, createdAt: s.createdAt, status: s.status, held: s.held, label: s.label, planned: s.planned, initiations: s.initiations, open, counts });
+        }
+        return out;
+      });
+    }
+    // release: a held session may run again. hold: stop starting its files. cancel: cancel its open files.
+    async function sessionCommand(op, sessionId) {
+      const toCancel = [];
+      const r = await tx(async t => {
+        const s = await t.get('sessions', sessionId);
+        if (!s) return { changed: 0 };
+        if (op === 'release') { s.status = 'active'; s.held = null; }
+        else if (op === 'hold') { s.status = 'held'; s.held = { reason: 'held-by-request', at: stamp() }; }
+        else if (op === 'cancel') {
+          let n = 0;
+          for (const it of await t.query('queue', { index: 'session', prefix: [sessionId] })) {
+            if (TERMINAL.has(it.state)) continue;
+            if (it.downloadId !== null) toCancel.push(it.downloadId);
+            if (it.resumeId !== null) toCancel.push(it.resumeId);
+            move(it, 'cancelled', { resumeId: null, error: null }); await t.put('queue', it); n++;
+          }
+          s.status = 'closed';
+          await t.put('sessions', s); return { changed: n };
+        } else throw Error('Unknown session command.');
+        await t.put('sessions', s); return { changed: 1 };
+      });
+      for (const id of toCancel) await discard(id);
+      pump(); return r;
     }
     // Lets queued work continue once its blocking condition clears (for example a provider tab opened).
-    function unblock(reasons) {
-      return serial(async () => { const m = await meta(); if (m.blocked && reasons.includes(m.blocked.reason)) await saveMeta({ ...m, blocked: null }); }).then(() => pump());
+    async function unblock(reasons) {
+      await tx(async t => { const m = await control(t, 'queue', QUEUE_DEFAULT); if (m.blocked && reasons.includes(m.blocked.reason)) await t.put('control', { ...m, blocked: null }); }, ['control']);
+      return pump();
     }
-    async function status() {
-      const [items, done, m, active] = await serial(async () => [await queue.load(), await history.load(), await meta(), await account().catch(() => null)]);
-      const list = [...items.values()].sort((a, b) => a.seq - b.seq), counts = Object.fromEntries(STATES.map(s => [s, 0]));
-      for (const it of list) counts[it.state]++;
+    // The queue view: counts per state and a page of entries; never URLs, browser paths or provider references.
+    async function status({ accountId = null, states = OPEN, limit = 200 } = {}) {
+      const active = accountId ?? await account().catch(() => null);
+      const view = await db.tx(['queue', 'control', 'sessions'], 'readonly', async t => {
+        const m = await control(t, 'queue', QUEUE_DEFAULT), b = await control(t, 'breaker', { tripped: null, events: [] }), counts = Object.fromEntries(STATES.map(s => [s, 0])), items = [];
+        if (active) for (const s of STATES) {
+          counts[s] = await t.count('queue', { index: 'state', prefix: [active, s] });
+          if (states.includes(s) && items.length < limit) items.push(...await inState(t, active, s, limit - items.length));
+        }
+        const held = active ? (await t.query('sessions', { index: 'account', prefix: [active] })).filter(s => s.status === 'held').length : 0;
+        return { m, b, counts, items, held };
+      });
       const progress = new Map();
-      if (api) for (const it of list.filter(it => ['downloading', 'paused'].includes(it.state) && it.downloadId !== null).slice(0, 20)) {
+      if (api) for (const it of view.items.filter(it => ['downloading', 'paused'].includes(it.state) && it.downloadId !== null).slice(0, 20)) {
         const [d] = await api.search({ id: it.downloadId }).catch(() => []);
         if (d) progress.set(it.id, { received: int(d.bytesReceived), total: int(d.totalBytes) || int(d.fileSize) || it.file.expectedSize, paused: d.paused === true, canResume: d.canResume === true });
       }
-      // The view never carries URLs, browser file paths or provider references.
       return {
-        enabled: Boolean(api), paused: m.paused, blocked: m.blocked, cooldownUntil: m.cooldownUntil, activeAccount: active, counts, completedFiles: done.size,
-        items: list.map(it => ({ id: it.id, state: it.state, error: it.error, accountId: it.accountId, held: it.accountId !== active, target: it.target,
-          fileKey: it.file.fileKey, purchaseId: it.file.purchaseId, purchaseTitle: it.file.purchaseTitle, itemTitle: it.file.itemTitle, format: it.file.format, label: it.file.label,
-          expectedSize: it.file.expectedSize, attempts: it.attempts, nextAttemptAt: it.nextAttemptAt, updatedAt: it.updatedAt, completedAt: it.completedAt, bytes: it.bytes, progress: progress.get(it.id) ?? null }))
+        enabled: Boolean(api), paused: view.m.paused, blocked: view.m.blocked, cooldownUntil: view.m.cooldownUntil, safetyStop: view.b.tripped, heldSessions: view.held, activeAccount: active, counts: view.counts,
+        items: view.items.sort((a, b) => a.seq - b.seq).map(it => ({ id: it.id, sessionId: it.sessionId, state: it.state, error: it.error, review: it.review ?? null, accountId: it.accountId, target: it.target,
+          fileKey: it.fileKey, purchaseId: it.file.purchaseId, purchaseTitle: it.file.purchaseTitle, itemTitle: it.file.itemTitle, format: it.file.format, label: it.file.label,
+          expectedSize: it.file.expectedSize, signings: it.signings, initiations: it.initiations, resumes: it.resumes, nextAttemptAt: it.nextAttemptAt, updatedAt: it.updatedAt,
+          completedAt: it.completedAt, bytes: it.bytes, actualName: it.actualName ?? null, nameDiffers: it.nameDiffers ?? false, progress: progress.get(it.id) ?? null }))
       };
     }
+    async function history(accountId, { limit = 500 } = {}) {
+      return db.tx(['history'], 'readonly', t => t.query('history', { index: 'completed', prefix: [accountId], reverse: true, limit }));
+    }
+    async function historyFor(accountId, fileKeys) {
+      return db.tx(['history'], 'readonly', async t => { const out = new Map(); for (const k of fileKeys) { const r = await t.get('history', [accountId, k]); if (r) out.set(k, r); } return out; });
+    }
+    // File keys among fileKeys that have an open queue entry for the account.
+    async function openFor(accountId, fileKeys) {
+      return db.tx(['queue'], 'readonly', async t => { const out = new Set(); for (const k of fileKeys) if ((await t.query('queue', { index: 'file', prefix: [accountId, k] })).some(it => !TERMINAL.has(it.state))) out.add(k); return out; });
+    }
+    async function attempts(itemId) { return db.tx(['attempts'], 'readonly', t => t.query('attempts', { index: 'item', prefix: [itemId] })); }
     // Asks the browser whether completed files are still where it saved them. The answer is the
     // browser's current belief, not verification, and is not stored.
-    async function presence(fileKeys) {
-      const done = await history.load(), result = {};
-      for (const key of fileKeys.slice(0, 200)) {
-        const r = done.get(key); if (!r) continue;
-        // Searched by the planned name's stem (the browser may have added " (n)"); only this
-        // extension's download of the planned file counts.
-        const name = r.target.split('/').at(-1), dot = name.lastIndexOf('.'), stem = (dot > 0 ? name.slice(0, dot) : name).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-        const list = api ? await api.search({ filenameRegex: '(^|[\\\\/])' + stem + '[^\\\\/]*$', limit: 20 }).catch(() => []) : [];
-        const own = list.filter(d => ours({ target: r.target }, d, true));
-        result[key] = own.length ? own.some(d => d.exists !== false) ? 'browser-reports-present' : 'browser-reports-missing' : 'unknown';
+    async function presence(accountId, fileKeys) {
+      const done = await historyFor(accountId, fileKeys.slice(0, 200)), result = {};
+      for (const [key, r] of done) {
+        const a = r.attemptId ? await db.tx(['attempts'], 'readonly', t => t.get('attempts', r.attemptId)) : null;
+        if (!api || !a || !Number.isInteger(a.downloadId)) { result[key] = 'unknown'; continue; }
+        const [d] = await api.search({ id: a.downloadId }).catch(() => []);
+        result[key] = d && ours({ target: r.intendedPath ?? r.target }, a, d) ? d.exists !== false ? 'browser-reports-present' : 'browser-reports-missing' : 'unknown';
       }
       return result;
     }
     return {
-      enqueue, pump, changed, command, status, unblock, presence,
-      history: async () => serial(() => history.load()),
-      reconcile: () => serial(async () => { reconciled = false; if (api) await reconcileLocked(); }).then(() => pump()),
-      setDownloads(next) { api = next ?? null; reconciled = false; queue.forget(); history.forget(); },
-      config
+      enqueue, pump, changed, command, sessions, sessionCommand, status, unblock, presence, history, historyFor, attempts, openFor,
+      reconcile: async () => { reconciled = false; return pump(); },
+      setDownloads(next) { api = next ?? null; reconciled = false; },
+      get idle() { return !pumping; }, get lastError() { return lastError; }, config
     };
   }
 
   global.LibraryDownloads = Object.freeze({
-    hash, segment, fileName, joinPath, validRelativePath, normalizeFile, signature, plan, policyOf, chooseForItem, layoutPaths, formatBytes,
-    createShardedMap, createEngine, DEFAULT_POLICY, STATES, TRANSITIONS, INTERRUPT, LIMITS, redact
+    hash, segment, fileName, joinPath, validRelativePath, normalizeFile, signature, plan, policyOf, chooseForItem, formatBytes, urlDigest,
+    createEngine, DEFAULT_POLICY, EDITIONS, STATES, OPEN, TRANSITIONS, INTERRUPT, LIMITS, DEFAULTS, redact
   });
 })(globalThis);

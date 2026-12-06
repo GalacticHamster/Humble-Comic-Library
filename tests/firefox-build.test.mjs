@@ -18,7 +18,11 @@ const runtimeFiles = [
 
   'background.js',
   'entitlement-share.js',
+  'download-store.js',
+  'download-paths.js',
   'download-core.js',
+  'download-migrate.js',
+  'download-discovery.js',
   'download-humble.js',
   'download-background.js',
   'downloads.html',
