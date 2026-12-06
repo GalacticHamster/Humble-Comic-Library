@@ -19,23 +19,47 @@
         <p id="dl-permission" role="status"></p>
         <div class="actions"><button id="dl-enable" type="button">Allow downloads</button><button id="dl-disable" type="button" hidden>Turn off downloads</button></div>
         <p id="dl-provider" role="status"></p>
+        <p id="dl-migration" role="status"></p>
         <div class="actions"><button id="dl-open-humble" type="button">Open Humble Library</button></div>
         <div class="actions"><button id="dl-report" type="button">Save compatibility report</button></div>
         <p id="dl-report-status" role="status"></p>
-        <details class="settings-help"><summary>How downloads work</summary><p>The extension asks your open Humble Library tab for a short-lived link to one file at a time, using your existing Humble sign-in, and hands the link to your browser's own download manager. It never reads your Humble password, cookies or keys, and download links are not saved. Files go into a <em>Humble Library</em> folder inside your browser's download folder; existing files are never overwritten. Purchases and ownership records are not changed.</p><p>A compatibility report describes how Humble's download pages and links are structured (field names, counts, formats, sizes and download hosts) to help diagnose problems. It contains no titles, file names, account details, keys or links, and is saved only to your download folder.</p></details>
+        <details class="settings-help"><summary>How downloads work</summary><p>The extension asks your open Humble Library tab for a short-lived link to one file at a time, using your existing Humble sign-in, and hands the link to your browser's own download manager. It never reads your Humble password, cookies or keys, and download links are not saved. Files go into a folder inside your browser's download folder; existing files are never overwritten. Purchases and ownership records are not changed.</p><p>A compatibility report describes how Humble's download pages and links are structured (field names, counts, formats, sizes and download hosts) to help diagnose problems. It contains no titles, file names, account details, keys or links, and is saved only to your download folder.</p></details>
       </section>
       <section aria-labelledby="dl-plan-heading">
         <h2 id="dl-plan-heading">Choose purchases</h2>
         <label>Find purchases <input id="dl-search" type="search" placeholder="Filter by purchase name"></label>
         <p id="dl-inventory-status" role="status"></p>
         <div id="dl-purchases" class="dl-purchases dl-list"></div>
-        <div class="actions"><button id="dl-load" type="button">Read download details for selected purchases</button></div>
+        <div class="actions"><button id="dl-load" type="button">Read download details for selected purchases</button><button id="dl-discover-new" type="button">Read details for purchases not read yet</button>
+          <button id="dl-discover-pause" type="button">Pause reading</button><button id="dl-discover-resume" type="button">Resume reading</button><button id="dl-discover-cancel" type="button">Stop reading</button></div>
         <p id="dl-load-status" role="status"></p>
+        <p class="dl-muted">Reading details only looks at what Humble offers for each purchase. It never downloads anything.</p>
+      </section>
+      <section aria-labelledby="dl-org-heading">
+        <h2 id="dl-org-heading">Folders and file names</h2>
+        <p class="dl-muted">Where files go inside your browser's download folder. The browser decides the download folder itself; these settings arrange folders inside it. Changing them never moves, renames or deletes files already downloaded, and never downloads anything again.</p>
+        <div class="actions">
+          <label>Preset <select id="dl-org-preset"><option value="hb-default">Media type, then purchase name</option><option value="reference-compatible">Dated compact folders (backup tool compatible)</option><option value="compact-dated">Dated compact folders by media type</option><option value="custom">Custom</option></select></label>
+          <label>Main folder <input id="dl-org-root" type="text" maxlength="60"></label>
+        </div>
+        <div class="actions">
+          <label>Layout <select id="dl-org-layout"></select></label>
+          <label>Date <select id="dl-org-date"><option value="none">No date</option><option value="YYMMDD">261028</option><option value="YYYYMMDD">20261028</option><option value="YYYY-MM-DD">2026-10-28</option></select></label>
+          <label>Without a purchase date <select id="dl-org-undated"><option value="omit">Leave the date out</option><option value="zeros">Use zeros (000000)</option></select></label>
+          <label>Purchase folder names <select id="dl-org-bundle"><option value="readable">As written</option><option value="compact">Compact (AstroCityBundle)</option><option value="underscore">Underscores (Astro_City_Bundle)</option><option value="hyphen">Hyphens (Astro-City-Bundle)</option></select></label>
+          <label><input id="dl-org-strip" type="checkbox"> Leave out "Humble … Bundle:" at the start</label>
+          <label>File names <select id="dl-org-file"><option value="provider">As Humble names them</option><option value="compact">Compact</option></select></label>
+        </div>
+        <div class="actions"><button id="dl-org-save" type="button">Save folder settings</button><button id="dl-org-preview" type="button">Preview folders for selected purchases</button></div>
+        <p id="dl-org-status" role="status"></p>
+        <div id="dl-org-list" class="dl-list"></div>
+      </section>
+      <section aria-labelledby="dl-start-heading">
+        <h2 id="dl-start-heading">Download</h2>
         <div class="actions">
           <label>Formats <select id="dl-mode"><option value="preferred">Preferred format for each title</option><option value="all">All available formats</option></select></label>
           <label><input id="dl-supplemental" type="checkbox" checked> Include supplements and bonus files</label>
-          <label>Folders <select id="dl-layout"><option value="type-purchase">By media type, then purchase</option><option value="purchase">By purchase</option></select></label>
-          <label><input id="dl-redownload" type="checkbox"> Download again files this browser already downloaded</label>
+          <label><input id="dl-redownload" type="checkbox"> Download a new copy of files this browser already downloaded</label>
         </div>
         <div class="actions"><button id="dl-plan" type="button">Show download plan</button></div>
         <p id="dl-plan-summary" role="status"></p>
@@ -47,15 +71,19 @@
       <section aria-labelledby="dl-queue-heading">
         <h2 id="dl-queue-heading">Download queue</h2>
         <p id="dl-queue-status" role="status"></p>
-        <div class="actions"><button id="dl-pause-all" type="button">Pause all</button><button id="dl-resume-all" type="button">Resume all</button><button id="dl-clear" type="button">Remove finished from list</button></div>
+        <p id="dl-safety" role="alert" hidden></p>
+        <div class="actions"><button id="dl-pause-all" type="button">Pause all</button><button id="dl-resume-all" type="button">Resume all</button><button id="dl-clear" type="button">Remove finished from list</button><button id="dl-safety-reset" type="button" hidden>Continue after checking</button></div>
+        <h3>Waiting work</h3>
+        <p class="dl-muted">Each Download selection is kept as one group. A group from before an update, or from another Humble account, waits here until you continue or cancel it.</p>
+        <div id="dl-sessions" class="dl-list"></div>
         <div id="dl-queue" class="dl-list"></div>
       </section>
       <section aria-labelledby="dl-history-heading">
         <h2 id="dl-history-heading">Downloaded files</h2>
-        <p class="dl-muted">Recorded when your browser reported the download complete. A file you later moved or deleted may still be listed; the size check compares with the size Humble reports and is not a checksum.</p>
+        <p class="dl-muted">Recorded when your browser reported the download complete. A file you later moved or deleted may still be listed; the size check compares with the size Humble reports and is not a checksum. When the browser saved a file under a different name than planned, both names are shown.</p>
         <div id="dl-history" class="dl-list"></div>
       </section>
     </main>
-    <script src="download-paths.js"></script><script src="download-core.js"></script><script src="downloads.js"></script>
+    <script src="download-store.js"></script><script src="download-paths.js"></script><script src="download-core.js"></script><script src="downloads.js"></script>
   </body>
 </html>

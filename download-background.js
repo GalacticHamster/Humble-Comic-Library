@@ -178,7 +178,8 @@
     },
     async policy({ db }) {
       const accountId = await account(); if (!accountId) throw Error('Sync your Humble Library first.');
-      return { ...(await savedPolicy(db, accountId)), presets: Object.keys(P.PRESETS), layouts: P.LAYOUTS, dateFormats: P.DATE_FORMATS, nameStyles: P.NAME_STYLES };
+      const saved = await savedPolicy(db, accountId);
+      return { ...saved, presets: Object.fromEntries(Object.keys(P.PRESETS).map(k => [k, P.normalizeOrganization({ preset: k, root: saved.organization.root })])), layouts: P.LAYOUTS, dateFormats: P.DATE_FORMATS, nameStyles: P.NAME_STYLES };
     },
     async 'policy-set'({ db }, { organization, formats }) {
       const accountId = await account(); if (!accountId) throw Error('Sync your Humble Library first.');

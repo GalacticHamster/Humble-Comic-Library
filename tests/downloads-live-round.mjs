@@ -189,7 +189,7 @@ export async function run(ctx, cmd) {
     await pause(1500);
     const history = (await request('history')).find(h => h.fileKey === entry.fileKey);
     const browser = await evaluate(s.page, "chrome.downloads.search({ limit: 100, orderBy: ['-startTime'] }).then(list => list.filter(d => d.byExtensionId === chrome.runtime.id).map(d => ({ filename: d.filename, state: d.state, fileSize: d.fileSize, exists: d.exists, mime: d.mime, host: new URL(d.finalUrl || d.url).hostname })))");
-    const target = (history?.target ?? entry.target).split('/'), name = target.at(-1), dot = name.lastIndexOf('.'), stem = dot > 0 ? name.slice(0, dot) : name;
+    const target = (history?.intendedPath ?? entry.target).split('/'), name = target.at(-1), dot = name.lastIndexOf('.'), stem = dot > 0 ? name.slice(0, dot) : name;
     const folder = '/' + target.slice(0, -1).join('/') + '/';
     const mine = browser.filter(d => { const f = d.filename.replace(/\\/gu, '/'); return f.includes(folder) && f.split('/').at(-1).startsWith(stem); });
     const disk = mine[0] ? await stat(mine[0].filename).then(x => x.size, () => null) : null;
@@ -197,7 +197,7 @@ export async function run(ctx, cmd) {
     const after = await folderBytes(), arrived = after.bytes - before.bytes;
     const row = {contentType: entry.contentType, format: entry.format, savedExtension: savedExt, label: entry.label && /^(?:[A-Za-z0-9]{1,6}(?: \([A-Za-z0-9 ]{1,12}\))?|Supplements?)$/iu.test(entry.label) ? entry.label : '(label)', supplemental: entry.supplemental,
       state: item.state, error: item.error, attempts: item.attempts, expectedSize: entry.expectedSize, browserBytes: mine[0]?.fileSize ?? null, diskBytes: disk, filesArrived: after.count - before.count,
-      sizeCheck: history?.sizeCheck ?? null, renamedByBrowser: history?.renamedByBrowser ?? null, evidence: history?.evidence ?? null, downloadHost: mine[0]?.host ?? null, mime: mine[0]?.mime ?? null};
+      sizeCheck: history?.sizeCheck ?? null, nameDiffers: history?.nameDiffers ?? null, actualNameMatchesStem: history?.actualName ? history.actualName.startsWith(stem) : null, evidence: history?.evidence ?? null, downloadHost: mine[0]?.host ?? null, mime: mine[0]?.mime ?? null};
     results.downloads.push(row); say('result: ' + JSON.stringify(row));
     if (arrived > 0 || item.state === 'completed') { ledger.bytes += Math.max(arrived, 0); ledger.files.push({at: new Date().toISOString(), contentType: entry.contentType, format: entry.format, bytes: Math.max(arrived, 0)}); await saveLedger(); }
     // Ten seconds later the engine must not have started it again.
