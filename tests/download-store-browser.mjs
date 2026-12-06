@@ -24,8 +24,8 @@ const candidates = firefox ? [process.env.FIREFOX_BIN, 'C:/Program Files/Mozilla
 let binary; for (const c of candidates.filter(Boolean)) try { await access(c); binary = c; break; } catch {}
 if (!binary) throw Error('No browser binary found.');
 
-const FILES = {'/download-store.js': 'download-store.js', '/download-paths.js': 'download-paths.js', '/download-core.js': 'download-core.js', '/contract.js': 'tests/download-store-contract.js', '/bench.js': 'tests/download-store-bench.js'};
-const scripts = ['/download-store.js', '/contract.js', ...(perf ? ['/download-paths.js', '/download-core.js', '/bench.js'] : [])];
+const FILES = {'/download-store.js': 'download-store.js', '/download-paths.js': 'download-paths.js', '/download-core.js': 'download-core.js', '/download-migrate.js': 'download-migrate.js', '/contract.js': 'tests/download-store-contract.js', '/bench.js': 'tests/download-store-bench.js'};
+const scripts = ['/download-store.js', '/contract.js', ...(perf ? ['/download-paths.js', '/download-core.js', '/download-migrate.js', '/bench.js'] : [])];
 const page = '<!doctype html><meta charset="utf-8"><title>store</title>' + scripts.map(s => `<script src="${s}"></script>`).join('');
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://x').pathname;
@@ -52,8 +52,12 @@ try {
     driver = await firefoxMarionette(mport);
     await driver.send('WebDriver:NewSession', {capabilities: {alwaysMatch: {browserName: 'firefox'}}});
     await driver.send('WebDriver:Navigate', {url});
-    const r = await driver.send('WebDriver:ExecuteAsyncScript', {script: `const done = arguments[arguments.length - 1]; ${RUN}.then(done, e => done({error: String(e && e.stack || e)}));`, args: [], scriptTimeout: 1800000});
-    result = r.value ?? r;
+    // Each command times out after 20 s: start the run, then poll for its result.
+    await driver.send('WebDriver:ExecuteScript', {script: `window.__storeResult = undefined; ${RUN}.catch(e => ({error: String(e && e.stack || e)})).then(r => { window.__storeResult = JSON.stringify(r); }); return true;`, args: []});
+    for (let i = 0; i < 1800 && result === undefined; i++) {
+      const r = await driver.send('WebDriver:ExecuteScript', {script: 'return window.__storeResult ?? null;', args: []}), v = r && typeof r === 'object' && 'value' in r ? r.value : r;
+      if (typeof v === 'string') result = JSON.parse(v); else await pause(1000);
+    }
   } else {
     child = spawn(binary, ['--headless=new', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, '--remote-debugging-pipe', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe']});
     child.stderr.on('data', () => {});
@@ -61,8 +65,12 @@ try {
     const {targetId} = await driver.send('Target.createTarget', {url});
     const session = (await driver.send('Target.attachToTarget', {targetId, flatten: true})).sessionId;
     for (let i = 0; i < 100; i++) { const r = await driver.send('Runtime.evaluate', {expression: 'typeof storeContract === "function"', returnByValue: true}, session).catch(() => null); if (r?.result?.value) break; await pause(100); }
-    const r = await driver.send('Runtime.evaluate', {expression: `${RUN}.catch(e => ({error: String(e && e.stack || e)}))`, awaitPromise: true, returnByValue: true, timeout: 1800000}, session);
-    result = r.result.value;
+    // Each pipe command times out after 20 s: start the run, then poll for its result.
+    await driver.send('Runtime.evaluate', {expression: `globalThis.__storeResult = undefined; ${RUN}.catch(e => ({error: String(e && e.stack || e)})).then(r => { globalThis.__storeResult = JSON.stringify(r); }); true`, returnByValue: true}, session);
+    for (let i = 0; i < 1800 && result === undefined; i++) {
+      const r = await driver.send('Runtime.evaluate', {expression: 'globalThis.__storeResult ?? null', returnByValue: true}, session);
+      if (r.result.value) result = JSON.parse(r.result.value); else await pause(1000);
+    }
   }
 } finally {
   try { if (firefox) await driver?.send('Marionette:Quit', {flags: ['eForceQuit']}); else await driver?.send('Browser.close'); } catch {}
