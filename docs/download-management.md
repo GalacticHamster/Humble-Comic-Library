@@ -16,12 +16,13 @@ requested just before the download → native browser download → recorded resu
 | Purchases and items | Existing Library synchronization (`libraryEntitlements`) | Already account-scoped (`principalId`, `userId`). |
 | File metadata | `GET /home/library/<productEntitlementId>`. A Next.js Flight payload whose `ProductKeysDownloads` component carries `userLibraryItem.entitlements.downloads[]` | Per item: `id`, `type: download_drm_free`, title, then `downloads[]` with `platform` and `downloadStruct[]` (`name`, `url.web` relative link, `fileSize`, `md5`, `sha1`). |
 | Signed link | Server action `getSignedUrlsForEntitlements`: `POST` to the detail URL with header `Next-Action: <id>` and body `[["<contentEntitlementId>"]]` | Reply: `{ok, data:{signedUrls:{<subproduct>:{<downloadKey>:{<encoded relative link>: url}}}}}`. `ok:false` with `not_authenticated` means signed out. |
-| Action identifier | Discovered at run time from the page's script chunks (`createServerReference)("<hex>", …, "getSignedUrlsForEntitlements")`) | Chunks are read as text and matched with a regular expression. Nothing is executed. Identifiers are never hardcoded. A changed identifier is rediscovered once, otherwise reported as an incompatible page. |
+| Action identifier | Discovered at run time from the page's script chunks (`createServerReference)("<hex>", …, "getSignedUrlsForEntitlements")`) | Chunks are read as text and matched with a regular expression. Nothing is executed. Identifiers are never hardcoded. A changed identifier is rediscovered once, otherwise reported as an incompatible page. Live, the Flight payload names no chunks, so the scripts come from the purchase page's own `<script src>` list: same origin, `/_next/static/chunks/` only, at most 40, about 1 per second. A cold discovery takes about a minute. |
 | Authentication | The signed-in Humble tab | Requests run in the content script on the same origin. The extension has no host permissions and no cookie access. |
 
-Feasibility: **feasible** with the existing session model. Main risks: the Next.js action and
-component shapes are undocumented and may change. The live host of the signed links and the exact
-`signedUrls` key format are unverified.
+Feasibility: **feasible**, confirmed live. Signed links come from `cdn.humble.com` with one query
+parameter, and the `signedUrls` keys are the encoded relative links. A reply lists every file of the
+item, and exactly one entry is accepted. Main risk: the Next.js action and component shapes are
+undocumented and may change.
 
 ## 2. Architecture
 
@@ -77,7 +78,15 @@ chrome.downloads              content.js → HumbleDownloads.installBridge()
 - The `starting` state is saved before `downloads.download()` is called. The signed link is passed
   straight to the browser and never stored.
 - `conflictAction: 'uniquify'` and `saveAs: false`. An existing file is never overwritten. A
-  browser rename is recorded (`renamedByBrowser`).
+  browser rename is recorded (`renamedByBrowser`). Chrome on Windows may also replace an extension
+  the system doesn't know: Humble's EPUBs, served as `application/zip`, are saved as `.zip`.
+- A browser download belongs to a queue item only if:
+  - `byExtensionId` names this extension;
+  - it is in the planned folder;
+  - its name has the planned stem, allowing a ` (n)` suffix and a changed extension.
+
+  A download that disappears or stops matching is retried under the transient policy: counted and
+  backed off, never restarted at once.
 - Interruptions are classified as:
   - user: cancelled;
   - disk: failed, and the queue is held with `disk-full`;
@@ -101,8 +110,8 @@ At startup, when the permission is granted, and on every pump, the engine reconc
 `downloads.search`:
 
 - `signing` returns to `queued`.
-- `starting` without a download ID searches by target name (including browser `(n)` suffixes) and
-  start time:
+- `starting` without a download ID searches this extension's downloads by start time and planned
+  name, using the same ownership rule:
   - exactly one match is adopted;
   - no match is re-queued;
   - several matches fail as `ambiguous-start`.
@@ -117,7 +126,8 @@ The background never contacts Humble. It asks a registered Humble tab (`HCL_DL_P
 - Tab IDs are kept in `storage.session`, at most 5, with failover.
 - The tab registers only after downloads are enabled, and only from the top frame of
   `https://www.humblebundle.com`.
-- Requests are spaced at least 1 s apart.
+- Requests are spaced at least 1 s apart. The background waits up to 180 s for a tab's reply, which
+  covers a cold action discovery.
 - `sign` re-checks the account and scope, and re-reads detail data older than 2 minutes.
 - A signed link is accepted only if:
   - exactly one `ok` result names the file;
@@ -177,6 +187,8 @@ at once each apply their own concurrency limit.
 | Headless test grant | Needs a test package that moves `downloads` into required permissions | `extensions.webextOptionalPermissionPrompts=false`; the page button is clicked |
 | File contents or checksums | Not readable | Not readable |
 | File existence | `exists` field (best effort) | `exists` field (best effort) |
+| Saved extension | Replaced by content type when the system doesn't know it (`.epub` → `.zip`), seen live on Windows | Not observed live |
+| Live provider validation | Ebook, comic and audiobook samples | Not done |
 
 
 ## 5. Security and privacy
@@ -188,8 +200,8 @@ at once each apply their own concurrency limit.
   `redact()`, which replaces links and local file paths.
 - Status and history replies exclude links, `providerRef` and browser file paths.
 - Redemption keys are never read or stored. Only their count is used, to flag keys-only items.
-- Provider JavaScript is fetched as text without credentials, at most 24 chunks, and only
-  pattern-matched. No remote code is executed and the extension CSP is unchanged.
+- Provider JavaScript is fetched as text without credentials, at most 40 same-origin chunks, and
+  only pattern-matched. No remote code is executed and the extension CSP is unchanged.
 - Messages:
   - manager requests are accepted only from the extension's own pages;
   - Humble registration is accepted only from the top frame of `https://www.humblebundle.com`;
@@ -201,6 +213,7 @@ at once each apply their own concurrency limit.
   packages, and each test asserts that its replacement applied exactly once.
 - No telemetry, external services, native helper or full-library download. Every download is
   chosen from a plan that the user confirms (above 25 files or 5 GB).
+
 
 Residual risks:
 
