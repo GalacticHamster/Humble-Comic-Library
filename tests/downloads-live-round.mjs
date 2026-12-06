@@ -207,6 +207,21 @@ export async function run(ctx, cmd) {
     return row;
   }
 
+  // Labels that are not a format name may be titles: only words from a fixed list are reported.
+  if (cmd.labelSurvey) {
+    const FORMAT = /^(?:pdf|epub|mobi|cbz|cbr|cb7|azw3?|kfx|mp3|m4a|m4b|flac|ogg|wav|aac|zip|rar|7z|txt|prc|djvu|lit|fb2|download|installer|64-bit|32-bit|deb|rpm|exe|dmg|apk|gmz|tar\.gz|mp4|mkv|avi)(?: \([A-Za-z0-9 .+-]{1,16}\))?$/iu;
+    const WORDS = ['supplement', 'supplements', 'supplementary', 'supplemental', 'bonus', 'extra', 'extras', 'companion', 'material', 'materials', 'art', 'artbook', 'soundtrack', 'audio', 'video', 'guide', 'map', 'maps', 'wallpaper', 'wallpapers', 'download', 'part', 'disc', 'chapter', 'volume', 'book', 'comic', 'sample', 'readme', 'manual', 'installer', 'mp3', 'flac', 'zip', 'pdf', 'epub'];
+    const tally = {formatLabels: 0, otherLabels: 0, noLabel: 0, words: {}, otherByTypeFormat: {}, supplementalFlagged: 0, purchases: s.inspected.size};
+    for (const {all} of s.inspected.values()) for (const e of all?.entries ?? []) {
+      if (e.supplemental) tally.supplementalFlagged++;
+      if (!e.label) { tally.noLabel++; continue; }
+      for (const w of new Set(e.label.toLowerCase().split(/[^a-z0-9]+/u))) if (WORDS.includes(w)) tally.words[w] = (tally.words[w] ?? 0) + 1;
+      if (FORMAT.test(e.label.trim())) { tally.formatLabels++; continue; }
+      tally.otherLabels++; const k = e.contentType + ':' + e.format; tally.otherByTypeFormat[k] = (tally.otherByTypeFormat[k] ?? 0) + 1;
+    }
+    say('label survey (fixed vocabulary only): ' + JSON.stringify(tally));
+  }
+
   try {
     for (const kind of cmd.select ?? []) {
       const {best, limit} = await choose(kind);
