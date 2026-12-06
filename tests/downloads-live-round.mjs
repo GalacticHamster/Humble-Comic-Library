@@ -207,6 +207,16 @@ export async function run(ctx, cmd) {
     return row;
   }
 
+  // Storage use by key family (prefix before the first ':'), as byte and key counts only.
+  if (cmd.storageSurvey) {
+    const survey = await evaluate(s.page, `(async () => {
+      const out = {}; for (const area of ['local', 'session']) {
+        const all = await chrome.storage[area].get(null), fam = {};
+        for (const [k, v] of Object.entries(all)) { const f = k.split(':')[0]; const b = new TextEncoder().encode(k + JSON.stringify(v)).length; fam[f] = fam[f] ?? {keys: 0, bytes: 0, largest: 0}; fam[f].keys++; fam[f].bytes += b; fam[f].largest = Math.max(fam[f].largest, b); }
+        out[area] = {bytesInUse: chrome.storage[area].getBytesInUse ? await chrome.storage[area].getBytesInUse(null) : null, families: fam};
+      } return out; })()`);
+    say('storage survey (byte counts by key family): ' + JSON.stringify(survey));
+  }
   // Labels that are not a format name may be titles: only words from a fixed list are reported.
   if (cmd.labelSurvey) {
     const FORMAT = /^(?:pdf|epub|mobi|cbz|cbr|cb7|azw3?|kfx|mp3|m4a|m4b|flac|ogg|wav|aac|zip|rar|7z|txt|prc|djvu|lit|fb2|download|installer|64-bit|32-bit|deb|rpm|exe|dmg|apk|gmz|tar\.gz|mp4|mkv|avi)(?: \([A-Za-z0-9 .+-]{1,16}\))?$/iu;
