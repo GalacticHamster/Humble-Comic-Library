@@ -240,3 +240,16 @@ test('provider tabs fail over and report when none is available', async () => {
   await remote.register(2); await remote.register(1);
   assert.equal((await remote.send({})).tab, 2); assert.equal(await remote.count(), 1);
 });
+test('a Humble tab signed in to another account or signed out does not stop a tab that can sign', async () => {
+  let store = {};
+  const session = {get: async d => ({...d, ...copy(store)}), set: async v => { store = {...store, ...copy(v)}; }};
+  const replies = {1: {ok: false, code: 'account'}, 2: {ok: false, code: 'signin'}, 3: {ok: true, url: 'https://dl.humble.com/x'}};
+  const asked = [], remote = H.createRemote({tabs: {sendMessage: async id => { asked.push(id); return replies[id]; }}, session});
+  for (const id of [3, 2, 1]) await remote.register(id); // most recent first: 1, 2, 3
+  assert.equal((await remote.send({})).ok, true); assert.deepEqual(asked, [1, 2, 3]);
+  assert.equal(await remote.count(), 3, 'refusing tabs stay registered: the account may be switched back');
+  delete replies[3]; replies[3] = {ok: false, code: 'rate-limited'}; asked.length = 0;
+  assert.equal((await remote.send({})).code, 'rate-limited', 'other failures are reported as they are');
+  replies[3] = {ok: false, code: 'account'};
+  assert.equal((await remote.send({})).code, 'account', 'when no tab can sign, the first refusal is reported');
+});

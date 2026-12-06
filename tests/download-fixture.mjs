@@ -33,7 +33,8 @@ export function memoryArea(initial = {}) {
 }
 
 // A scripted stand-in for chrome.downloads used by engine unit tests. Installed-browser tests use the real API.
-export function fakeDownloads({ now = () => Date.now() } = {}) {
+// extensionId: when set, downloads this API starts carry it as byExtensionId, as browsers report.
+export function fakeDownloads({ now = () => Date.now(), extensionId } = {}) {
   const items = new Map(), calls = [];
   let next = 1;
   const api = {
@@ -43,7 +44,14 @@ export function fakeDownloads({ now = () => Date.now() } = {}) {
       if (api.reject) throw Error(api.reject);
       const id = next++;
       items.set(id, {id, url: o.url, filename: 'C:\\Users\\tester\\Downloads\\' + o.filename.replaceAll('/', '\\'), state: 'in_progress', paused: false, canResume: false,
-        bytesReceived: 0, totalBytes: 100, fileSize: 0, startTime: new Date(now()).toISOString(), exists: true, error: undefined});
+        bytesReceived: 0, totalBytes: 100, fileSize: 0, startTime: new Date(now()).toISOString(), exists: true, error: undefined, ...(extensionId ? {byExtensionId: extensionId} : {})});
+      return id;
+    },
+    // A download someone else started: the user, or another extension (byExtensionId).
+    foreign(filename, o = {}) {
+      const id = next++;
+      items.set(id, {id, url: 'https://elsewhere.example/file', filename: 'C:\\Users\\tester\\Downloads\\' + filename.replaceAll('/', '\\'), state: 'in_progress', paused: false, canResume: false,
+        bytesReceived: 0, totalBytes: 100, fileSize: 0, startTime: new Date(now()).toISOString(), exists: true, error: undefined, ...o});
       return id;
     },
     async search(q = {}) {

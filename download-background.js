@@ -21,7 +21,7 @@
     chrome.alarms.get(ALARM).then(a => { if (!a) chrome.alarms.create(ALARM, { periodInMinutes: 1 }); }).catch(() => {});
   };
   const engine = D.createEngine({
-    area, downloads: chrome.downloads ?? null, provider: H.backgroundProvider({ area, remote }), schedule,
+    area, downloads: chrome.downloads ?? null, extensionId: chrome.runtime.id, provider: H.backgroundProvider({ area, remote }), schedule,
     account: async () => (await area.get({ humbleAccountId: null })).humbleAccountId
   });
   // Firefox replaces the downloads namespace (and drops its listeners) when the permission is
@@ -110,7 +110,7 @@
         withSize: r.files.filter(f => f.expectedSize !== null).length, withChecksum: r.files.filter(f => f.checksums.md5 || f.checksums.sha1).length, redeemElsewhere: r.redeemElsewhere, unparsed: r.unparsed }));
       // Extension storage must never hold a download link: count, by key name only, any stored value
       // naming a host the provider signed links for, and any download record holding a web address.
-      const hosts = new Set(['https://dl.humble.com', ...(provider.signing ?? [])].flatMap(e => Object.keys(e.shape?.hosts ?? {})).filter(h => /^https?:\/\/[a-z0-9.-]+(?::\d+)?$/iu.test(h)));
+      const hosts = new Set(['https://dl.humble.com', ...(provider.signing ?? []).flatMap(e => Object.keys(e.shape?.hosts ?? {}))].filter(h => /^https?:\/\/[a-z0-9.-]+(?::\d+)?$/iu.test(h)));
       const scan = async storageArea => {
         const all = storageArea ? await storageArea.get(null).catch(() => ({})) : {}, found = [];
         for (const [k, v] of Object.entries(all)) {

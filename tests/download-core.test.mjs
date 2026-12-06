@@ -245,6 +245,37 @@ test('restart reconciliation adopts, restarts or flags interrupted starts withou
   const again = t.make(); await again.pump(); await settle();
   const item = (await again.status()).items[0]; assert.equal(item.state, 'failed'); assert.equal(item.error, 'ambiguous-start');
 });
+test('only this extension’s download of the planned file is adopted, trusted or reported present', async () => {
+  const EXT = 'validation-extension', area = memoryArea(), api = fakeDownloads({extensionId: EXT});
+  const clock = {t: Date.parse('2026-12-01T00:00:00Z')}, acquired = [];
+  const provider = {id: 'humble', allowUrl: u => u.hostname === 'dl.example', async acquire(item) { acquired.push(item.file.itemId); return {ok: true, url: `https://dl.example/${item.file.itemId}?token=SYNTHETIC_SECRET`}; }};
+  const make = () => L.createEngine({area, downloads: api, provider, extensionId: EXT, account: async () => ACCOUNT, now: () => clock.t});
+  const engine = make(); await engine.enqueue([1, 2].map(n => entry(file(n)))); await settle();
+  // Restart after the browser may have started item 1, but before its ID was saved. The only
+  // downloads with its name were started by the user and by another extension: neither is adopted.
+  const shards = Object.keys(area.data).filter(k => k.startsWith('dlq:humble:'));
+  for (const k of shards) for (const it of Object.values(area.data[k])) if (it.file.itemId === 'item-1') Object.assign(it, {state: 'starting', downloadId: null, startedAt: new Date(clock.t).toISOString()});
+  api.items.delete(1);
+  const userCopy = api.foreign(entry(file(1)).target), otherExtension = api.foreign(entry(file(1)).target, {byExtensionId: 'another-extension'});
+  const restarted = make(); await restarted.pump(); await settle();
+  let item = (await restarted.status()).items.find(i => i.fileKey === file(1).fileKey);
+  assert.equal(item.state, 'downloading'); assert.equal(acquired.filter(i => i === 'item-1').length, 2, 'started again with a fresh link instead of adopting another download');
+  for (const id of [userCopy, otherExtension]) api.finish(id, 100);
+  // Firefox may number downloads afresh after a browser restart: item 2's saved ID now names an
+  // unrelated download. Its completion is not item 2's completion; item 2 is requested again.
+  const saved = [...Object.values(area.data).flatMap(v => typeof v === 'object' && v ? Object.values(v) : [])].find(it => it?.file?.itemId === 'item-2');
+  api.items.set(saved.downloadId, {...api.items.get(saved.downloadId), filename: 'C:\\Users\\tester\\Downloads\\holiday.jpg', byExtensionId: undefined});
+  await restarted.changed(api.finish(saved.downloadId, 5)); await settle();
+  assert(!(await restarted.history()).has(file(2).fileKey), 'an unrelated download never records a completion');
+  await restarted.pump(); await settle();
+  assert.equal(acquired.filter(i => i === 'item-2').length, 2, 'item 2 is downloaded again');
+  // Presence counts only this extension's copy of the planned file.
+  const own = (await restarted.status()).items.find(i => i.fileKey === file(1).fileKey);
+  await restarted.changed(api.finish([...api.items.values()].find(d => d.byExtensionId === EXT && d.filename.endsWith('synthetic_title_1.epub')).id, 100)); await settle();
+  assert.equal((await restarted.status()).items.find(i => i.id === own.id).state, 'completed');
+  for (const d of api.items.values()) if (d.byExtensionId === EXT && d.filename.endsWith('synthetic_title_1.epub')) d.exists = false;
+  assert.equal((await restarted.presence([file(1).fileKey]))[file(1).fileKey], 'browser-reports-missing', 'the user’s and the other extension’s copies do not count');
+});
 test('restart reconciles downloads that finished, failed or vanished while the background was stopped', async () => {
   const area = memoryArea(), api = fakeDownloads(); const s = setup({area, api, settings: {backoffMs: [1000]}});
   await s.engine.enqueue([1, 2].map(n => entry(file(n)))); await settle();

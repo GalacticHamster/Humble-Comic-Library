@@ -274,7 +274,7 @@
   // downloads: chrome.downloads / browser.downloads (or null when the permission is missing).
   // provider: { id, acquire(item) -> {ok:true,url} | {ok:false,code,retryAfterMs?}, allowUrl(url) }.
   // account: async () -> the active local account id; work for any other account is held.
-  function createEngine({ area, downloads, provider, account, now = Date.now, uuid = () => global.crypto.randomUUID(), schedule = () => {}, settings = {} } = {}) {
+  function createEngine({ area, downloads, provider, account, extensionId = null, now = Date.now, uuid = () => global.crypto.randomUUID(), schedule = () => {}, settings = {} } = {}) {
     if (!area || !provider || typeof provider.acquire !== 'function' || typeof provider.allowUrl !== 'function' || typeof account !== 'function') throw Error('Download engine is not configured.');
     const config = { ...DEFAULTS, ...settings };
     const queue = createShardedMap(area, 'dlq:' + provider.id, 32), history = createShardedMap(area, 'dlh:' + provider.id, 32), metaKey = 'dlqMeta:' + provider.id;
@@ -420,9 +420,11 @@
         const items = await queue.load(), it = byDownload(items).get(delta?.id);
         if (!it || !api) return;
         const state = delta.state?.current, paused = delta.paused?.current;
-        if (state === 'complete') { const [d] = await api.search({ id: it.downloadId }).catch(() => []); return complete(it, d); }
+        const [d] = await api.search({ id: it.downloadId }).catch(() => []);
+        // The ID now names a download this item did not start (Firefox may renumber after a restart).
+        if (d && !ours(it, d)) return lost(it);
+        if (state === 'complete') return complete(it, d);
         if (state === 'interrupted') {
-          const [d] = await api.search({ id: it.downloadId }).catch(() => []);
           // Firefox reports a paused download as interrupted (USER_CANCELED) with paused set.
           if (d?.paused === true || paused === true) { if (it.state === 'downloading') { move(it, 'paused', { error: null }); await queue.write([it.id]); } return; }
           return interrupted(it, d, delta.error?.current);
@@ -448,7 +450,7 @@
         }
         if ((ACTIVE.has(it.state) || it.state === 'paused') && it.downloadId !== null && it.downloadId !== undefined) {
           const [d] = await api.search({ id: it.downloadId }).catch(() => []);
-          if (!d) { move(it, it.state === 'paused' ? 'failed' : 'retry-wait', { error: 'download-removed-from-browser', downloadId: null, nextAttemptAt: now() }); changedIds.push(it.id); continue; }
+          if (!d || !ours(it, d)) { move(it, it.state === 'paused' ? 'failed' : 'retry-wait', { error: 'download-removed-from-browser', downloadId: null, nextAttemptAt: now() }); changedIds.push(it.id); continue; }
           if (await applyBrowserState(it, d)) changedIds.push(it.id);
         }
       }
@@ -460,6 +462,7 @@
       const items = await queue.load(), changedIds = [];
       for (const it of [...items.values()].filter(i => i.state === 'downloading' && Number.isInteger(i.downloadId)).slice(0, 20)) {
         const [d] = await api.search({ id: it.downloadId }).catch(() => []);
+        if (d && !ours(it, d)) { move(it, 'retry-wait', { error: 'download-removed-from-browser', downloadId: null, nextAttemptAt: now() }); changedIds.push(it.id); continue; }
         if (d && await applyBrowserState(it, d)) changedIds.push(it.id);
       }
       if (changedIds.length) await queue.write(changedIds);
@@ -474,16 +477,30 @@
     // Downloads begun around the saved start time whose file name is the planned one, allowing the
     // browser's " (n)" de-duplication suffix. Exactly one match is adopted; none means the browser
     // never started it; several are left for the user rather than guessed.
+    // Restart recovery adopts only a download this extension started for this item's planned file,
+    // and never one another queue item already tracks.
     async function findStarted(it) {
       const after = new Date(Date.parse(it.startedAt ?? it.updatedAt) - 5000).toISOString();
       const list = await api.search({ startedAfter: after, limit: 200 }).catch(() => []);
+      const tracked = new Set([...(await queue.load()).values()].filter(o => o.id !== it.id && Number.isInteger(o.downloadId)).map(o => o.downloadId));
+      return list.filter(d => !tracked.has(d.id) && ours(it, d, true));
+    }
+    // Whether a browser download is the one this item started: made by this extension (when the
+    // browser says which extension started it) and saved at the item's planned place, allowing the
+    // browser's " (n)" rename. A download ID alone is not trusted. Before the browser has chosen a
+    // file name only the extension check applies, unless a name is required.
+    function ours(it, d, requireName = false) {
+      if (extensionId && d.byExtensionId !== extensionId && (d.byExtensionId !== undefined || requireName)) return false;
+      const f = String(d.filename ?? '').replace(/\\/gu, '/');
+      if (!f) return !requireName;
       const name = it.target.split('/').at(-1), dot = name.lastIndexOf('.'), stem = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : '';
       const pattern = new RegExp('^' + stem.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '(?: ?\\(\\d+\\))?' + ext.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '$', 'u');
       const dirs = it.target.split('/').slice(0, -1).join('/').toLowerCase();
-      return list.filter(d => {
-        const f = String(d.filename ?? '').replace(/\\/gu, '/');
-        return pattern.test(f.split('/').at(-1) ?? '') && f.toLowerCase().includes('/' + dirs + '/');
-      });
+      return pattern.test(f.split('/').at(-1) ?? '') && f.toLowerCase().includes('/' + dirs + '/');
+    }
+    async function lost(it) {
+      move(it, 'retry-wait', { error: 'download-removed-from-browser', downloadId: null, nextAttemptAt: now() });
+      await queue.write([it.id]);
     }
 
     async function command(op, ids = []) {
@@ -549,8 +566,12 @@
       const done = await history.load(), result = {};
       for (const key of fileKeys.slice(0, 200)) {
         const r = done.get(key); if (!r) continue;
-        const list = api ? await api.search({ filenameRegex: '(^|[\\\\/])' + r.target.split('/').at(-1).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '$', limit: 5 }).catch(() => []) : [];
-        result[key] = list.length ? list.some(d => d.exists !== false) ? 'browser-reports-present' : 'browser-reports-missing' : 'unknown';
+        // Searched by the planned name's stem (the browser may have added " (n)"); only this
+        // extension's download of the planned file counts.
+        const name = r.target.split('/').at(-1), dot = name.lastIndexOf('.'), stem = (dot > 0 ? name.slice(0, dot) : name).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+        const list = api ? await api.search({ filenameRegex: '(^|[\\\\/])' + stem + '[^\\\\/]*$', limit: 20 }).catch(() => []) : [];
+        const own = list.filter(d => ours({ target: r.target }, d, true));
+        result[key] = own.length ? own.some(d => d.exists !== false) ? 'browser-reports-present' : 'browser-reports-missing' : 'unknown';
       }
       return result;
     }

@@ -442,17 +442,24 @@
     return {
       async register(tabId) { if (Number.isInteger(tabId)) await save([tabId, ...(await list()).filter(t => t !== tabId)]); },
       async count() { return (await list()).length; },
+      // A tab signed out, or signed in to another Humble account (for example in another container
+      // or profile window), does not stop work another Humble tab can do: each tab checks the account
+      // itself, so the next tab is asked and the first such answer is kept for when none succeeds.
       async send(message) {
+        let refused = null;
         for (const tabId of await list()) {
           let timer;
           try {
             const reply = await Promise.race([tabs.sendMessage(tabId, message, { frameId: 0 }), new Promise((_, reject) => { timer = setTimeout(() => reject(Error('timeout')), timeoutMs); })]);
-            if (object(reply)) return reply;
+            if (object(reply)) {
+              if (reply.ok === false && (reply.code === 'account' || reply.code === 'signin')) { refused ??= reply; continue; }
+              return reply;
+            }
           } catch (error) { if (String(error?.message) === 'timeout') return { ok: false, code: 'transient' }; }
           finally { clearTimeout(timer); }
           await save((await list()).filter(t => t !== tabId));
         }
-        return { ok: false, code: 'provider-unavailable' };
+        return refused ?? { ok: false, code: 'provider-unavailable' };
       }
     };
   }
