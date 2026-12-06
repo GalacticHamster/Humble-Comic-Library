@@ -29,8 +29,12 @@ function provider(o = {}) {
   const requests = [], state = {action: o.action ?? ACTION, items: o.items ?? BOOK, principal: o.principal ?? 'principal-A'};
   const fetcher = async (path, init = {}) => {
     requests.push({path, method: init.method ?? 'GET', headers: copy(init.headers ?? {}), body: init.body, credentials: init.credentials});
-    if (path.startsWith('/_next/static/chunks/')) return response(path.endsWith('product-downloads.js') ? chunk(state.action) : 'self.y=2;', {type: 'application/javascript'});
-    if (path.startsWith('/home/library/') && init.method !== 'POST') return response(detailPage({purchaseId: decodeURIComponent(path.split('/').at(-1)), principal: state.principal, items: state.items}));
+    if (path.startsWith('/_next/static/chunks/')) return response(path.endsWith('product-downloads.js') || path.includes('/page-') ? chunk(state.action) : 'self.y=2;', {type: 'application/javascript'});
+    if (path.startsWith('/home/library/') && init.method !== 'POST') {
+      const frames = detailPage({purchaseId: decodeURIComponent(path.split('/').at(-1)), principal: state.principal, items: state.items, ...(o.html ? {chunks: []} : {})});
+      // o.html: an HTML page whose module references name no chunks; its <script src> list does.
+      return o.html ? response(o.html.map(src => '<script src="' + src + '" async=""></script>').join('') + '<script>self.__next_f.push(' + JSON.stringify([1, frames]) + ')</script>', {type: 'text/html; charset=utf-8'}) : response(frames);
+    }
     if (init.method === 'POST') {
       if (o.post) return o.post(init, state);
       if (init.headers['Next-Action'] !== state.action) return response('Server action not found.', {status: 404, type: 'text/plain'});
@@ -129,6 +133,18 @@ test('signing discovers the action from the page, signs one entitlement and retu
   await p.source.sign({ref: refOf('item-2', 'synthetic_audio_mp3.zip'), scope: SCOPE});
   assert.equal(p.requests.filter(r => r.path.startsWith('/_next/')).length, 2);
   assert(p.sleeps.length > 0 && p.sleeps.every(ms => ms <= 1000));
+});
+test('without module chunk references, the action is found from the purchase page’s own script list', async () => {
+  const route = '/_next/static/chunks/app/(library)/home/library/%5Bid%5D/page-0a1b2c.js';
+  const p = provider({html: ['/_next/static/chunks/webpack-1.js', 'https://cdn.example/_next/static/chunks/page-evil.js', '/_next/static/chunks/../secret/page-x.js', route, '/_next/static/chunks/main-app-2.js?dpl=abc']});
+  const url = await p.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE});
+  assert.match(url, /^https:\/\/dl\.humble\.com\//u);
+  const chunks = p.requests.filter(r => r.path.startsWith('/_next/')).map(r => r.path);
+  assert.deepEqual(chunks, [route], 'the route chunk is read first; other origins and traversal are never fetched');
+  assert(p.requests.filter(r => r.path.startsWith('/_next/')).every(r => r.credentials === 'omit'));
+  const d = p.source.report().discovery.at(-1);
+  assert.equal(d.source, 'page-scripts'); assert.equal(d.chunkPaths, 0); assert.equal(d.htmlChunkPaths, 3); assert.equal(d.candidates, 1);
+  assert.deepEqual([...H.htmlChunkPaths('<script src="/_next/static/chunks/a.js"></script><script src="/_next/static/chunks/app/x/page-1.js"></script>')], ['/_next/static/chunks/app/x/page-1.js', '/_next/static/chunks/a.js']);
 });
 test('a changed action identifier is rediscovered once; a persistent mismatch stops as incompatible', async () => {
   const p = provider(); await p.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE});

@@ -188,6 +188,13 @@
       s.principalPresent = typeof E().principal(f) === 'string';
       const cs = f.components.filter(c => c.name === 'ProductKeysDownloads'); s.components = cs.length;
       if (cs.length !== 1) return s;
+      // Where the signing action would be found: the component's module reference and its chunk list,
+      // reduced to path shapes (letters and digits collapsed). Chunk paths are public static assets.
+      const mod = cs[0].module, shapes = new Map(), kinds = new Map();
+      const walk = (v, depth = 0) => { if (depth > 3) return; if (Array.isArray(v)) { for (const x of v.slice(0, 200)) walk(x, depth + 1); return; } tally(kinds, kindOf(v)); if (typeof v === 'string') tally(shapes, v.length > 160 ? '(long text)' : v.replace(/[A-Za-z0-9_]+/gu, 'x')); };
+      walk(mod);
+      const own = counts(shapes); shapes.clear(); for (const m of [...f.modules.values()].slice(0, 300)) walk(m);
+      s.module = { kind: kindOf(mod), length: Array.isArray(mod) ? mod.length : null, valueKinds: counts(kinds), stringShapes: own, allModuleStringShapes: counts(shapes), chunkPaths: chunkPaths(f, mod).length, chunkPathsAllModules: chunkPaths(f, null).length, modules: f.modules.size };
       const props = cs[0].props; s.propsFields = sorted(fieldsOf(props));
       s.purchaseIdMatches = t(props?.productEntitlementId) === purchaseId;
       const parent = t(props?.userLibraryItem); s.parentFields = sorted(fieldsOf(parent)); s.parentUserIdKind = kindOf(t(parent?.userId));
@@ -255,6 +262,19 @@
 
   // ------------------------------------------------------------ provider requests (content script)
   // Script chunk paths named by the page's own module references, read as text only and never run.
+  // Next.js script chunks, including App Router route chunks such as app/(group)/x/%5Bid%5D/page-….js.
+  const CHUNK = /^\/_next\/static\/chunks\/[\w./()[\]%@~+-]+\.js(?:\?[^#"'\s]*)?$/u;
+  // Script chunks the purchase page's HTML loads (<script src>), the way the page itself finds them.
+  function htmlChunkPaths(html) {
+    const paths = new Set();
+    for (const m of String(html).slice(0, 8 * 1024 * 1024).matchAll(/<script\b[^>]*\bsrc="([^"]{1,400})"/giu)) {
+      let path;
+      try { const u = new URL(m[1].replace(/&amp;/gu, '&'), 'https://www.humblebundle.com/'); if (u.origin !== 'https://www.humblebundle.com') continue; path = u.pathname; } catch { continue; }
+      if (CHUNK.test(path) && !path.includes('..')) paths.add(path);
+    }
+    // Route chunks (app/…) carry page-specific server actions: read them first.
+    return [...paths].sort((a, b) => Number(!a.includes('/chunks/app/')) - Number(!b.includes('/chunks/app/')));
+  }
   function chunkPaths(f, first) {
     const paths = new Set(), stack = [first, ...f.modules.values()].filter(Boolean); let visits = 0;
     while (stack.length && ++visits < 5000) {
@@ -262,7 +282,7 @@
       if (Array.isArray(v)) { stack.unshift(...v); continue; }
       if (typeof v !== 'string') continue;
       const path = v.startsWith('static/chunks/') ? '/_next/' + v : v.startsWith('_next/static/') ? '/' + v : /^[\w-]+\.js$/u.test(v) ? '/_next/static/chunks/' + v : v;
-      if (/^\/_next\/static\/chunks\/[\w./-]+\.js(?:\?[^#]*)?$/u.test(path) && !path.includes('..')) paths.add(path.split('?')[0]);
+      if (CHUNK.test(path) && !path.includes('..')) paths.add(path.split('?')[0]);
     }
     return [...paths];
   }
@@ -334,10 +354,22 @@
       if (details.size > 30) details.delete(details.keys().next().value);
       return value;
     }
-    async function discover(f) {
-      const pkd = f.components.find(c => c.name === 'ProductKeysDownloads');
-      const found = new Set(), paths = chunkPaths(f, pkd?.module), entry = { chunkPaths: paths.length, fetched: 0, unreadable: 0, foundInChunk: null };
-      for (const [index, path] of paths.slice(0, 24).entries()) {
+    async function discover(f, purchaseId) {
+      const pkd = f.components.find(c => c.name === 'ProductKeysDownloads'), found = new Set();
+      let paths = chunkPaths(f, pkd?.module), source = 'module-references';
+      const entry = { chunkPaths: paths.length, htmlChunkPaths: null, fetched: 0, unreadable: 0, foundInChunk: null };
+      // Without module chunk references, read the purchase page's own script list from its HTML.
+      if (!paths.length) {
+        source = 'page-scripts';
+        try {
+          const r = await paced('/home/library/' + encodeURIComponent(purchaseId), { credentials: 'same-origin', redirect: 'manual', cache: 'no-store', headers: { Accept: 'text/html' }, signal: AbortSignal.timeout(12000) });
+          if (r.type === 'opaqueredirect' || [301, 302, 303, 307, 308, 401, 403].includes(r.status)) throw Object.assign(Error('Sign in to Humble again.'), { signin: true });
+          if (r.ok) paths = htmlChunkPaths(await r.text());
+        } catch (error) { if (error.signin) throw error; }
+        entry.htmlChunkPaths = paths.length;
+      }
+      entry.source = source;
+      for (const [index, path] of paths.slice(0, 40).entries()) {
         let r; try { r = await paced(path, { credentials: 'omit', signal: AbortSignal.timeout(12000) }); } catch { entry.unreadable++; continue; }
         entry.fetched++;
         if (!r.ok) { entry.unreadable++; continue; }
@@ -371,7 +403,7 @@
           const file = item[0].files.filter(x => x.link === ref.link && (x.downloadKey ?? null) === (ref.downloadKey ?? null));
           if (file.length !== 1) throw fail('file-missing', 'Humble no longer lists this file.');
           try {
-            action ??= await discover(d.f);
+            action ??= await discover(d.f, ref.purchaseId);
             const reply = await post(ref.purchaseId, ref.itemId), shape = signShape(reply, file[0]);
             try { const url = signedLink(reply, file[0]); remember(trace.signing, { outcome: 'signed', shape }); return url; }
             catch (error) { remember(trace.signing, { outcome: errorCode(error), shape }); throw error; }
@@ -480,5 +512,5 @@
   }
 
   global.HumbleDownloads = Object.freeze({ PROVIDER, ROOT, MESSAGE, READY, STATE_KEYS, allowUrl, inventory, parseDetail, admit, formatOf, supplemental, encodeLink, relativeLink,
-    actionIn, chunkPaths, signedLink, detailShape, signShape, createSource, installBridge, createRemote, backgroundProvider, errorCode, sameScope });
+    actionIn, chunkPaths, htmlChunkPaths, signedLink, detailShape, signShape, createSource, installBridge, createRemote, backgroundProvider, errorCode, sameScope });
 })(globalThis);

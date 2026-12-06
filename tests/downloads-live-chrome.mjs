@@ -26,7 +26,8 @@ import {buildValidationPackage, VALIDATION_FOLDER} from './downloads-live-packag
 const arg = (name, fallback) => { const i = process.argv.indexOf('--' + name); return i > 0 ? process.argv[i + 1] : fallback; };
 const BASE = join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'HB-download-validation'), PROFILE = join(BASE, 'chrome-profile'), LEDGER = join(BASE, 'live-download-ledger.json');
 const DOWNLOADS = arg('downloads', join(homedir(), 'Downloads')), SYNC = arg('sync', null), SELECT = (arg('select', 'ebook') ?? '').split(',').filter(Boolean);
-const MAX_FILE = Number(arg('max-mb', '20')) * 1024 * 1024, INSPECT = Number(arg('inspect', '6')), BUDGET = 200 * 1024 * 1024;
+let MAX_FILE = Number(arg('max-mb', '20')) * 1024 * 1024, INSPECT = Number(arg('inspect', '6'));
+const BUDGET = 200 * 1024 * 1024;
 const OUT = join(process.cwd(), 'dist', 'download-validation-chrome');
 const binary = process.env.CHROME_BIN ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const say = (...a) => console.log('[live]', ...a);
@@ -37,17 +38,23 @@ say(`live downloads so far: ${ledger.files.length} files, ${(ledger.bytes / 1048
 const extension = await buildValidationPackage({chrome: true});
 await mkdir(PROFILE, {recursive: true}); await mkdir(OUT, {recursive: true});
 const fresh = await access(join(PROFILE, 'Default')).then(() => false, () => true);
-if (fresh) { await mkdir(join(PROFILE, 'Default')); await writeFile(join(PROFILE, 'Default', 'Preferences'), JSON.stringify({download: {default_directory: DOWNLOADS, prompt_for_download: false, directory_upgrade: true}})); }
+if (fresh) await mkdir(join(PROFILE, 'Default'));
+// Download folder without prompts, and "continue where you left off", so the Humble session (a
+// browser-session sign-in) survives the driver closing and reopening this dedicated profile.
+const prefsFile = join(PROFILE, 'Default', 'Preferences'), prefs = await readFile(prefsFile, 'utf8').then(JSON.parse, () => ({}));
+prefs.download = {...prefs.download, default_directory: DOWNLOADS, prompt_for_download: false, directory_upgrade: true};
+prefs.session = {...prefs.session, restore_on_startup: 1};
+await writeFile(prefsFile, JSON.stringify(prefs));
 
 const child = spawn(binary, ['--no-first-run', '--no-default-browser-check', `--user-data-dir=${PROFILE}`, '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe']});
 child.stderr.on('data', () => {});
 const driver = chromePipe(child);
 let exitCode = 0;
 try {
-  const {id} = await driver.send('Extensions.loadUnpacked', {path: extension});
+  let {id} = await driver.send('Extensions.loadUnpacked', {path: extension});
   const open = async url => { const {targetId} = await driver.send('Target.createTarget', {url}); return (await driver.send('Target.attachToTarget', {targetId, flatten: true})).sessionId; };
-  const evaluate = async (session, expression) => {
-    const r = await driver.send('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true}, session);
+  const evaluate = async (session, expression, userGesture = false) => {
+    const r = await driver.send('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true, userGesture}, session);
     if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
     return r.result.value;
   };
@@ -66,13 +73,36 @@ try {
     }
   }
   say('Humble Library page is signed in and the validation panel is present.');
-  const page = await open(`chrome-extension://${id}/downloads.html`);
-  for (let n = 0; n < 100 && !await evaluate(page, `document.readyState === 'complete' && !!globalThis.LibraryDownloads`).catch(() => false); n++) await pause(100);
+  let page;
+  const openPage = async () => {
+    page = await open(`chrome-extension://${id}/downloads.html`);
+    for (let n = 0; n < 100 && !await evaluate(page, `document.readyState === 'complete' && !!globalThis.LibraryDownloads`).catch(() => false); n++) await pause(100);
+  };
+  // A profile that already knows this unpacked extension may keep running an older copy: reload it
+  // from disk, then confirm which build is running.
+  const reloadExtension = async () => {
+    await openPage(); await evaluate(page, 'chrome.runtime.reload(), true').catch(() => {}); await pause(2500);
+    await openPage(); say('running build: ' + await evaluate(page, 'chrome.runtime.getManifest().version_name'));
+  };
+  await reloadExtension();
+  // The Humble tab's content script belongs to the extension copy that was loaded when it opened.
+  const reloadHumble = async () => { await driver.send('Page.reload', {}, humble); for (let n = 0; n < 60 && !await panelReady(); n++) await pause(1000); assert(await panelReady(), 'the Humble Library page came back signed in'); };
+  await reloadHumble();
   const request = async (op, data = {}) => {
     const r = await evaluate(page, `chrome.runtime.sendMessage(${JSON.stringify({type: 'HCL_DL', op, ...data})})`);
     if (!r?.ok) throw Error(`${op}: ${r?.error ?? 'no reply'}`);
     return r.result;
   };
+  // Turn downloads on the way a user does: the page's own button, as a user gesture. The Humble tab,
+  // already open, must start answering without a reload.
+  if (!(await request('state')).experimental) {
+    await evaluate(page, `document.getElementById('dl-enable').click(), true`, true);
+    say('selected Allow downloads on the validation page');
+  }
+  for (let n = 0; n < 40 && !((await request('state')).providerTabs > 0); n++) await pause(500);
+  const tabs = (await request('state')).providerTabs;
+  say(tabs > 0 ? 'the open Humble tab registered as the link provider without a reload' : 'the Humble tab did not register');
+  assert(tabs > 0, 'a Humble tab is available for signing');
 
   // ---------------------------------------------------------------- account scope
   let inventory = await request('inventory');
@@ -105,7 +135,7 @@ try {
     const meta = await request('metadata', {purchaseId: p.purchaseId});
     let value = {meta, all: null, preferred: null};
     if (meta.ok) value = {meta, all: await request('plan', {purchaseIds: [p.purchaseId], policy: ALL}), preferred: await request('plan', {purchaseIds: [p.purchaseId], policy: PREFERRED})};
-    inspected.set(p.purchaseId, value);
+    if (meta.ok) inspected.set(p.purchaseId, value);
     const count = (list, f) => list.reduce((o, x) => { const k = f(x); o[k] = (o[k] ?? 0) + 1; return o; }, {});
     results.inspected.push(meta.ok ? {
       resolutions: count(meta.items, i => i.resolution), files: meta.files, redeemElsewhere: meta.redeemElsewhere,
@@ -138,7 +168,8 @@ try {
   async function download({purchaseId, entry}) {
     say(`downloading one ${entry.contentType} ${entry.format}${entry.supplemental ? ' supplement' : ''} file of ${(entry.expectedSize / 1048576).toFixed(2)} MiB (Humble's size)…`);
     const q = await request('enqueue', {purchaseIds: [purchaseId], policy: ALL, fileKeys: [entry.fileKey]});
-    assert.equal(q.added, 1, 'exactly one file queued');
+    // Already queued by an earlier, held round: that queue entry is the one to follow.
+    if (q.added !== 1) assert((await request('state')).items.some(i => i.fileKey === entry.fileKey && !['completed', 'cancelled'].includes(i.state)), 'exactly one file queued');
     const until = Date.now() + 20 * 60000; let item;
     for (;;) {
       item = (await request('state')).items.find(i => i.fileKey === entry.fileKey);
@@ -161,7 +192,8 @@ try {
     return row;
   }
 
-  for (const kind of SELECT) {
+  async function work(select) {
+  for (const kind of select) {
     const chosen = await choose(kind);
     if (!chosen) { say(`no ${kind} file within ${(Math.min(MAX_FILE, BUDGET - ledger.bytes) / 1048576).toFixed(0)} MiB among the ${INSPECT} most recent candidate purchases; not downloaded`); results.downloads.push({kind, state: 'not-selected'}); continue; }
     const row = await download(chosen);
@@ -173,6 +205,32 @@ try {
   say(`signing host(s): ${JSON.stringify(report.provider.signing?.map(s => s.shape?.hosts))}; stored links found: ${JSON.stringify(report.storage)}`);
   say(`sanitized results and compatibility report: ${join(OUT, `live-results-${stamp}.json`)}`);
   say(`live downloads now: ${ledger.files.length} files, ${(ledger.bytes / 1048576).toFixed(1)} MiB`);
+  }
+  // Each round's failure is reported, and the browser (and its Humble sign-in) stays open for the next.
+  const round = async select => { try { const st = await request('state'); if (st.blocked) { say('queue was held (' + st.blocked.reason + '); resuming it'); await request('command', {action: 'resume-all'}); } await work(select); } catch (error) { exitCode = 1; say('round stopped: ' + error.message); try { const {report} = await request('diagnostics'); await writeFile(join(OUT, `live-report-${Date.now()}.json`), JSON.stringify(report, null, 2)); say('compatibility report saved after the failure'); } catch {} } };
+  await round(SELECT);
+  // Further rounds: write {"id": n, "select": [...], "maxMb": n, "inspect": n} or {"id": n, "quit": true}
+  // to dist/download-validation-chrome/control.json. Idle for two hours ends the session.
+  const CONTROL = join(OUT, 'control.json'); let last = null, idleSince = Date.now();
+  say('waiting for further rounds (control.json); the browser stays signed in');
+  for (;;) {
+    const c = await readFile(CONTROL, 'utf8').then(JSON.parse, () => null);
+    if (c && c.id !== last) {
+      last = c.id; idleSince = Date.now();
+      if (c.quit) break;
+      if (c.rebuild) {
+        await buildValidationPackage({chrome: true}); ({id} = await driver.send('Extensions.loadUnpacked', {path: extension}));
+        await reloadExtension(); await reloadHumble();
+        for (let n = 0; n < 40 && !((await request('state')).providerTabs > 0); n++) await pause(500);
+        say(`rebuilt and reloaded; Humble tabs registered: ${(await request('state')).providerTabs}`);
+      }
+      if (c.resumeAll) { await request('command', {action: 'resume-all'}); say('resumed the queue'); }
+      if (c.maxMb) MAX_FILE = c.maxMb * 1024 * 1024; if (c.inspect) INSPECT = c.inspect;
+      say(`round ${c.id}: ${JSON.stringify(c)}`); exitCode = 0; await round(c.select ?? []); say(`round ${c.id} done`);
+    }
+    if (Date.now() - idleSince > 2 * 3600000) break;
+    await pause(3000);
+  }
 } catch (error) {
   exitCode = 1; console.error('[live] stopped:', error.message);
 } finally {

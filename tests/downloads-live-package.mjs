@@ -38,6 +38,8 @@ export async function buildValidationPackage({chrome = false} = {}) {
     manifest.browser_specific_settings.gecko.id = VALIDATION_ID;
   }
   manifest.name = 'Humble Library (download validation)'; manifest.action.default_title = manifest.name;
+  // Identifies the exact build in compatibility reports.
+  manifest.version_name = 'validation ' + new Date().toISOString();
   await writeFile(join(extension, 'manifest.json'), JSON.stringify(manifest, null, 2));
   // Separate from any installed extension's Galactic Library pairing: the validation copy has no peer.
   await replaceOnce('shared.js', "gl:Object.freeze({name:'Galactic Library',chrome:'pdknncacndkicpogbebdfanniibnnpic',firefox:'galactic-library@galactichamster.com'})",

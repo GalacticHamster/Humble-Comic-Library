@@ -122,7 +122,7 @@
       return {
         report: {
           kind: 'humble-download-compatibility-report', version: 1, createdAt: new Date().toISOString(), browser: navigator.userAgent.match(/(Firefox|Chrome)\/[\d.]+/u)?.[0] ?? 'unknown',
-          permission: Boolean(chrome.downloads), providerTabs: await remote.count(), accountBound: Boolean(inv.scope), savedPurchases: inv.purchases.length,
+          build: chrome.runtime.getManifest().version_name ?? chrome.runtime.getManifest().version, permission: Boolean(chrome.downloads), providerTabs: await remote.count(), accountBound: Boolean(inv.scope), savedPurchases: inv.purchases.length,
           provider, details: records,
           queue: { paused: status.paused, blocked: status.blocked?.reason ?? null, counts: status.counts,
             items: status.items.map(i => ({ state: i.state, error: i.error, format: i.format, expectedSize: i.expectedSize, bytes: i.bytes, attempts: i.attempts })) },
