@@ -87,3 +87,16 @@ test('large library: 2,000 purchases and 16,000 files are discovered in bounded 
   assert.equal(runs, 4); assert.equal(s.db.snapshot().files.length, 16000);
   console.log(`# 2,000 purchases, 16,000 files discovered in ${runs} batches, ${ms.toFixed(0)} ms (memory store, provider replies synthetic)`);
 });
+test('discovery and queue work running at the same time on one database lose nothing', async () => {
+  const s = setup({settings: {spacingMs: 0}});
+  const engine = L.createEngine({db: s.db, downloads: null, provider: {id: 'humble', allowUrl: () => true, acquire: async () => ({ok: false, code: 'transient'})}, account: async () => ACCOUNT});
+  await s.discovery.start(ACCOUNT, purchases(40));
+  const entries = Array.from({length: 200}, (_, n) => ({file: L.normalizeFile(file(n + 1, {fileKey: `humble:q${n}:f`})), target: `Humble Library/Books/B/q${n}.epub`}));
+  await Promise.all([s.discovery.run(), engine.enqueue(entries.slice(0, 100)), engine.enqueue(entries.slice(100))]);
+  const ids = (await engine.status({limit: 1000})).items.map(i => i.id);
+  await Promise.all([engine.command('pause', ids.slice(0, 50)), s.discovery.start(ACCOUNT, purchases(40), {mode: 'all'}).then(() => s.discovery.run()), engine.command('cancel', ids.slice(50, 80))]);
+  const st = await engine.status({states: L.STATES, limit: 1000});
+  assert.equal(st.items.length, 200); assert.equal(st.counts.paused, 50); assert.equal(st.counts.cancelled, 30); assert.equal(st.counts.queued, 120);
+  assert.deepEqual(copy(await s.discovery.status(ACCOUNT)).counts, {pending: 0, complete: 40, partial: 0, failed: 0});
+  assert.equal(s.db.snapshot().files.length, 80);
+});

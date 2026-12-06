@@ -104,3 +104,11 @@ test('reference categories follow the bundle; content-type categories follow the
   assert.equal(P.categoryOf({contentType: 'game'}, {itemKinds: {game: 2}}, 'reference').join('/'), 'Games', 'no reference category: the file type is used');
   assert.equal(P.categoryOf({contentType: 'audiobook'}, {itemKinds: {book: 9, audiobook: 1}}, 'type').join('/'), 'Audiobooks');
 });
+test('distinct purchases with one folder name get stable, distinct identity-derived suffixes', () => {
+  const policy = P.normalizeOrganization({preset: 'reference-compatible'}), a = {purchaseId: 'purchase-a', title: 'Humble Book Bundle: Encore', purchasedAt: '2026-01-02'}, b = {...a, purchaseId: 'purchase-b'};
+  const name = P.bundleFolder(a, policy);
+  assert.equal(name, P.bundleFolder(b, policy), 'same title and date: the same folder name before collision handling');
+  const sa = P.withSuffix(name, a.purchaseId, policy.bundleMax), sb = P.withSuffix(name, b.purchaseId, policy.bundleMax);
+  assert.notEqual(sa, sb); assert.equal(sa, P.withSuffix(name, a.purchaseId, policy.bundleMax), 'stable');
+  assert.match(sa, /^260102_Encore_[0-9a-f]{6}$/u); assert([...sa].length <= policy.bundleMax);
+});
