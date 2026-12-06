@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {load, copy, ACCOUNT, OTHER} from './download-fixture.mjs';
 
-const FILES = ['library-entitlements.js', 'download-core.js', 'download-humble.js'];
+const FILES = ['library-entitlements.js', 'download-paths.js', 'download-core.js', 'download-humble.js'];
 const ctx = load(FILES), H = ctx.HumbleDownloads, E = ctx.HumbleLibraryEntitlements;
 const SCOPE = {principalId: 'principal-A', userId: 'hub-A'};
 const ACTION = 'a1'.repeat(20), NEXT_ACTION = 'c3'.repeat(20);
@@ -148,6 +148,29 @@ test('without module chunk references, the action is found from the purchase pag
   assert.equal(d.foundIsRouteChunk, true); assert(!/\d/u.test(d.foundPathShape) && d.foundPathShape.startsWith('/_next/static/chunks/app/'), d.foundPathShape);
   assert.deepEqual([...H.htmlChunkPaths('<script src="/_next/static/chunks/a.js"></script><script src="/_next/static/chunks/app/x/page-1.js"></script>')], ['/_next/static/chunks/app/x/page-1.js', '/_next/static/chunks/a.js']);
 });
+test('a remembered action skips discovery after a reload; a stale one is replaced; concurrent requests share one discovery', async () => {
+  // A reloaded tab (fresh source) given the remembered identifier signs without reading scripts.
+  const warm = provider(); await warm.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE, hint: ACTION});
+  assert.equal(warm.requests.filter(r => r.path.startsWith('/_next/')).length, 0, 'no script read');
+  assert.equal(warm.source.report().actionFrom, 'remembered');
+  // A stale remembered identifier costs one refused request, then discovery finds the current one.
+  const stale = provider({action: NEXT_ACTION}); await stale.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE, hint: ACTION});
+  assert.deepEqual(copy(stale.requests.filter(r => r.method === 'POST').map(r => r.headers['Next-Action'])), [ACTION, NEXT_ACTION]);
+  assert.equal(stale.source.action, NEXT_ACTION);
+  // Anything that is not an identifier is ignored.
+  const odd = provider(); await odd.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE, hint: 'javascript:alert(1)'});
+  assert.equal(odd.source.report().actionFrom, 'discovered');
+  // Two files signed at once: one discovery, not two.
+  const both = provider(); await Promise.all(['synthetic prose.epub', 'synthetic prose (print).pdf'].map(l => both.source.sign({ref: refOf('item-1', l), scope: SCOPE})));
+  assert.equal(both.requests.filter(r => r.path.endsWith('product-downloads.js')).length, 1);
+  // The background remembers what a tab reports, and offers it next time; a link is never remembered.
+  let saved = null; const sent = [];
+  const area = {get: async () => copy(savedState())}, remote = {send: async m => { sent.push(copy(m)); return {ok: true, url: 'https://dl.humble.com/x?t=SECRET', action: ACTION}; }};
+  const bg = H.backgroundProvider({area, remote, actions: {get: async () => saved, set: async v => { saved = v; }}});
+  const item = {accountId: ACCOUNT, file: {providerRef: {...refOf('item-1', 'a.epub'), ...SCOPE}}};
+  assert.deepEqual(copy(await bg.acquire(item)), {ok: true, url: 'https://dl.humble.com/x?t=SECRET'});
+  assert.equal(saved, ACTION); await bg.acquire(item); assert.equal(sent[1].hint, ACTION);
+});
 test('a changed action identifier is rediscovered once; a persistent mismatch stops as incompatible', async () => {
   const p = provider(); await p.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE});
   p.state.action = NEXT_ACTION; p.clock.t += 600000;
@@ -242,7 +265,7 @@ test('the background provider re-checks account and entitlement before asking a 
   const p = H.backgroundProvider({area, remote});
   const item = {accountId: ACCOUNT, file: {providerRef: {...refOf('item-1', 'a.epub'), ...SCOPE}}};
   assert.equal((await p.acquire(item)).ok, true);
-  assert.deepEqual(sent[0], {type: H.MESSAGE, op: 'sign', scope: SCOPE, ref: {purchaseId: 'purchase-1', itemId: 'item-1', link: 'a.epub', downloadKey: null}});
+  assert.deepEqual(sent[0], {type: H.MESSAGE, op: 'sign', scope: SCOPE, hint: null, ref: {purchaseId: 'purchase-1', itemId: 'item-1', link: 'a.epub', downloadKey: null}});
   assert.equal((await p.acquire({...item, accountId: OTHER})).code, 'account');
   assert.equal((await p.acquire({...item, file: {providerRef: {...item.file.providerRef, principalId: 'principal-B'}}})).code, 'account');
   const revoked = H.backgroundProvider({area: {get: async () => copy(savedState([observation('item-1', 'X', {gift: 'gifted'})]))}, remote});

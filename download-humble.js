@@ -288,6 +288,7 @@
   }
   // Finds the signing action's identifier from the exact export name. Exactly one identifier must
   // be found; anything else is reported as an incompatible page rather than guessed.
+  const ACTION_ID = /^[a-f0-9]{40,64}$/u;
   function actionIn(source) {
     const name = '"getSignedUrlsForEntitlements"', found = new Set();
     if (!source.includes(name)) return found;
@@ -330,7 +331,7 @@
     return url;
   }
   function createSource({ fetcher = global.fetch.bind(global), spacingMs = 1000, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
-    let last = -Infinity, action = null, gate = Promise.resolve();
+    let last = -Infinity, action = null, actionFrom = null, discovering = null, gate = Promise.resolve();
     const details = new Map();
     // Recent structural summaries for the compatibility report; kept in this tab's memory only.
     const trace = { details: [], discovery: [], signing: [] };
@@ -400,7 +401,10 @@
       async metadata({ purchaseId, scope }) { return (await detail(purchaseId, scope, 0)).parsed; },
       // Re-reads the purchase (cached up to two minutes) so a file is signed only while the signed-in
       // account still lists exactly this entitlement and file, then signs that one entitlement.
-      async sign({ ref, scope }) {
+      // hint: an action identifier learned earlier (by another tab or before a reload). It is only a
+      // starting point: a stale one is replaced by discovery, exactly as a changed page build is.
+      async sign({ ref, scope, hint = null }) {
+        if (action === null && typeof hint === 'string' && ACTION_ID.test(hint)) { action = hint; actionFrom = 'remembered'; }
         let d = await detail(ref.purchaseId, scope, 120000);
         for (let round = 0; round < 2; round++) {
           const item = d.parsed.items.filter(i => i.itemId === ref.itemId);
@@ -408,20 +412,22 @@
           const file = item[0].files.filter(x => x.link === ref.link && (x.downloadKey ?? null) === (ref.downloadKey ?? null));
           if (file.length !== 1) throw fail('file-missing', 'Humble no longer lists this file.');
           try {
-            action ??= await discover(d.f, ref.purchaseId);
+            // One discovery at a time: concurrent requests wait for the same one.
+            if (action === null) { discovering ??= discover(d.f, ref.purchaseId).finally(() => { discovering = null; }); action = await discovering; actionFrom = 'discovered'; }
             const reply = await post(ref.purchaseId, ref.itemId), shape = signShape(reply, file[0]);
             try { const url = signedLink(reply, file[0]); remember(trace.signing, { outcome: 'signed', shape }); return url; }
             catch (error) { remember(trace.signing, { outcome: errorCode(error), shape }); throw error; }
           } catch (error) {
             // A changed page build retires the action: look again once from a fresh page.
             if (error.code !== 'stale' || round) throw error.code === 'stale' ? fail('incompatible', 'Humble’s signing response changed.') : error;
-            action = null; d = await detail(ref.purchaseId, scope, -1);
+            remember(trace.discovery, { outcome: 'action-retired', from: actionFrom });
+            action = null; actionFrom = null; d = await detail(ref.purchaseId, scope, -1);
           }
         }
         throw fail('incompatible');
       },
       get action() { return action; },
-      report: () => JSON.parse(JSON.stringify({ actionKnown: action !== null, ...trace }))
+      report: () => JSON.parse(JSON.stringify({ actionKnown: action !== null, actionFrom, ...trace }))
     };
   }
   function errorCode(error) {
@@ -461,7 +467,7 @@
         const scope = object(message.scope) ? { principalId: message.scope.principalId, userId: message.scope.userId } : null;
         if (!scope || typeof scope.principalId !== 'string' || typeof scope.userId !== 'string') { respond({ ok: false, code: 'invalid' }); return false; }
         const work = message.op === 'metadata' && key(message.purchaseId) ? source.metadata({ purchaseId: message.purchaseId, scope }).then(detail => ({ ok: true, detail }))
-          : message.op === 'sign' && object(message.ref) && key(message.ref.purchaseId) && key(message.ref.itemId) && relativeLink(message.ref.link) ? source.sign({ ref: message.ref, scope }).then(url => ({ ok: true, url }))
+          : message.op === 'sign' && object(message.ref) && key(message.ref.purchaseId) && key(message.ref.itemId) && relativeLink(message.ref.link) ? source.sign({ ref: message.ref, scope, hint: typeof message.hint === 'string' ? message.hint : null }).then(url => ({ ok: true, url, action: source.action }))
           : Promise.resolve({ ok: false, code: 'invalid' });
         work.then(respond, error => respond({ ok: false, code: errorCode(error), retryAfterMs: Number.isFinite(error?.retryAfter) ? error.retryAfter : null }));
         return true;
@@ -505,7 +511,10 @@
   const STATE_KEYS = { libraryEntitlements: { version: 1, scopes: [] }, humbleAccountId: null, libraryItems: [], historicalLibraryItems: [], mediaTypeOverrides: {} };
   // The engine's provider: re-checks that the item still belongs to the active saved account's
   // Library before a Humble tab is asked to sign it.
-  function backgroundProvider({ area, remote }) {
+  // actions: { get(), set(id) } remembers the last signing action identifier a tab reported, so a
+  // reloaded or new tab can skip the minute-long discovery. It is the provider's public build
+  // identifier, not a credential; a stale one is replaced by discovery in the tab.
+  function backgroundProvider({ area, remote, actions = null }) {
     return {
       id: PROVIDER, allowUrl,
       async acquire(item) {
@@ -513,7 +522,10 @@
         if (inv.accountId !== item.accountId || !sameScope(inv.scope, ref)) return { ok: false, code: 'account' };
         const p = inv.purchases.find(x => x.purchaseId === ref.purchaseId), i = p?.items.find(x => x.itemId === ref.itemId);
         if (!i?.admitted) return { ok: false, code: 'not-entitled' };
-        return remote.send({ type: MESSAGE, op: 'sign', scope: inv.scope, ref: { purchaseId: ref.purchaseId, itemId: ref.itemId, link: ref.link, downloadKey: ref.downloadKey } });
+        const hint = await actions?.get().catch(() => null) ?? null;
+        const reply = await remote.send({ type: MESSAGE, op: 'sign', scope: inv.scope, hint, ref: { purchaseId: ref.purchaseId, itemId: ref.itemId, link: ref.link, downloadKey: ref.downloadKey } });
+        if (reply?.ok && typeof reply.action === 'string' && ACTION_ID.test(reply.action) && reply.action !== hint) await actions?.set(reply.action).catch(() => {});
+        return reply?.ok ? { ok: true, url: reply.url } : reply;
       }
     };
   }
