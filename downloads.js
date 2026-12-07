@@ -98,8 +98,9 @@
     if ($('dl-sort').value === 'newest') rows.sort((a, b) => (Date.parse(b.p.purchasedAt) || 0) - (Date.parse(a.p.purchasedAt) || 0));
     return rows;
   }
-  function invalidate() {
+  function invalidate(keepIncremental = false) {
     revision++;
+    if (!keepIncremental) incremental = null;
     if (plan) text('dl-plan-summary', 'Review the plan again after changing the selection or preferences.');
     plan = null;
     picked.clear();
@@ -318,10 +319,12 @@
     const unknown = rows.filter(r => r.expectedSize == null).length;
     return bytes(total) + ' known' + (unknown ? ', plus ' + plural(unknown, 'file') + ' of unknown size' : '');
   }
+  // Set by the backup view: an incremental plan (evidence categories) instead of an ordinary one.
+  let incremental = null;
   async function buildPlan() {
     const list = selection(), gen = generation, current = ++revision;
     if (!list.length) { text('dl-plan-summary', 'Select at least one title or purchase.'); return; }
-    const payload = { purchaseIds: list.map(([id]) => id), itemIds: [...new Set(list.flatMap(([, ids]) => [...ids]))],
+    const payload = { ...(incremental ? { incremental } : {}), purchaseIds: list.map(([id]) => id), itemIds: [...new Set(list.flatMap(([, ids]) => [...ids]))],
       policy: formats(), organization: organization(), expectedAccount: account() };
     $('dl-start').disabled = true;
     text('dl-plan-summary', 'Preparing the plan…');
@@ -341,12 +344,17 @@
       'no-direct-download': 'No direct download', 'not-in-library': 'Sync the Humble Library to check this title', unresolved: 'File details could not be verified' };
     $('dl-unresolved').replaceChildren(...response.unresolved.slice(0, 40).map(r => make('li', { textContent: (r.title ?? 'Purchase') + ' · ' + (labels[r.resolution] ?? 'File information unresolved') })));
   }
+  const categoryNames = { 'completed-before': 'Downloaded before', 'already-queued': 'Already queued', 'changed-since-download': 'Changed at Humble',
+    'new-purchase': 'Purchased since the last backup', 'newly-listed': 'Listed since the last backup', 'not-recorded': 'No completion recorded', missing: 'Missing from the checked folder',
+    changed: 'Changed at Humble since your copy', 'needs-verification': 'Recorded elsewhere; not found in a check yet', uncertain: 'Uncertain match in the checked folder',
+    satisfied: 'Already in the backup', 'satisfied-imported': 'Recorded in imported history', 'failed-before': 'Previously unsuccessful', queued: 'Already queued' };
   function planSummary() {
     if (!plan) return;
     const { response } = plan, rows = chosenRows();
     const titles = new Set(rows.map(r => keyOf(r.purchaseId, r.itemId))).size, purchases = new Set(rows.map(r => r.purchaseId)).size;
     text('dl-plan-summary', plural(rows.length, 'file') + ' from ' + plural(titles, 'title') + ' in ' + plural(purchases, 'purchase') + ' · ' + sizeText(rows) + '. ' +
       (response.policy.mode === 'all' ? 'All formats by default. ' : 'Preferred formats by default. ') +
+      (incremental ? 'Incremental plan: ' + Object.entries(response.entries.reduce((o, r) => { o[r.status] = (o[r.status] ?? 0) + 1; return o; }, {})).map(([k, v]) => n(v) + ' ' + (categoryNames[k] ?? k).toLowerCase()).join(' · ') + '. ' : '') +
       plural(response.entries.filter(r => r.status === 'completed-before' && !picked.has(r.fileKey)).length, 'completed file') + ' skipped, ' +
       n(response.entries.filter(r => r.status === 'already-queued').length) + ' already queued, ' +
       n(rows.filter(r => r.status === 'changed-since-download').length) + ' chosen files changed at Humble, ' +
@@ -359,7 +367,7 @@
   function renderPlan() {
     const start = planPage * 32, rows = plan.response.entries, list = $('dl-plan-list');
     retain(list, () => list.replaceChildren(...rows.slice(start, start + 32).map(r => {
-      const note = { 'completed-before': 'Downloaded before', 'already-queued': 'Already queued', 'changed-since-download': 'Changed at Humble' }[r.status];
+      const note = categoryNames[r.status];
       return make('div', { className: 'dl-row' }, checkbox(r.itemTitle + ' · ' + r.fileName, picked.has(r.fileKey), on => {
         if (on) picked.add(r.fileKey); else picked.delete(r.fileKey);
         planSummary();
@@ -660,6 +668,17 @@
       if (changes.humbleAccountId) { generation++; invalidate(); }
       clearTimeout(inventoryTimer);
       inventoryTimer = setTimeout(() => loadInventory().catch(error), changes.humbleAccountId ? 0 : 300);
+    }
+  });
+  globalThis.HumbleDownloadManager = Object.freeze({
+    request, account, showView, enabled: () => enabled(),
+    // Plans an incremental backup for the whole eligible library (or the current selection).
+    async planIncremental(options, { wholeLibrary = true } = {}) {
+      if (wholeLibrary) { selected.clear(); overrides.clear(); for (const p of inventory?.purchases ?? []) choose(p, p.items, true); }
+      invalidate(); incremental = options; selectionStatus(); renderLibrary();
+      await showView('library');
+      await buildPlan();
+      $('dl-plan-heading').scrollIntoView({ block: 'start' });
     }
   });
   refresh().catch(error);

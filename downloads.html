@@ -33,6 +33,7 @@
     <button type="button" data-view="preferences" aria-controls="dl-preferences" aria-pressed="false">Preferences</button>
     <button type="button" data-view="activity" aria-controls="dl-activity" aria-pressed="false">Activity</button>
     <button type="button" data-view="completed" aria-controls="dl-completed" aria-pressed="false">History</button>
+    <button type="button" data-view="backup" aria-controls="dl-backup" aria-pressed="false">Backup</button>
   </nav>
   <p id="dl-message" role="status"></p>
   <section id="dl-library" aria-labelledby="dl-library-heading">
@@ -120,7 +121,58 @@
     </div>
     <p id="dl-history-status" role="status"></p><div id="dl-history"></div><div id="dl-history-pages" class="actions dl-pages"></div>
   </section>
+  <section id="dl-backup" aria-labelledby="dl-backup-heading" hidden>
+    <h2 id="dl-backup-heading">Backup</h2>
+    <p>Check a backup folder you already have, keep your download history when you move to another browser or computer, and download only what your backup is missing. Checking reads files on this computer only and never changes, moves or deletes them.</p>
+    <h3>Backup location</h3>
+    <div class="dl-fields">
+      <label>Location <select id="dl-backup-location"></select></label>
+      <label>Name for a new backup folder <input id="dl-backup-label" type="text" maxlength="80" placeholder="e.g. External drive"></label>
+    </div>
+    <p id="dl-backup-location-status" role="status"></p>
+    <h3>Check a backup folder</h3>
+    <p>Choose the folder that holds your Humble files: the whole backup, the Humble Library folder, one category, or one purchase folder. Only that folder is read.</p>
+    <div class="dl-fields">
+      <label>How thoroughly <select id="dl-backup-level">
+        <option value="quick">Quick: find files and compare sizes</option>
+        <option value="uncertain">Confirm uncertain matches with checksums</option>
+        <option value="full">Full: compare checksums for every file</option>
+        <option value="force">Full, ignoring earlier checks</option>
+      </select></label>
+    </div>
+    <p class="dl-muted" id="dl-backup-level-help">A quick check reads only names and sizes. A full check reads every file to compare Humble’s published checksums, which can take hours for a large backup.</p>
+    <div class="actions"><button id="dl-backup-pick" type="button">Choose folder and check</button><button id="dl-backup-again" class="secondary" type="button" hidden>Check the same folder again</button><button id="dl-backup-cancel" class="secondary" type="button" hidden>Cancel check</button></div>
+    <input id="dl-backup-input" type="file" webkitdirectory multiple hidden>
+    <p id="dl-backup-progress" role="status" aria-live="polite"></p><progress id="dl-backup-bar" hidden aria-label="Backup check progress"></progress>
+    <section id="dl-backup-review" hidden aria-labelledby="dl-backup-review-heading">
+      <h3 id="dl-backup-review-heading">Review the results</h3>
+      <p id="dl-backup-review-summary" role="status"></p>
+      <p id="dl-backup-destination" class="dl-warning" hidden></p>
+      <div id="dl-backup-review-list"></div><div id="dl-backup-review-pages" class="actions dl-pages"></div>
+      <div class="actions"><button id="dl-backup-apply" type="button">Save these results</button><button id="dl-backup-discard" class="secondary" type="button">Discard</button></div>
+    </section>
+    <h3>Backup summary</h3>
+    <div class="actions"><button id="dl-backup-summary-refresh" class="secondary" type="button">Update summary</button></div>
+    <p id="dl-backup-summary" role="status"></p><ul id="dl-backup-summary-list"></ul>
+    <h3>Download what the backup needs</h3>
+    <fieldset class="dl-fields"><legend>Include</legend>
+      <label><input type="checkbox" data-include="new" checked> New and not yet downloaded files</label>
+      <label><input type="checkbox" data-include="repair"> Files missing from the checked folder</label>
+      <label><input type="checkbox" data-include="updates"> Files Humble changed since your copy (kept beside the old one)</label>
+      <label><input type="checkbox" data-include="retry"> Files that did not finish before</label>
+      <label><input type="checkbox" id="dl-backup-trust"> Count imported history as downloaded (without checking a folder)</label>
+    </fieldset>
+    <p class="dl-muted">Downloads go to the browser’s download directory, which may differ from the folder you checked. Nothing starts until you review the plan and select Start.</p>
+    <div class="actions"><button id="dl-backup-plan" type="button">Review backup plan</button></div>
+    <h3>Download history</h3>
+    <p>A history file lists the files you downloaded or verified, with no download links or sign-in details. Importing one records it as history from elsewhere: it never proves the files are on this computer.</p>
+    <div class="actions"><button id="dl-history-export" class="secondary" type="button">Export download history</button><label class="secondary-button">Import download history <input id="dl-history-import" type="file" accept=".json,application/json"></label></div>
+    <p id="dl-history-port-status" role="status"></p>
+    <div id="dl-history-import-review" hidden><ul id="dl-history-import-list"></ul>
+      <label id="dl-history-confirm-label" hidden><input id="dl-history-confirm" type="checkbox"> This history belongs to the saved Humble account</label>
+      <div class="actions"><button id="dl-history-import-apply" type="button">Import history</button><button id="dl-history-import-cancel" class="secondary" type="button">Cancel</button></div></div>
+  </section>
 </main>
-<script src="download-store.js"></script><script src="download-paths.js"></script><script src="download-core.js"></script><script src="downloads.js"></script>
+<script src="download-store.js"></script><script src="download-paths.js"></script><script src="download-core.js"></script><script src="download-backup.js"></script><script src="download-backup-access.js"></script><script src="downloads.js"></script><script src="downloads-backup.js"></script>
 </body>
 </html>

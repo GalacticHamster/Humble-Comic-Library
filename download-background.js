@@ -6,8 +6,8 @@
 (function (global) {
   'use strict';
   const chrome = global.chrome, D = global.LibraryDownloads, H = global.HumbleDownloads, S = global.LibraryDownloadStore, P = global.LibraryDownloadPaths;
-  const M = global.LibraryDownloadMigration, Dv = global.LibraryDownloadDiscovery;
-  if (!chrome?.runtime || !D || !H || !S || !P || !M || !Dv) return;
+  const M = global.LibraryDownloadMigration, Dv = global.LibraryDownloadDiscovery, Hy = global.LibraryDownloadHistory;
+  if (!chrome?.runtime || !D || !H || !S || !P || !M || !Dv || !Hy) return;
   const area = chrome.storage.local, ALARM = 'hcl-downloads';
   // Development test packages set this to true so an extension test page stands in for a Humble
   // tab; release packages always talk to Humble tabs.
@@ -144,9 +144,64 @@
   }
   const purchaseContext = p => ({ purchaseId: p.purchaseId, title: p.title, purchasedAt: p.purchasedAt, itemKinds: p.items.reduce((o, i) => { o[i.contentType] = (o[i.contentType] ?? 0) + 1; return o; }, {}) });
 
+  // ---------------------------------------------------------------- backup evidence
+  const BROWSER_LOCATION = 'browser-downloads';
+  // Verified files of admitted titles for some purchases of the active account.
+  async function eligibleFiles(db, inv, purchases) {
+    return db.tx(['files'], 'readonly', async t => {
+      const out = [];
+      for (const p of purchases) {
+        const ok = new Set(p.items.filter(i => i.admitted).map(i => i.itemId));
+        for (const f of await t.query('files', { index: 'purchase', prefix: [inv.accountId, p.purchaseId] })) if (ok.has(f.itemId) && H.sameScope(inv.scope, f.providerRef)) out.push(f);
+      }
+      return out;
+    });
+  }
+  // A random identifier of this installation, so repeated imports of one export are recognized.
+  async function installationId(db) {
+    return db.tx(['control'], 'readwrite', async t => { const c = await t.get('control', 'installation'); if (c?.id) return c.id; const id = crypto.randomUUID(); await t.put('control', { key: 'installation', id }); return id; });
+  }
+  // A one-way digest of the provider account scope: lets another installation of the same account
+  // recognize a history file without the file carrying account identifiers.
+  async function accountDigest(scope) {
+    const bytes = new TextEncoder().encode([H.PROVIDER, scope.principalId, scope.userId].join('\n'));
+    return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('');
+  }
+  // One evidence category per file (see LibraryDownloads.incrementalCategory). include: which
+  // groups a plan selects by default (new, repair, updates, retry).
+  async function categorize(db, engine, inv, files, { mode = 'record', locationId = null, trustImported = false, include = [] } = {}) {
+    const keys = files.map(f => f.fileKey), purchased = new Map(inv.purchases.map(p => [p.purchaseId, p.purchasedAt]));
+    const [history, open] = await Promise.all([engine.historyFor(inv.accountId, keys), engine.openFor(inv.accountId, keys)]);
+    const { imports, verifications, failed, lastCheck } = await db.tx(['imports', 'verifications', 'queue', 'checks'], 'readonly', async t => {
+      const imports = new Map(), verifications = new Map(), failed = new Set();
+      for (const k of keys) {
+        const all = (await t.query('imports', { prefix: [inv.accountId, k] })).filter(i => i.association !== 'not-corroborated');
+        if (all.length) imports.set(k, all.find(i => !i.conflict) ?? all[0]);
+        if (locationId) { const v = await t.get('verifications', [inv.accountId, locationId, k]); if (v) verifications.set(k, v); }
+        const q = await t.query('queue', { index: 'file', prefix: [inv.accountId, k] });
+        if (q.length && ['failed', 'unresolved', 'review'].includes(q.sort((a, b) => b.seq - a.seq)[0].state)) failed.add(k);
+      }
+      const lastCheck = locationId ? (await t.query('checks', { index: 'location', prefix: [inv.accountId, locationId], reverse: true, limit: 1 }))[0]?.finishedAt ?? null : null;
+      return { imports, verifications, failed, lastCheck };
+    });
+    // The last backup activity: the newest completion recorded here, or the location's last check.
+    const newest = (await engine.history(inv.accountId, { limit: 1 }))[0]?.completedAt ?? null;
+    const lastBackupAt = [newest, lastCheck].filter(Boolean).sort().at(-1) ?? null;
+    const selected = new Set(include.flatMap(k => D.INCLUDE[k] ?? []));
+    const out = new Map();
+    for (const f of files) {
+      const h = history.get(f.fileKey) ?? null, imported = imports.get(f.fileKey)?.record ? { ...imports.get(f.fileKey).record, conflict: imports.get(f.fileKey).conflict } : null;
+      const v = verifications.get(f.fileKey) ?? null;
+      const category = D.incrementalCategory({ file: { ...D.normalizeFile(f), firstListedAt: f.firstListedAt ?? null }, history: h, imported, verification: v, open: open.has(f.fileKey), failed: failed.has(f.fileKey),
+        purchasedAt: purchased.get(f.purchaseId) ?? null, lastBackupAt, mode: locationId ? 'location' : mode, trustImported });
+      out.set(f.fileKey, { category, include: selected.has(category), newCopy: Boolean(h) && ['missing', 'changed'].includes(category), history: h, imported, verification: v });
+    }
+    return out;
+  }
+
   // Every plan is computed here from saved, account-checked details: pages choose purchases, files
   // and a policy, never paths, links or file facts.
-  async function planFor(db, engine, { purchaseIds, itemIds, policy, organization: orgOverride, expectedAccount }) {
+  async function planFor(db, engine, { purchaseIds, itemIds, policy, organization: orgOverride, expectedAccount, incremental = null }) {
     if (!keyList(purchaseIds, 2000) || itemIds != null && !keyList(itemIds, 50000)) throw Error('Choose up to 2,000 purchases.');
     const inv = H.inventory(await state());
     if (!inv.scope) throw Error('Sync your Humble Library first.');
@@ -176,13 +231,23 @@
     const { paths, assign, folders } = await pathsFor(db, inv.accountId, organization, purchases.filter(p => filesByPurchase.has(p.purchaseId)), filesByPurchase);
     const [history, active] = await Promise.all([engine.historyFor(inv.accountId, keys), engine.openFor(inv.accountId, keys)]);
     const preference = D.policyOf({ ...saved.formats, ...(policy ?? {}) });
-    const plan = D.plan({ files: candidates, policy: preference, paths, history, unresolved, active });
-    const all = D.plan({ files: candidates, policy: { ...preference, mode: 'all', supplemental: true }, paths, history, unresolved, active });
+    // An incremental plan: each preferred file in one evidence category; the chosen groups are
+    // selected, and only files that need a transfer can be chosen.
+    let categories = null;
+    if (incremental) {
+      const include = Array.isArray(incremental.include) ? incremental.include.filter(k => Object.hasOwn(D.INCLUDE, k)) : [];
+      const locationId = typeof incremental.locationId === 'string' ? incremental.locationId.slice(0, 64) : null;
+      categories = await categorize(db, engine, inv, files.filter(f => !titles || titles.has(f.itemId)), { mode: locationId ? 'location' : 'record', locationId, trustImported: incremental.trustImported === true, include });
+    }
+    const plan = D.plan({ files: candidates, policy: preference, paths, history, unresolved, active, categories });
+    const all = categories ? plan : D.plan({ files: candidates, policy: { ...preference, mode: 'all', supplemental: true }, paths, history, unresolved, active });
     const selected = new Set(plan.entries.filter(e => e.include).map(e => e.file.fileKey));
-    const rows = all.entries.map(e => ({ ...e, selectable: e.include, include: selected.has(e.file.fileKey) }));
-    const digestValue = [inv.accountId, inv.scope, preference.redownload, rows.map(e => {
+    const satisfied = new Set(['satisfied', 'satisfied-imported']);
+    const rows = categories ? plan.entries.map(e => ({ ...e, selectable: e.status !== 'queued' && (!satisfied.has(e.status) || preference.redownload), newCopy: e.newCopy || (satisfied.has(e.status) && preference.redownload) }))
+      : all.entries.map(e => ({ ...e, selectable: e.include, include: selected.has(e.file.fileKey) }));
+    const digestValue = [inv.accountId, inv.scope, preference.redownload, incremental ? JSON.stringify(incremental) : null, rows.map(e => {
       const { observedAt, ...facts } = e.file;
-      return [facts, e.target, e.status, e.include, e.selectable];
+      return [facts, e.target, e.status, e.include, e.selectable, e.newCopy ?? null];
     })];
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(digestValue))));
     const stamp = Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
@@ -283,7 +348,7 @@
     async plan({ db, engine }, message) {
       const { plan, folders, stale, rows, stamp, organization } = await planFor(db, engine, message);
       return { stamp, summary: plan.summary, notes: plan.notes, unresolved: plan.unresolved, policy: plan.policy, folders, organization,
-        entries: rows.map(e => ({ ...view(e.file, stale), target: e.target, status: e.status, include: e.include, selectable: e.selectable })),
+        entries: rows.map(e => ({ ...view(e.file, stale), target: e.target, status: e.status, include: e.include, selectable: e.selectable, newCopy: e.newCopy ?? false })),
         excluded: plan.excluded.map(x => ({ ...view(x.file, stale), reason: x.reason })) };
     },
     async enqueue({ db, engine }, message) {
@@ -297,7 +362,7 @@
       if (chosen.length !== wanted.size) throw Error('Some selected files are no longer available. Review a new plan.');
       if ((chosen.length > 25 || chosen.reduce((bytes,e) => bytes + (e.file.expectedSize ?? 0), 0) > 5 * 1024 ** 3) && confirmedLarge !== true) throw Error('Confirm the large download plan first.');
       const used = new Set(chosen.map(e => e.file.purchaseId));
-      return engine.enqueue(chosen.map(e => ({ file: e.file, target: e.target })), { expectedAccount: accountId, validateSavedFiles: true,
+      return engine.enqueue(chosen.map(e => ({ file: e.file, target: e.target, ...(typeof e.newCopy === 'boolean' ? { newCopy: e.newCopy } : {}) })), { expectedAccount: accountId, validateSavedFiles: true,
         newCopy: plan.policy.redownload, folders: assign.filter(a => used.has(a.purchaseId)), label: typeof label === 'string' ? label : null });
     },
     async command({ engine }, { action, ids, expectedAccount }) {
@@ -348,13 +413,186 @@
       // Without the provider's file references or any browser file path.
       return (await engine.history(accountId, { limit: 500 })).map(historyView);
     },
+    // ------------------------------------------------------------ backup locations and verification
+    // Backup locations: the browser's download folder (always present) and folders a person selected
+    // to check. A location is a label and the selected folder's own name; browsers do not reveal
+    // absolute paths, and none is stored.
+    async 'backup-locations'({ db }) {
+      const accountId = await account();
+      return db.tx(['locations', 'checks'], 'readonly', async t => {
+        const list = await t.query('locations', {});
+        if (!list.some(l => l.id === BROWSER_LOCATION)) list.unshift({ id: BROWSER_LOCATION, label: 'Browser download folder', kind: 'browser-downloads', rootName: null, createdAt: null });
+        for (const l of list) l.lastCheck = accountId ? (await t.query('checks', { index: 'location', prefix: [accountId, l.id], reverse: true, limit: 1 }))[0] ?? null : null;
+        return list;
+      });
+    },
+    async 'backup-location-save'({ db }, { id, label, rootName }) {
+      const clean = v => typeof v === 'string' ? v.replace(/[\p{Cc}\p{Cf}]+/gu, ' ').trim().slice(0, 80) : '';
+      if (!clean(label)) throw Error('Name the backup location.');
+      if (id === BROWSER_LOCATION) throw Error('The browser download folder cannot be renamed.');
+      const record = { id: typeof id === 'string' && /^[A-Za-z0-9-]{8,64}$/u.test(id) ? id : crypto.randomUUID(), label: clean(label), kind: 'selected-folder', rootName: clean(rootName) || null, createdAt: new Date().toISOString() };
+      await db.tx(['locations'], 'readwrite', async t => { const prior = await t.get('locations', record.id); await t.put('locations', { ...record, createdAt: prior?.createdAt ?? record.createdAt }); });
+      return record;
+    },
+    async 'backup-location-remove'({ db }, { id, expectedAccount }) {
+      const accountId = await account();
+      if (!accountId || accountId !== expectedAccount) throw Error('The saved account changed. Open the backup view again.');
+      if (id === BROWSER_LOCATION || typeof id !== 'string') throw Error('This location cannot be removed.');
+      // Removes the location and this account's results for it; files on disk are never touched.
+      return db.tx(['locations', 'verifications'], 'readwrite', async t => {
+        let n = 0; for (const v of await t.query('verifications', { prefix: [accountId, id] })) { await t.delete('verifications', [accountId, id, v.fileKey]); n++; }
+        await t.delete('locations', id); return { removed: n };
+      });
+    },
+    // What a check of a location compares against, one page of purchases at a time: every verified
+    // file of the account with its expected paths under the saved organization and the presets, the
+    // names browsers gave it, its size and checksums, and the earlier result at this location.
+    async 'backup-expected'({ db, engine }, { locationId, purchaseIds = null, page = 0, expectedAccount }) {
+      const inv = H.inventory(await state());
+      if (!inv.scope || inv.accountId !== expectedAccount) throw Error('The saved account changed. Open the backup view again.');
+      if (purchaseIds !== null && !keyList(purchaseIds, 5000)) throw Error('Choose up to 5,000 purchases.');
+      if (typeof locationId !== 'string' || !Number.isInteger(page) || page < 0) throw Error('Invalid backup check.');
+      const wanted = purchaseIds ? new Set(purchaseIds) : null, PAGE = 150;
+      const native = inv.purchases.filter(p => (!wanted || wanted.has(p.purchaseId)) && p.items.some(i => i.admitted));
+      const slice = native.slice(page * PAGE, (page + 1) * PAGE), saved = await savedPolicy(db, inv.accountId);
+      const files = await eligibleFiles(db, inv, slice);
+      const organizations = [saved.organization, ...Object.keys(P.PRESETS).map(k => P.normalizeOrganization({ preset: k, root: saved.organization.root }))];
+      const layouts = new Map(); for (const o of organizations) layouts.set(P.policyKey(o), o);
+      const contexts = slice.map(purchaseContext), byPurchase = new Map(slice.map(p => [p.purchaseId, files.filter(f => f.purchaseId === p.purchaseId)]));
+      const paths = new Map();
+      for (const [key, org] of layouts) for (const [fileKey, path] of (await pathsFor(db, inv.accountId, org, contexts, byPurchase)).paths) { if (!paths.has(fileKey)) paths.set(fileKey, []); paths.get(fileKey).push({ layout: key, path }); }
+      const keys = files.map(f => f.fileKey), history = await engine.historyFor(inv.accountId, keys);
+      const plan = D.plan({ files: files.map(f => D.normalizeFile(f)), policy: saved.formats, paths: new Map(files.map(f => [f.fileKey, paths.get(f.fileKey)?.[0]?.path])) });
+      const chosen = new Set(plan.entries.map(e => e.file.fileKey));
+      const prior = await db.tx(['verifications'], 'readonly', async t => { const m = new Map(); for (const k of keys) { const v = await t.get('verifications', [inv.accountId, locationId, k]); if (v) m.set(k, v); } return m; });
+      for (const h of history.values()) if (h.intendedPath) { const list = paths.get(h.fileKey) ?? []; if (!list.some(p => p.path === h.intendedPath)) list.push({ layout: 'history', path: h.intendedPath }); paths.set(h.fileKey, list); }
+      return {
+        page, pages: Math.ceil(native.length / PAGE), purchases: native.length,
+        files: files.map(f => ({ fileKey: f.fileKey, purchaseId: f.purchaseId, purchaseTitle: f.purchaseTitle, itemTitle: f.itemTitle, contentType: f.contentType, fileName: f.fileName, format: f.format,
+          expectedSize: f.expectedSize, checksums: { md5: f.checksums?.md5 ?? null, sha1: f.checksums?.sha1 ?? null }, supplemental: f.supplemental, wanted: chosen.has(f.fileKey),
+          paths: paths.get(f.fileKey) ?? [], names: [history.get(f.fileKey)?.actualName].filter(Boolean), history: history.has(f.fileKey),
+          previous: prior.get(f.fileKey) ?? null }))
+      };
+    },
+    // Records what a check found. Results were reviewed on the page; every file must belong to the
+    // active account, and every path must be relative to the selected folder.
+    async 'backup-apply'({ db }, { locationId, check, results, expectedAccount }) {
+      const accountId = await account();
+      if (!accountId || accountId !== expectedAccount) throw Error('The saved account changed. Check the folder again.');
+      if (typeof locationId !== 'string' || !Array.isArray(results) || results.length > 20000) throw Error('Invalid verification results.');
+      const STATES = new Set(['located', 'mismatch', 'missing', 'ambiguous', 'probable', 'needs-checksum', 'unknown']);
+      return db.tx(['verifications', 'files', 'locations', 'checks'], 'readwrite', async t => {
+        if (locationId !== BROWSER_LOCATION && !await t.get('locations', locationId)) throw Error('This backup location was removed.');
+        let written = 0;
+        const at = new Date().toISOString();
+        for (const r of results) {
+          if (!r || typeof r.fileKey !== 'string' || !STATES.has(r.state)) continue;
+          const f = await t.get('files', [accountId, r.fileKey]); if (!f) continue;
+          const path = r.relativePath == null ? null : Hy.relativePath(r.relativePath); if (r.relativePath != null && !path) continue;
+          const checksum = r.checksum && ['md5', 'sha1'].includes(r.checksum.algorithm) && ['match', 'mismatch'].includes(r.checksum.result) ? { algorithm: r.checksum.algorithm, result: r.checksum.result, expected: f.checksums?.[r.checksum.algorithm] ?? null } : null;
+          // A verified checksum must be one the provider published for this file.
+          if (checksum && !checksum.expected) continue;
+          await t.put('verifications', { accountId, locationId, fileKey: r.fileKey, state: r.state, reason: typeof r.reason === 'string' ? r.reason.slice(0, 40) : null, match: typeof r.match === 'string' ? r.match.slice(0, 40) : null,
+            relativePath: path, localSize: Number.isSafeInteger(r.localSize) ? r.localSize : null, localModified: Number.isFinite(r.localModified) ? r.localModified : null,
+            size: ['match', 'mismatch', 'unknown'].includes(r.size) ? r.size : 'unknown', expectedSize: f.expectedSize ?? null, checksum, method: r.method === 'reused' ? 'reused' : 'fresh',
+            providerSignature: D.signature(D.normalizeFile(f)), observedAt: at, checkId: typeof check?.id === 'string' ? check.id : null });
+          written++;
+        }
+        if (check && typeof check.id === 'string') await t.put('checks', { id: check.id, accountId, locationId, startedAt: typeof check.startedAt === 'string' ? check.startedAt : at, finishedAt: at,
+          complete: check.complete === true, scope: typeof check.scope === 'string' ? check.scope.slice(0, 300) : null, level: ['quick', 'full', 'uncertain', 'selected'].includes(check.level) ? check.level : 'quick',
+          counts: check.counts && typeof check.counts === 'object' ? Object.fromEntries(Object.entries(check.counts).filter(([k, v]) => /^[a-z-]{1,30}$/u.test(k) && Number.isSafeInteger(v)).slice(0, 20)) : {} });
+        return { written };
+      });
+    },
+    // Whether a selected folder appears to contain files this browser downloaded at the same
+    // relative places (so repairs would land there). Counts only; no browser path leaves the worker.
+    async 'destination-hint'(_, { samples }) {
+      if (!chrome.downloads || !Array.isArray(samples)) return { relation: 'unknown', compared: 0 };
+      const done = (await chrome.downloads.search({ state: 'complete', limit: 2000, orderBy: ['-startTime'] }).catch(() => [])).filter(d => d.byExtensionId === chrome.runtime.id);
+      const tails = new Set(done.map(d => String(d.filename ?? '').replace(/\\/gu, '/').toLowerCase()));
+      let compared = 0, inside = 0;
+      for (const s of samples.slice(0, 200)) {
+        const rel = Hy.relativePath(s); if (!rel) continue; compared++;
+        const tail = '/' + rel.toLowerCase();
+        for (const t of tails) if (t.endsWith(tail)) { inside++; break; }
+      }
+      return { relation: inside ? 'contains-browser-downloads' : 'not-established', compared, matched: inside };
+    },
+    // ------------------------------------------------------------ portable history
+    async 'history-export'({ db, engine }, { expectedAccount }) {
+      const inv = H.inventory(await state());
+      if (!inv.scope || inv.accountId !== expectedAccount) throw Error('The saved account changed. Open the backup view again.');
+      const [history, verifications, files, locations, sourceId, saved] = await Promise.all([
+        db.tx(['history'], 'readonly', t => t.query('history', { prefix: [inv.accountId] })),
+        db.tx(['verifications'], 'readonly', t => t.query('verifications', { prefix: [inv.accountId] })),
+        db.tx(['files'], 'readonly', async t => new Map((await t.query('files', { prefix: [inv.accountId] })).map(f => [f.fileKey, f]))),
+        db.tx(['locations'], 'readonly', t => t.query('locations', {})), installationId(db), savedPolicy(db, inv.accountId)]);
+      const manifest = Hy.exportManifest({ provider: H.PROVIDER, accountDigest: await accountDigest(inv.scope), sourceId, generator: { name: 'Humble Library', version: chrome.runtime.getManifest().version },
+        organization: { ...saved.organization }, history, verifications, files, locations: [{ id: BROWSER_LOCATION, label: 'Browser download folder' }, ...locations] });
+      return { manifest, fileName: 'humble-library-download-history-' + new Date().toISOString().slice(0, 10) + '.json', records: manifest.records.length };
+    },
+    async 'history-import'({ db }, { text: raw, apply = false, confirmAssociation = false, expectedAccount }) {
+      const inv = H.inventory(await state());
+      if (!inv.scope || inv.accountId !== expectedAccount) throw Error('The saved account changed. Open the backup view again.');
+      if (typeof raw !== 'string') throw Error('Choose a download history file.');
+      const v = Hy.validate(raw, { provider: H.PROVIDER });
+      if (!v.ok) return { ok: false, error: v.error };
+      const m = v.manifest, own = await installationId(db);
+      const [localFiles, localHistory, existing] = await db.tx(['files', 'history', 'imports'], 'readonly', async t => {
+        const files = new Map(), history = new Map(), prior = new Map();
+        for (const r of m.records) {
+          const f = await t.get('files', [inv.accountId, r.fileKey]); if (f) files.set(r.fileKey, f);
+          const h = await t.get('history', [inv.accountId, r.fileKey]); if (h) history.set(r.fileKey, h);
+          const i = await t.get('imports', [inv.accountId, r.fileKey, m.sourceId]); if (i) prior.set(r.fileKey, i);
+        }
+        return [files, history, prior];
+      });
+      const association = Hy.association(m, { accountDigest: await accountDigest(inv.scope), localFiles });
+      const plan = Hy.plan(m, { existing, localFiles, localHistory });
+      const review = { ok: true, source: m.sourceId === own ? 'this-installation' : 'other-installation', exportedAt: m.exportedAt, generator: m.generator, association: association.status, corroborated: association.corroborated,
+        counts: { ...plan.counts, rejected: v.rejected.length, duplicates: v.duplicates, records: m.records.length }, rejectedReasons: v.rejected.slice(0, 50).reduce((o, r) => { o[r.reason] = (o[r.reason] ?? 0) + 1; return o; }, {}), ignoredFields: v.ignoredFields };
+      if (!apply) return review;
+      if (association.status === 'not-corroborated') throw Error('This history does not match the files of the saved Humble account.');
+      if (association.status === 'needs-confirmation' && confirmAssociation !== true) throw Error('Confirm that this history belongs to the saved account.');
+      // One transaction: an interrupted import keeps nothing, and existing records are never deleted.
+      await db.tx(['imports'], 'readwrite', async t => {
+        for (const op of plan.ops) await t.put('imports', { accountId: inv.accountId, fileKey: op.fileKey, sourceId: op.sourceId, exportedAt: op.exportedAt, importedAt: new Date().toISOString(),
+          association: association.status, conflict: op.conflict, matched: op.matched, record: op.record });
+      });
+      return { ...review, applied: plan.ops.length };
+    },
+    // A summary of the backup for the selected scope: every eligible file under the saved formats,
+    // in one evidence category each, with known bytes; evidence counts that overlap are separate.
+    async 'backup-summary'({ db, engine }, { locationId = null, purchaseIds = null, trustImported = false, expectedAccount }) {
+      const inv = H.inventory(await state());
+      if (!inv.scope || inv.accountId !== expectedAccount) throw Error('The saved account changed. Open the backup view again.');
+      if (purchaseIds !== null && !keyList(purchaseIds, 5000)) throw Error('Choose up to 5,000 purchases.');
+      const wanted = purchaseIds ? new Set(purchaseIds) : null, native = inv.purchases.filter(p => (!wanted || wanted.has(p.purchaseId)) && p.items.some(i => i.admitted));
+      const files = await eligibleFiles(db, inv, native), saved = await savedPolicy(db, inv.accountId);
+      const plan = D.plan({ files: files.map(f => D.normalizeFile(f)), policy: saved.formats, paths: new Map(files.map(f => [f.fileKey, 'x/' + D.fileName(f.fileName)])) });
+      const chosen = plan.entries.map(e => e.file.fileKey), byKey = new Map(files.map(f => [f.fileKey, f]));
+      const cats = await categorize(db, engine, inv, chosen.map(k => byKey.get(k)), { mode: locationId ? 'location' : 'record', locationId, trustImported });
+      const out = { scope: purchaseIds ? 'selected-purchases' : 'whole-library', purchases: native.length, files: chosen.length, excludedByFormat: plan.excluded.length, categories: {}, bytes: {}, unknownSize: 0, evidence: { checksumVerified: 0, sizeMatched: 0, recordedCompletion: 0, imported: 0 } };
+      for (const k of chosen) {
+        const c = cats.get(k), f = byKey.get(k);
+        out.categories[c.category] = (out.categories[c.category] ?? 0) + 1;
+        out.bytes[c.category] = (out.bytes[c.category] ?? 0) + (f.expectedSize ?? 0);
+        if (f.expectedSize == null) out.unknownSize++;
+        if (c.verification?.checksum?.result === 'match') out.evidence.checksumVerified++;
+        if (c.verification?.size === 'match') out.evidence.sizeMatched++;
+        if (c.history) out.evidence.recordedCompletion++;
+        if (c.imported) out.evidence.imported++;
+      }
+      return out;
+    },
     // A compatibility report for diagnosing Humble changes: response structure, counts, download
     // hosts and outcomes only. It never contains titles, file names, identifiers, links or keys.
     async diagnostics({ db, engine, discovery }) {
       const tab = await remote.send({ type: H.MESSAGE, op: 'diagnostics' }), provider = tab?.ok ? tab.report : { unavailable: tab?.code ?? 'provider-unavailable' };
       const tally = (o, k) => { o[k] = (o[k] ?? 0) + 1; return o; };
       const inv = H.inventory(await state()), accountId = inv.accountId, status = await engine.status({ states: D.STATES, limit: 5000 });
-      const [records, history, snapshot] = await db.tx(['purchases', 'files', 'history', 'queue', 'attempts', 'sessions', 'policies', 'folders', 'control'], 'readonly', async t => {
+      const [records, history, snapshot] = // Every store, so the link scan below also covers stores added later.
+      await db.tx(Object.keys(S.SCHEMA), 'readonly', async t => {
         const out = [];
         for (const r of accountId ? await t.query('purchases', { index: 'status', prefix: [accountId], limit: 5000 }) : []) {
           const files = await t.query('files', { index: 'purchase', prefix: [accountId, r.purchaseId] });

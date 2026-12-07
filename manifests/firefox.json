@@ -15,6 +15,7 @@
       "download-core.js",
       "download-migrate.js",
       "download-discovery.js",
+      "download-history.js",
       "download-humble.js",
       "background.js",
       "download-background.js"
