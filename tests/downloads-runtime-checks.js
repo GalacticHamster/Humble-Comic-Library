@@ -473,6 +473,17 @@ async function installedDownloadChecks(phase, config) {
     await until('summary shown', async () => document.getElementById('dl-backup-summary').textContent.length > 20, 30000);
     return { checks: ['the Backup view summarizes the checked location'] };
   }
+  if (phase === 'backup-export') return { checks: [], manifest: (await request('history-export', { expectedAccount: ACCOUNT })).manifest };
+  // A history exported by the other browser, for the same (synthetic) account.
+  if (phase === 'backup-cross') {
+    const text = JSON.stringify(config.crossManifest), preview = await request('history-import', { text, expectedAccount: ACCOUNT });
+    check(preview.ok && preview.association === 'same-account' && preview.source === 'other-installation', 'the other browser’s history is recognized: ' + JSON.stringify(preview));
+    const applied = await request('history-import', { text, apply: true, expectedAccount: ACCOUNT });
+    check(applied.applied === preview.counts.accepted + preview.counts.updated && applied.applied > 0, 'imported: ' + JSON.stringify(applied.counts));
+    const again = await request('history-import', { text, expectedAccount: ACCOUNT });
+    check(again.counts.accepted === 0 && again.counts.updated === 0, 'importing it again changes nothing');
+    return { checks: ['a history exported by the other browser imports as the same account from another installation, once'] };
+  }
   if (phase === 'backup-throughput') {
     const A = globalThis.LibraryBackupAccess, source = backupView().source;
     const big = config.firefox ? new File(Array.from({ length: 64 }, () => new Uint8Array(4 * 1024 * 1024).fill(7)), 'large.bin') : await source.file(source.entries.find(e => e.path.endsWith('large.bin')).path);
@@ -501,6 +512,83 @@ async function installedDownloadChecks(phase, config) {
     const r = await globalThis.hclModified;
     check(r.status !== 'complete' && !r.digests, 'a file changed during reading gets no checksum: ' + JSON.stringify({ status: r.status, error: r.error }));
     return { checks: ['a file that changed while being read is reported as changed, never verified (' + r.status + ')'] };
+  }
+  // Library-scale measurements of the backup workflow (synthetic data, real browser storage).
+  if (phase === 'backup-scale') {
+    const ms = () => performance.now(), out = {}, account = ACCOUNT;
+    const { libraryEntitlements } = await chrome.storage.local.get('libraryEntitlements');
+    const rows = Array.from({ length: 8250 }, (_, i) => obs('scale-item-' + i, 'Synthetic Title ' + i, 'scale-group-' + Math.floor(i / 40), 'Humble Book Bundle: Synthetic Purchase ' + Math.floor(i / 40), ['epub']));
+    libraryEntitlements.scopes[0].observations.push(...rows);
+    await chrome.storage.local.set({ libraryEntitlements });
+    const md5 = n => n.toString(16).padStart(32, '0');
+    const db = await LibraryDownloadStore.indexedDB(indexedDB, 'hcl-downloads-humble'), observedAt = new Date().toISOString();
+    let t = ms();
+    await db.tx(['files', 'purchases'], 'readwrite', async tr => {
+      for (let i = 0; i < rows.length; i += 40) {
+        const group = rows.slice(i, i + 40), parent = group[0], items = [];
+        for (const row of group) {
+          items.push({ itemId: row.nativeId, title: row.title, resolution: 'verified', files: 2 });
+          for (const format of ['epub', 'pdf']) {
+            const name = row.nativeId + '.' + format, n = Number(row.nativeId.split('-').at(-1)) * 2 + (format === 'pdf' ? 1 : 0);
+            await tr.put('files', { accountId: account, provider: 'humble', purchaseId: parent.parentId, purchaseTitle: parent.parentTitle, itemId: row.nativeId, itemTitle: row.title, fileKey: 'humble:' + name, fileName: name, format, label: format.toUpperCase(),
+              contentType: 'book', expectedSize: 4096 + n, supplemental: false, checksums: { md5: md5(n + 1) }, observedAt, itemVerifiedAt: observedAt, firstListedAt: observedAt,
+              providerRef: { ...row.scope, purchaseId: parent.parentId, itemId: row.nativeId, link: name, platform: 'ebook' } });
+          }
+        }
+        await tr.put('purchases', { accountId: account, purchaseId: parent.parentId, purchaseTitle: parent.parentTitle, status: 'complete', order: i, observedAt, items });
+      }
+    });
+    out.seed16500FilesMs = Math.round(ms() - t); await db.close();
+    // Expected paths for the whole library, as a check requests them.
+    const location = await request('backup-location-save', { label: 'Scale drive', rootName: 'Scale' });
+    t = ms(); const expected = [];
+    for (let page = 0, pages = 1; page < pages; page++) { const r = await request('backup-expected', { locationId: location.id, page, expectedAccount: account }); expected.push(...r.files); pages = r.pages; }
+    out.expectedFiles = expected.length; out.expectedPathsMs = Math.round(ms() - t);
+    // A local listing: 90% of the files at their reference-compatible paths, plus unrelated files.
+    const B = globalThis.LibraryDownloadBackup, entries = [];
+    for (const f of expected) { const ref = f.paths.find(p => p.path.includes('/Books/Books/')) ?? f.paths[0]; if (Number(f.fileKey.replace(/\D/gu, '')) % 10) entries.push({ path: 'Scale/' + ref.path.split('/').slice(1).join('/'), size: f.expectedSize, lastModified: 1 }); }
+    for (let i = 0; i < 4000; i++) entries.push({ path: 'Scale/Other/' + (i % 50) + '/file-' + i + '.bin', size: i, lastModified: 1 });
+    const heap0 = performance.memory?.usedJSHeapSize ?? null;
+    t = ms(); const index = B.buildIndex(entries); out.indexEntries = entries.length; out.indexMs = Math.round(ms() - t);
+    t = ms(); const result = B.match(index, expected); out.matchMs = Math.round(ms() - t);
+    out.heapGrowthMiB = heap0 === null ? null : +((performance.memory.usedJSHeapSize - heap0) / 1048576).toFixed(1);
+    const states = {}; for (const r of result.results.values()) states[r.state] = (states[r.state] ?? 0) + 1; out.states = states;
+    check(states.located > 13000 && result.scope?.prefix === '', 'large backup matched: ' + JSON.stringify([states, result.scope]));
+    const results = [...result.results.values()].filter(r => r.state !== 'unknown').map(r => ({ fileKey: r.file.fileKey, state: r.state, reason: r.reason, relativePath: r.chosen?.entry.path ?? null, localSize: r.chosen?.entry.size ?? null, localModified: 1, size: r.chosen?.size ?? 'unknown', method: 'fresh' }));
+    t = ms(); for (let i = 0; i < results.length; i += 5000) await request('backup-apply', { locationId: location.id, results: results.slice(i, i + 5000), expectedAccount: account, check: i + 5000 >= results.length ? { id: 'scale-check', complete: true, scope: 'whole library', level: 'quick', counts: states } : null });
+    out.applyResults = results.length; out.applyMs = Math.round(ms() - t);
+    t = ms(); const summary = await request('backup-summary', { locationId: location.id, expectedAccount: account }); out.summaryMs = Math.round(ms() - t); out.summaryCategories = summary.categories;
+    const ids = (await request('inventory')).purchases.map(p => p.purchaseId);
+    t = ms(); const plan = await request('plan', { purchaseIds: ids, policy: {}, incremental: { locationId: location.id, include: ['new', 'repair'] }, expectedAccount: account }); out.incrementalPlanFiles = plan.entries.length; out.incrementalPlanMs = Math.round(ms() - t);
+    t = ms(); const exported = await request('history-export', { expectedAccount: account }); out.exportRecords = exported.records; out.exportMs = Math.round(ms() - t);
+    const text = JSON.stringify(exported.manifest); out.exportMiB = +(text.length / 1048576).toFixed(1);
+    const other = JSON.stringify({ ...exported.manifest, source: { id: '77777777-0000-4000-8000-000000000000' } });
+    t = ms(); const preview = await request('history-import', { text: other, expectedAccount: account }); out.importPreviewMs = Math.round(ms() - t);
+    t = ms(); const applied = await request('history-import', { text: other, apply: true, expectedAccount: account }); out.importApplyMs = Math.round(ms() - t); out.importApplied = applied.applied;
+    check(preview.association === 'same-account' && applied.applied === exported.records, 'large history imported');
+    // Directory handles: a deep origin-private tree stands in for a picked folder (same API).
+    const A = globalThis.LibraryBackupAccess, opfs = await navigator.storage.getDirectory(), rootDir = await opfs.getDirectoryHandle('scale-backup', { create: true });
+    t = ms();
+    for (let b = 0; b < 50; b++) {
+      let dir = await rootDir.getDirectoryHandle('Bundle' + b, { create: true });
+      for (let d = 0; d < (b % 5) + 1; d++) dir = await dir.getDirectoryHandle('level' + d, { create: true });
+      for (let i = 0; i < 40; i++) { const fh = await dir.getFileHandle('file-' + i + '.epub', { create: true }); const w = await fh.createWritable(); await w.write(new Uint8Array(64)); await w.close(); }
+    }
+    out.handleTreeWriteMs = Math.round(ms() - t);
+    t = ms(); const listing = await A.fromHandle(rootDir); out.handleFiles = listing.entries.length; out.handleEnumerateMs = Math.round(ms() - t); out.handleComplete = listing.complete;
+    await opfs.removeEntry('scale-backup', { recursive: true });
+    check(listing.entries.length === 2000 && listing.complete, 'handle listing complete');
+    // A plain folder input for timing a large selection (the Backup view's own input starts a check).
+    if (!document.getElementById('hcl-scale-input')) document.body.append(Object.assign(document.createElement('input'), { id: 'hcl-scale-input', type: 'file', webkitdirectory: true, hidden: true }));
+    return { checks: ['library-scale backup measurements (16,500 files) completed'], metrics: out };
+  }
+  if (phase === 'backup-scale-input') {
+    const w0 = performance.now(), input = document.getElementById('hcl-scale-input');
+    await until('the selection is listed', async () => input.files.length >= 20000, 120000);
+    const listedMs = Math.round(performance.now() - w0), t0 = performance.now();
+    const r = globalThis.LibraryBackupAccess.fromInput(input.files), ms = Math.round(performance.now() - t0);
+    check(r.entries.length === 20000 && r.entries.every(e => e.path.startsWith('ScaleBackup/')), 'relative paths from the selected folder');
+    return { checks: ['a 20,000-file folder was selected through the folder input'], metrics: { inputFiles: r.entries.length, browserListingMs: listedMs, adapterMs: ms, root: r.root } };
   }
   throw Error('Unknown phase ' + phase);
 }

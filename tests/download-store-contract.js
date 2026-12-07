@@ -68,3 +68,20 @@ globalThis.storeContract = async function storeContract(make, S) {
   await db.destroy();
   return passed;
 };
+// Browser only: a database created with the version 1 stores upgrades to the current version with
+// its records intact and the newer stores added.
+globalThis.storeUpgrade = async function storeUpgrade(S) {
+  const name = 'upgrade-' + Date.now(), v1 = ['files', 'purchases', 'queue', 'attempts', 'history', 'sessions', 'policies', 'folders', 'control'];
+  await new Promise((resolve, reject) => {
+    const open = indexedDB.open(name, 1);
+    open.onupgradeneeded = () => { for (const s of v1) { const def = S.SCHEMA[s], store = open.result.createObjectStore(s, { keyPath: def.keyPath }); for (const [i, idx] of Object.entries(def.indexes ?? {})) store.createIndex(i, idx.keyPath, { unique: Boolean(idx.unique) }); } };
+    open.onsuccess = () => { const db = open.result, t = db.transaction(['history', 'control'], 'readwrite'); t.objectStore('history').put({ accountId: 'a', fileKey: 'f', completedAt: 'x' }); t.objectStore('control').put({ key: 'queue', seq: 7 }); t.oncomplete = () => { db.close(); resolve(); }; t.onerror = () => reject(t.error); };
+    open.onerror = () => reject(open.error);
+  });
+  const db = await S.indexedDB(indexedDB, name);
+  const kept = await db.tx(['history', 'control'], 'readonly', async t => [await t.get('history', ['a', 'f']), await t.get('control', 'queue')]);
+  if (!kept[0] || kept[1]?.seq !== 7) throw Error('Store upgrade lost records');
+  await db.tx(['locations', 'verifications', 'imports', 'checks'], 'readwrite', t => t.put('locations', { id: 'x', label: 'y' }));
+  await db.destroy();
+  return ['a version 1 database upgrades to version ' + S.VERSION + ' with its records kept and the new stores added'];
+};

@@ -39,6 +39,7 @@ const temporary = await mkdtemp(join(tmpdir(), 'hcl-store-browser-')), profile =
 const RUN = `(async () => {
   const S = globalThis.LibraryDownloadStore; let n = 0;
   const contract = await storeContract(() => S.indexedDB(indexedDB, 'contract-' + (++n) + '-' + Date.now()), S);
+  contract.push(...await storeUpgrade(S));
   const bench = ${perf} ? await storeBench(S) : null;
   return {contract, bench, userAgent: navigator.userAgent};
 })()`;

@@ -16,7 +16,7 @@ import {chromePipe, firefoxMarionette, freePort} from './native-protocol.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), firefox = process.argv.includes('--firefox'), humble = process.argv.includes('--humble');
 const manager = process.argv.includes('--manager'), evidence = process.argv.includes('--evidence');
 // --backup: the Backup view against a synthetic existing backup in a disposable folder.
-const backup = process.argv.includes('--backup');
+const backup = process.argv.includes('--backup'), scale = process.argv.includes('--scale');
 // --humble (Chrome): the real content script on an intercepted https://www.humblebundle.com page signs the files.
 if (humble && firefox) throw Error('--humble uses Chrome request interception and runs in Chrome only.');
 const storeFirefox = () => { if (process.platform !== 'win32') return []; try { const l = execFileSync('powershell.exe', ['-NoProfile', '-Command', '(Get-AppxPackage -Name Mozilla.Firefox).InstallLocation'], {windowsHide: true, encoding: 'utf8'}).trim(); return l ? [join(l, 'VFS/ProgramFiles/Firefox Package Root/firefox.exe')] : []; } catch { return []; } };
@@ -91,6 +91,15 @@ if (backup) {
   if (!firefox) { await mkdir(join(backupDir, 'big'), {recursive: true}); const fd = await (await import('node:fs/promises')).open(join(backupDir, 'big', 'large.bin'), 'w'); const chunk = Buffer.alloc(4 * 1024 * 1024, 7); for (let i = 0; i < 64; i++) await fd.write(chunk); await fd.close(); }
 }
 const phase5 = join(root, 'audit-artifacts/download-management/phase5');
+// Exchanges history files between a Chrome run and a Firefox run through the ignored evidence folder.
+let phaseRunnerRef;
+async function crossBrowser(self, other) {
+  const text = await readFile(join(phase5, 'history-export-' + other + '.json'), 'utf8').catch(() => null);
+  if (text) { config.crossManifest = JSON.parse(text); for (const c of (await phaseRunnerRef('backup-cross')).checks) console.log('PASS installed ' + (firefox ? 'Firefox' : 'Chrome') + ': ' + c); }
+  else console.log('NOTE no history from a ' + other + ' run yet; run the ' + other + ' backup checks to exchange history files');
+  const mine = (await phaseRunnerRef('backup-export')).manifest;
+  await mkdir(phase5, {recursive: true}); await writeFile(join(phase5, 'history-export-' + self + '.json'), JSON.stringify(mine));
+}
 async function backupEvidence(name, data) { if (!evidence) return; await mkdir(phase5, {recursive: true}); await writeFile(join(phase5, name), typeof data === 'string' ? data : Buffer.isBuffer(data) ? data : JSON.stringify(data, null, 2)); }
 const replaceOnce = async (file, from, to) => { const p = join(extension, file), s = await readFile(p, 'utf8'); assert.equal(s.split(from).length, 2, `${file} test rewrite must apply exactly once`); await writeFile(p, s.replace(from, to)); };
 try {
@@ -135,7 +144,7 @@ try {
     const page = await driver.send('WebDriver:ExecuteScript', {script: 'return WebExtensionPolicy.getByID(arguments[0]).getURL("downloads.html");', args: [id], newSandbox: true});
     await driver.send('Marionette:SetContext', {value: 'content'});
     const open = async () => { await driver.send('WebDriver:Navigate', {url: page.value ?? page}); for (let n = 0; n < 100; n++) { const r = await driver.send('WebDriver:ExecuteScript', {script: 'return document.readyState==="complete"&&!!globalThis.LibraryDownloads;', args: []}); if ((r.value ?? r) === true) break; await pause(50); } };
-    phaseRunner = async phase => {
+    phaseRunnerRef = phaseRunner = async phase => {
       await driver.send('WebDriver:ExecuteScript', {script: checksSource + `; const root=document.documentElement;delete root.dataset.hclChecks; installedDownloadChecks(${JSON.stringify(phase)},${JSON.stringify(config)}).then(r=>{root.dataset.hclChecks=JSON.stringify(r);},e=>{root.dataset.hclChecks=JSON.stringify({error:e.message+String.fromCharCode(10)+e.stack});}); return true;`, args: [], newSandbox: false});
       for (let n = 0; n < 1600; n++) { const read = await driver.send('WebDriver:ExecuteScript', {script: 'return document.documentElement.dataset.hclChecks ?? null;', args: [], newSandbox: false}); const raw = read && typeof read === 'object' && 'value' in read ? read.value : read; if (raw) { const v = JSON.parse(raw); assert.equal(v.error, undefined, v.error); return v; } await pause(250); }
       throw Error(`Installed ${phase} checks did not finish.`);
@@ -170,9 +179,11 @@ try {
       await shot('backup-firefox-plan.png');
       for (const c of (await phaseRunner('backup-show')).checks) log(c);
       await shot('backup-firefox-summary.png');
+      await crossBrowser('firefox', 'chrome');
       const t = await phaseRunner('backup-throughput'); for (const c of t.checks) log(c);
       console.log('METRICS ' + JSON.stringify(t.metrics)); await backupEvidence('checksum-firefox.json', t.metrics);
       log('a file changing on disk during reading cannot be produced for an in-page selection in Firefox; covered in Chrome');
+      if (scale) { const m = await phaseRunner('backup-scale'); for (const c of m.checks) log(c); console.log('SCALE ' + JSON.stringify(m.metrics)); await backupEvidence('scale-firefox.json', m.metrics); }
       console.log('Installed Firefox backup checks passed.');
     } else if (manager) await managerChecks(async () => {
       const r = await driver.send('WebDriver:TakeScreenshot', {full: true}); return r.value ?? r;
@@ -201,7 +212,7 @@ try {
     const session = (await driver.send('Target.attachToTarget', {targetId: target.targetId, flatten: true})).sessionId;
     const ready = async () => { for (let n = 0; n < 200; n++) { try { const r = await driver.send('Runtime.evaluate', {expression: 'document.readyState==="complete"&&!!globalThis.LibraryDownloads', returnByValue: true}, session); if (r.result.value) return; } catch {} await pause(30); } throw Error('downloads.html did not load'); };
     await ready();
-    phaseRunner = async phase => {
+    phaseRunnerRef = phaseRunner = async phase => {
       await driver.send('Runtime.evaluate', {expression: checksSource + `; delete document.documentElement.dataset.hclChecks; installedDownloadChecks(${JSON.stringify(phase)},${JSON.stringify(config)}).then(r=>{document.documentElement.dataset.hclChecks=JSON.stringify(r);},e=>{document.documentElement.dataset.hclChecks=JSON.stringify({error:e.message+'\\n'+e.stack});}); true`, returnByValue: true}, session);
       for (let n = 0; n < 1600; n++) { const r = await driver.send('Runtime.evaluate', {expression: 'document.documentElement.dataset.hclChecks ?? null', returnByValue: true}, session); if (r.result.value) { const v = JSON.parse(r.result.value); assert.equal(v.error, undefined, v.error); return v; } await pause(250); }
       throw Error(`Installed ${phase} checks did not finish.`);
@@ -225,6 +236,7 @@ try {
       await shot('backup-chrome-plan.png');
       for (const c of (await phaseRunner('backup-show')).checks) log(c);
       await shot('backup-chrome-summary.png');
+      await crossBrowser('chrome', 'firefox');
       const t = await phaseRunner('backup-throughput'); for (const c of t.checks) log(c);
       console.log('METRICS ' + JSON.stringify(t.metrics)); await backupEvidence('checksum-chrome.json', t.metrics);
       // The file changes on disk while it is being read.
@@ -235,6 +247,25 @@ try {
       const listed = (await readdir(backupDir, {recursive: true, withFileTypes: true})).filter(e => e.isFile()).map(e => join(e.parentPath ?? e.path, e.name).slice(backupDir.length + 1).replace(/\\/gu, '/')).sort();
       assert.deepEqual(listed, [...config.listing.map(x => x.path.slice('HumbleBundles_New/'.length)), 'big/large.bin'].sort(), 'the backup folder holds only the files the test created');
       log('the extension wrote nothing into the checked folder');
+      if (scale) {
+        const m = await phaseRunner('backup-scale'); for (const c of m.checks) log(c); console.log('SCALE ' + JSON.stringify(m.metrics));
+        // A 20,000-file folder on disk, selected through a folder input.
+        const big = join(temporary, 'ScaleBackup'), t0 = Date.now();
+        for (let b = 0; b < 200; b++) { const dir = join(big, 'Books', 'Comics', 'Bundle' + b); await mkdir(dir, {recursive: true}); await Promise.all(Array.from({length: 100}, (_, i) => writeFile(join(dir, 'file-' + i + '.epub'), 'x'))); }
+        const written = Date.now() - t0;
+        await driver.send('Page.setInterceptFileChooserDialog', {enabled: true}, session);
+        let chooser = null; const off = driver.on(e => { if (e.method === 'Page.fileChooserOpened' && e.sessionId === session) chooser = e.params; });
+        await driver.send('Runtime.evaluate', {expression: 'document.getElementById("hcl-scale-input").click()', userGesture: true}, session);
+        for (let n = 0; n < 100 && !chooser; n++) await pause(50);
+        off(); const s0 = Date.now();
+        await driver.send('DOM.setFileInputFiles', {backendNodeId: chooser.backendNodeId, files: [big]}, session);
+        const selectMs = Date.now() - s0;
+        await driver.send('Page.setInterceptFileChooserDialog', {enabled: false}, session);
+        const i = await phaseRunner('backup-scale-input'); for (const c of i.checks) log(c);
+        const metrics = {...m.metrics, diskFolderFilesWrittenMs: written, folderInputSelectMs: selectMs, ...i.metrics};
+        console.log('SCALE-INPUT ' + JSON.stringify(i.metrics) + ' select ' + selectMs + ' ms');
+        await backupEvidence('scale-chrome.json', metrics);
+      }
       console.log('Installed Chrome backup checks passed.');
     } else if (manager) await managerChecks(async () => {
       const {cssContentSize} = await driver.send('Page.getLayoutMetrics', {}, session);
