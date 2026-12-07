@@ -213,6 +213,33 @@ async function installedDownloadChecks(phase, config) {
       samples.sort((a, b) => a - b);
       checks.push(`8,256 titles, 209 purchases, 16,500 synthetic file records, 12 mounted purchase rows and 32 plan rows. Storage-to-render ${load.toFixed(0)} ms, search/filter median ${samples[10].toFixed(1)} ms and p95 ${samples[18].toFixed(1)} ms, whole-library select ${selectedIn.toFixed(1)} ms, large plan ${plannedIn.toFixed(0)} ms`);
     }
+    // Real browser zoom (tabs.setZoom on this page's own tab), every view: no horizontal scrolling,
+    // the view's actions inside the window, and an accessible name for every control.
+    if (phase === 'manager-zoom') {
+      const tab = await chrome.tabs.getCurrent(), metrics = [];
+      const named = n => (n.getAttribute('aria-label') || n.labels?.[0]?.textContent || n.textContent || n.title || n.getAttribute('aria-labelledby') && document.getElementById(n.getAttribute('aria-labelledby'))?.textContent || '').trim().length > 0;
+      for (const zoom of [1, 1.25, 1.5, 2]) {
+        await chrome.tabs.setZoom(tab.id, zoom);
+        await until('zoom applied', async () => Math.abs(await chrome.tabs.getZoom(tab.id) - zoom) < 0.01, 5000); await sleep(300);
+        for (const view of ['library', 'preferences', 'activity', 'completed', 'backup']) {
+          await globalThis.HumbleDownloadManager.showView(view); await sleep(250);
+          const section = document.querySelector('[data-section="' + view + '"]') ?? document.querySelector('main') ?? document.body;
+          const controls = [...section.querySelectorAll('button, input, select, textarea')].filter(n => n.offsetParent !== null && n.type !== 'hidden');
+          const outside = controls.filter(n => { const r = n.getBoundingClientRect(); return r.right > innerWidth + 1 || r.left < -1; });
+          const unnamed = controls.filter(n => !named(n));
+          const overflow = document.documentElement.scrollWidth - innerWidth;
+          metrics.push({ zoom, view, cssWidth: innerWidth, overflow, controls: controls.length, outside: outside.length, unnamed: unnamed.map(n => n.id || n.className || n.tagName).slice(0, 5) });
+          check(overflow <= 1, `no horizontal scrolling at ${zoom * 100}% in ${view} (${innerWidth} CSS px): overflow ${overflow}`);
+          check(!outside.length, `every visible control of ${view} fits at ${zoom * 100}%: ` + outside.map(n => n.id || n.textContent.slice(0, 30)).join(', '));
+          check(!unnamed.length, `every visible control of ${view} has an accessible name at ${zoom * 100}%: ` + JSON.stringify(unnamed.map(n => n.outerHTML.slice(0, 80))));
+        }
+      }
+      await chrome.tabs.setZoom(tab.id, 1);
+      const live = [...document.querySelectorAll('[role=status],[aria-live],progress,[role=progressbar]')].map(n => n.id || n.getAttribute('role') || n.tagName);
+      check(live.length >= 3, 'progress and status regions are announced: ' + live.join(', '));
+      checks.push('browser zoom 100%, 125%, 150% and 200%: every view without horizontal scrolling, controls inside the window and named; status and progress regions present');
+      return { checks, metrics, live };
+    }
     if (phase === 'manager-narrow') {
       check(!el('dl-preferences').hidden, 'native Enter activates the keyboard-focused navigation control');
       await chrome.storage.local.set({ galacticHamsterAppearance: { mode: 'dark', followGl: false } });

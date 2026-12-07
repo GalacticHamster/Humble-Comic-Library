@@ -126,6 +126,7 @@ try {
         await writeFile(join(out, `manager-${firefox ? 'firefox' : 'chrome'}-${view}.png`), Buffer.from(await capture(), 'base64'));
       }
     }
+    const zoomed = await phaseRunner('manager-zoom'); for (const c of zoomed.checks) log(c); console.log('ZOOM ' + JSON.stringify(zoomed.metrics.filter(m => m.view === 'library' || m.zoom === 2)));
     await narrowKeyboard();
     for (const c of (await phaseRunner('manager-narrow')).checks) log(c);
   }
