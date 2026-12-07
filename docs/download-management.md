@@ -1,7 +1,50 @@
-# Download management (experimental)
+# Download management
 
-Status: experimental. Inactive unless the optional `downloads` permission is granted and
-enabled from `downloads.html`, which is not linked from the existing interface.
+Open **Download Manager** from the extension popup, the library page, or the Humble Library
+sync panel. The **Titles** and **Bundles & Orders** views can also open the manager with a
+verified native title or purchase selected. Historical orders provide context. Only the
+active account's verified Humble Library entitlements can authorize downloads.
+
+1. In **Select content**, search or filter by content type and file availability. Select the
+   current page, all filtered titles, the entire eligible library, or individual purchases,
+   titles and files. Expanding a title shows files Humble has already listed. Use **Check file
+   availability** for selected or new purchases if file information is missing. Keep a
+   signed-in Humble Library tab open for these checks and for new download links.
+2. In **Preferences**, put your preferred book, comic and audiobook formats first, or select
+   all formats. Individual file choices can override a title's default selection. Choose
+   a folder layout, root, date style, filename style and optional supplements. The path
+   preview uses your selected purchase when files are available. Otherwise it shows an
+   example. The root is relative to the browser's download directory, which the browser
+   controls. Saved purchase folders retain their names for the same organization policy.
+3. Choose **Review download plan** to see the exact files, intended destinations, known
+   bytes, unknown sizes, duplicates to skip and items needing a check. Review the updated
+   plan if file information or account selection changes. Plans with more than 25 files or
+   more than 5 GiB of known size require an additional confirmation.
+4. **Allow downloads** grants the browser's optional permission and enables transfers.
+   Browsing saved inventory and preferences remains available without permission. Allowing
+   permission does not by itself queue files. Removing permission holds pending work.
+   Native transfers may continue in the browser while the extension cannot monitor them.
+
+**Activity** shows groups and individual transfers, with progress and approximate speed
+or time remaining where the browser reports enough information. Pause all applies to
+active transfers and stops new ones. Resume all keeps held groups held. To continue held
+work, review and release the specific group. Use the browser's Downloads UI to review an
+uncertain transfer before confirming it or authorizing another copy. The manager can be
+closed while the background and browser continue already authorized work.
+
+**History** shows previously completed download records for the active account. Search by
+purchase, title or filename, or filter by media, format, completion date, confirmation
+source and filename differences. The browser may change a suggested filename, including
+its extension. The manager shows both names, and can ask the browser about file presence
+or open its folder when the download can still be correlated. Completion, presence and
+size comparison are separate signals. The extension does not read the file to verify its
+contents or checksums, and leaves any file rename to you.
+
+Download records and saved ownership are separate. Switching or clearing the library does
+not clear completion history. The engine rechecks the active account and current entitlement
+before requesting each new link. Whole download-history backup, restore and filesystem
+reconciliation are outside this interface. Signed links are used only to start native
+transfers and are excluded from the extension's persistent records and compatibility report.
 
 The feature downloads DRM-free files from purchases already present in the synchronized Humble
 Library through the browser's own download manager. The validated chain is:
@@ -27,7 +70,7 @@ undocumented and may change.
 ## 2. Architecture
 
 ```
-downloads.html / downloads.js        experimental manager page (extension page)
+downloads.html / downloads.js        Download Manager (extension page)
         │  HCL_DL messages (own pages only)
 download-background.js               wiring: database, migration, engine, discovery, policies, folders
         │                                  │
