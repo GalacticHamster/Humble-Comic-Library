@@ -37,14 +37,38 @@ purchase, title or filename, or filter by media, format, completion date, confir
 source and filename differences. The browser may change a suggested filename, including
 its extension. The manager shows both names, and can ask the browser about file presence
 or open its folder when the download can still be correlated. Completion, presence and
-size comparison are separate signals. The extension does not read the file to verify its
-contents or checksums, and leaves any file rename to you.
+size comparison are separate signals. A download alone is not checked against Humble's
+checksums; the **Backup** view can check files in a folder you choose. Any file rename is left
+to you.
+
+**Backup** checks a backup you already have and keeps your backup up to date:
+
+1. Choose a backup location: the browser's download folder, or a named folder such as an
+   external drive. Choose the folder to check: the whole backup, the Humble Library folder, one
+   category or one purchase folder. Only that folder is read, on this computer, and nothing in
+   it is changed, moved, renamed or deleted.
+2. Choose how thoroughly to check. **Quick** finds files and compares sizes. **Confirm
+   uncertain matches** reads only files whose identity is uncertain. **Full** compares every
+   file with Humble's published checksums and can take hours for a large backup. Unchanged files
+   reuse an earlier checksum result unless you ask for a full check that ignores earlier checks.
+3. Review the results before saving them: files found, confirmed by checksum, missing,
+   different, or uncertain. Choose the right file where several could match. Incomplete
+   downloads such as `.part` files never count.
+4. The summary shows how much of your library the checked location holds. **Review backup
+   plan** then downloads only what you choose: new files, files missing from the checked
+   folder, files Humble changed since your copy (saved beside the old one), or files that did
+   not finish before. Downloads go to the browser's download directory, which may differ from
+   the folder you checked.
+
+**Export download history** saves your downloads and checks as a file, without download links,
+sign-in details or browser paths. **Import download history** on another browser or computer
+records it as history from elsewhere. It never proves the files are on that computer: check a
+folder to confirm them.
 
 Download records and saved ownership are separate. Switching or clearing the library does
 not clear completion history. The engine rechecks the active account and current entitlement
-before requesting each new link. Whole download-history backup, restore and filesystem
-reconciliation are outside this interface. Signed links are used only to start native
-transfers and are excluded from the extension's persistent records and compatibility report.
+before requesting each new link. Signed links are used only to start native transfers and are
+excluded from the extension's persistent records, history files and compatibility report.
 
 The feature downloads DRM-free files from purchases already present in the synchronized Humble
 Library through the browser's own download manager. The validated chain is:
@@ -91,7 +115,8 @@ provider tab. Each extension owns its queue and concurrency limit.
 ### Record storage
 
 The background owns one IndexedDB database per provider. The Humble database is
-`hcl-downloads-humble`, schema version 1.
+`hcl-downloads-humble`, schema version 2. Version 2 added the backup stores; a version 1
+database upgrades in place with its records kept.
 
 | Store | Primary key | Purpose |
 |---|---|---|
@@ -103,7 +128,11 @@ The background owns one IndexedDB database per provider. The Humble database is
 | `sessions` | `id` | Confirmed plans and holds |
 | `policies` | `[accountId, name]` | Saved format and organization settings |
 | `folders` | `[accountId, policyKey, purchaseId]` | Stable assignments with unique normalized folder keys within a policy |
-| `control` | `key` | Recovery controls, migration state and remembered signing action |
+| `control` | `key` | Recovery controls, migration state, remembered signing action and this installation's history source ID |
+| `locations` | `id` | Backup locations: the browser download folder and labelled folders (a label and the selected folder's own name, never an absolute path) |
+| `verifications` | `[accountId, locationId, fileKey]` | What a check of one location found for one file: state, how it matched, relative path, size and checksum results, method, provider version, time |
+| `imports` | `[accountId, fileKey, sourceId]` | History imported from another installation, per source, apart from this browser's own history |
+| `checks` | `id` | Completed checks of a location: scope, level, completeness and counts |
 
 Related writes share one transaction. Transactions await only their own requests.
 The memory backend implements the same ordered index, uniqueness and atomicity contract.
@@ -313,14 +342,203 @@ at once each apply their own concurrency limit.
 | Background wake on download event | Yes, after the worker stops (tested with `ServiceWorker.stopAllWorkers`) | Yes; also tested after extension reload |
 | Permission removed and granted again | Same namespace | Namespace object replaced and listeners dropped. Listeners are attached once per namespace object, and pumps sweep running transfers. |
 | Headless test grant | Needs a test package that moves `downloads` into required permissions | `extensions.webextOptionalPermissionPrompts=false`; the page button is clicked |
-| File contents or checksums | Not readable | Not readable |
-| File existence | `exists` field (best effort) | `exists` field (best effort) |
+| File contents of downloads | Not readable | Not readable |
+| File existence | `exists` field, cached: still `true` 5 s after the file was deleted or moved; no refresh API | Same |
+| Download history after a full browser restart | Kept, IDs unchanged | Not listed in the measured configuration |
+| Directory picker (`showDirectoryPicker`) in extension pages | Yes, with a user gesture; handles can be kept in IndexedDB | No |
+| Folder input (`webkitdirectory`) in extension pages | Yes: relative paths, sizes, times, streaming | Yes |
+| Hashing in a worker from an extension page | Yes | Yes |
+| Web Crypto MD5 / SHA-1 | No / one-shot only | No / one-shot only |
 | Saved extension when the server names another one (`Content-Disposition`, final URL) | The server's extension replaces the requested one, even with an `onDeterminingFilename` suggestion; content type alone does not rename | The requested name is kept |
 | Duplicate name from `uniquify` | `name (1).ext` | `name(1).ext` |
 | Live provider validation | Ebook, comic and audiobook samples | Not done |
 
 
-## 5. Security and privacy
+## 5. Backup maintenance
+
+Modules, all provider-neutral except the Humble wiring in `download-background.js`:
+
+| Module | Role |
+|---|---|
+| `download-backup.js` | Local file index, matching, scope, checksum results, reuse rules, summaries |
+| `download-backup-access.js` | Read-only folder adapters (folder input; directory handle) and a hashing worker pool |
+| `download-verify-worker.js` | Streams one file in 4 MiB slices through MD5 or SHA-1 |
+| `download-hash.js` | Incremental MD5 (RFC 1321) and SHA-1 (FIPS 180-4) |
+| `download-history.js` | Portable history export, validation, account association and merge planning |
+| `downloads-backup.js` | The Backup view |
+
+### Folder access
+
+| | Chrome | Firefox |
+|---|---|---|
+| Folder input (`webkitdirectory`) | Supported; a new selection after each reload | Supported; a new selection after each reload |
+| Directory picker | Supported; the handle is kept in this browser and may need a renewed permission | Unsupported |
+| Recursive listing | Folder input or handle | Folder input |
+| Streaming checksums | Worker | Worker |
+| Picker from the background | No | No |
+| Origin-private file system | Not used: it cannot reach an existing backup | Not used |
+
+Chrome uses the picker when available and falls back to the folder input. Both adapters give
+paths relative to the selected folder, with the folder's own name first; browsers do not expose
+an absolute path and none is stored. Directory handles stay in a page-owned database and are
+never exported. Neither adapter writes, renames, moves or deletes. Folders named `_sync_state`,
+`.git`, `$RECYCLE.BIN` and similar are skipped without being read.
+
+### Backup locations
+
+A location is the browser download folder or a labelled folder. Verification results are kept
+per account and location, so a check of one drive never counts for another. Removing a location
+removes its results, never files.
+
+### Evidence
+
+| Evidence | Where | Meaning |
+|---|---|---|
+| Browser-reported completion | `history` | This browser finished an extension download |
+| Browser-reported presence | asked on demand | The browser's cached estimate; not inspection |
+| Imported completion | `imports` | Another installation reported it; never presence here |
+| Located | `verifications` | Found in a checked folder, with how it matched |
+| Size matched | `verifications.size` | Equal to the provider size; not integrity |
+| Checksum verified | `verifications.checksum` | The provider's MD5 or SHA-1 matches; algorithm recorded |
+| Mismatch | `verifications` | Found, but the size or checksum differs |
+| Missing | `verifications` | Absent from a completed check whose scope included it |
+| Unknown | no record | Outside the checked scope, or not checked |
+| Provider changed | computed | Current provider facts differ from the recorded version |
+
+Each record carries its time and whether a checksum was computed fresh or reused. Earlier
+results describe the folder when it was checked.
+
+### Matching
+
+Lookups are by file name and name stem; nothing compares every local file with every provider
+file. For one provider file and one local file, in decreasing strength:
+
+1. **Expected path**: the local path ends with the file's expected purchase folder and name under
+   the saved organization, any preset (including the reference-compatible one), or a path this
+   browser recorded; and the size agrees or is unknown. A name the browser recorded counts the
+   same.
+2. **Changed extension in the expected folder**, same size: possibly renamed by a browser. It
+   counts only after a checksum match.
+3. **Name and size elsewhere**, unique among provider files and local files: probable. It counts
+   only after a checksum match or a person's choice.
+
+A name alone, a size alone or a similar title never identifies a file. A file of another format
+with the same stem is another file. A name and size shared by several provider files is
+ambiguous; the review lists the candidates, and a person can choose one. Identical published
+contents at another purchase's path are reported as equivalent contents, not as this purchase's
+copy. `.part`, `.crdownload` and similar files never count; an empty file is a mismatch.
+
+The selected folder's place in the library is inferred from aligned paths (at least 90% must
+agree). A file is missing only when the listing completed and the file's expected path lies in
+that place. Selecting one category or purchase folder never makes other files missing; an
+incomplete listing makes nothing missing.
+
+### Checksums
+
+Levels: quick (sizes only), uncertain matches only, full, and full ignoring earlier results.
+Files are hashed in a worker pool (two workers) in 4 MiB slices with progress and cancellation.
+A cancelled, short or failed read, or a file whose size or modification time changed, never
+receives a checksum result. An earlier match is reused only for the same location, path, size,
+modification time (within 2 s) and provider checksum, and is labelled as reused. Completed
+checksums of an interrupted check are kept in the page's database so the next check continues.
+
+MD5 and SHA-1 are used only to compare local files with the provider's published checksums.
+
+### Incremental plans
+
+Each preferred file is in one category:
+
+| Category | Meaning | Selected by |
+|---|---|---|
+| `satisfied` | In the checked location, or recorded here when no location is used | — |
+| `satisfied-imported` | Recorded in imported history, when the person trusts it | — |
+| `missing` | Downloaded before (here or elsewhere) and absent from the checked folder, or present but different | Repair |
+| `changed` | Humble's contents differ from the recorded version | Updates |
+| `needs-verification` | Recorded as downloaded (here, or in imported history that is not trusted), but not confirmed in the location | — |
+| `uncertain` | Ambiguous or unconfirmed match in the checked folder | — |
+| `new-purchase` | Purchased after the last backup activity (verified purchase date) | New |
+| `newly-listed` | First listed after the last backup activity | New |
+| `not-recorded` | No completion recorded; no date makes it new | New |
+| `failed-before` | The last transfer failed or needs review | Retry |
+| `queued` | Already queued | — |
+
+The last backup activity is the newest recorded completion or the location's last check. A
+missing date never becomes "new". A changed file is downloaded as a new copy beside the old one;
+a repair is a new copy of the missing file. Incremental options are part of the plan's review
+stamp, so a plan reviewed for one selection cannot start another.
+
+Provider changes: the same kind of checksum differing, or a different size, is a content change.
+A checksum newly published for the same size, a new file name with the same contents, a new
+signed link or a purchase title change are not.
+
+### Portable history
+
+Format `library-download-history`, version 1: provider, export time, generator, a random source
+ID per installation, a SHA-256 digest of the provider account scope (no account identifiers),
+organization, location labels, and per file its identity, titles, format, expected name, size,
+checksums, intended path, browser-assigned name, completion evidence and verifications. Never
+exported: signed links, cookies, credentials, keys, browser download IDs, attempt IDs, directory
+handles, absolute paths, provider references or raw provider responses.
+
+Import validation: at most 32 MiB and 200,000 records; the format, version (newer versions are
+refused), provider, account digest and source are checked; each record is rebuilt field by field
+(unknown fields are dropped); unsafe paths and names, invalid sizes, checksums, evidence and
+states reject that record. Duplicates are merged; differing duplicates are reported as conflicts.
+
+Merge: imports are stored per source in one transaction, apart from local history. Re-importing
+the same file changes nothing; an older export from the same source never replaces a newer one.
+A record whose checksum or size differs from Humble's current file is kept as a conflict and never
+used. A record for a file not in the verified file information has no effect until it is.
+
+Account association: automatic when the digest matches. Otherwise it is offered only when this
+account's verified files corroborate the history (at least half of its records, and at least 10
+or all, match by checksum or size), and needs the person's confirmation. Imported history never
+authorizes a download, starts or releases work, resets limits, or adopts a browser download.
+
+### Reference backup tool compatibility
+
+The reference tool writes `<destination>/Audio Books|Books/Comics|Books/Books/<YYMMDD_Slug>/<file>`
+and keeps `<destination>/_sync_state/` with `download_log.jsonl` (time, Order History purchase key,
+title, absolute path, status) and `verified_files.json` (absolute path, size and MD5, for files
+whose provider size was out of date). These carry no provider file identity and use absolute
+paths, so they are not imported; the folder itself is recognized. The selected folder may have any
+name, and the `reference-compatible` layout is among the expected paths.
+
+### Destination
+
+Downloads go to the browser's download directory; checking a folder does not change that. After a
+check, up to 200 found paths are compared with this browser's recent completed extension
+downloads. If one ends with a found path, the folder contains browser downloads; otherwise the
+relation is not established and the view warns that repairs may land elsewhere. The browser
+setting is never read or changed.
+
+### Performance (synthetic, installed browsers)
+
+| | Chrome 158 | Firefox 161 |
+|---|---|---|
+| MD5 of a 256 MiB file in a worker | 182 MiB/s | 68 MiB/s |
+| Cancelling a running checksum | 17 ms | 109 ms |
+| Page timer lag while hashing (16 ms timer) | max 18 ms | max 18 ms |
+| 16,500 files: expected paths / match ~19,000 entries / save results | 3.8 s / 0.34 s / 6.1 s | 7.0 s / 0.17 s / 5.3 s |
+| Whole-library incremental plan | 7.4 s | 13.2 s |
+| History export / import of 16,500 records | 0.6 s / 13.7 s | 1.1 s / 13.7 s |
+| Listing a 20,000-file folder (folder input) | 5.7 s browser + 2.9 s | not measured (dialog not automatable) |
+
+Exact figures vary by device and disk; projected time for a full checksum of a large backup is the
+backup size divided by the measured throughput and the disk's read speed, whichever is lower.
+
+### Limits
+
+- Browser-reported presence is a cached estimate.
+- Firefox has no directory picker; each check needs a new folder selection.
+- A kept Chrome handle may need a renewed permission after a restart.
+- Symbolic links and junctions: in the measured Chrome and Firefox listings, a junction inside
+  the selected folder pointing outside it was not followed. Browsers do not report whether an
+  entry is a link.
+- Checksums depend on the provider publishing them; files without a checksum can only match by
+  size.
+
+## 6. Security and privacy
 
 - No cookie access, host permissions, passwords or tokens. Provider requests use the signed-in
   tab's same-origin session.
@@ -349,7 +567,8 @@ at once each apply their own concurrency limit.
 
 Residual risks:
 
-- Completion is reported by the browser, without checksum verification.
+- A download's completion is reported by the browser. Checksums are compared only when a
+  person checks a folder.
 - Exactly-once transfer is not possible with browser download APIs. Each selected file is
   transferred at most three times per decision.
 - A user with shell access to the profile can read download metadata (titles and relative provider
