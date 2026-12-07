@@ -18,7 +18,9 @@
   'use strict';
 
   // ---------------------------------------------------------------- schema
-  const VERSION = 1;
+  // Version 2 adds backup locations, location-scoped verification, imported history and
+  // verification sessions; existing stores are unchanged.
+  const VERSION = 2;
   const SCHEMA = Object.freeze({
     // Provider file metadata, one record per file.
     files: { keyPath: ['accountId', 'fileKey'], indexes: { purchase: { keyPath: ['accountId', 'purchaseId'] } } },
@@ -42,7 +44,15 @@
     // Stable folder assignments: once a purchase has a folder under a naming policy, it keeps it.
     folders: { keyPath: ['accountId', 'policyKey', 'purchaseId'], indexes: { folder: { keyPath: ['accountId', 'policyKey', 'folderKey'], unique: true } } },
     // Queue and scheduler control, discovery control, circuit breaker and migration state.
-    control: { keyPath: 'key' }
+    control: { keyPath: 'key' },
+    // Backup locations: the browser's download folder, and folders a person selected to check.
+    locations: { keyPath: 'id' },
+    // What a check of one location found for one file: location-scoped, with its time and method.
+    verifications: { keyPath: ['accountId', 'locationId', 'fileKey'], indexes: { file: { keyPath: ['accountId', 'fileKey'] }, path: { keyPath: ['accountId', 'locationId', 'relativePath'] } } },
+    // History imported from another installation, per source: never this browser's own completion.
+    imports: { keyPath: ['accountId', 'fileKey', 'sourceId'], indexes: { source: { keyPath: ['accountId', 'sourceId'] } } },
+    // Verification sessions: scope, progress and completeness of one check of one location.
+    checks: { keyPath: 'id', indexes: { location: { keyPath: ['accountId', 'locationId', 'startedAt'] } } }
   });
 
   // ---------------------------------------------------------------- keys
