@@ -273,3 +273,32 @@ test('negative control: without the latest completion in the review stamp, a fin
   assert.equal(source.split(from).length, 2);
   assert.equal(await replayAfterCompletion(await background({sources: {'download-background.js': source.replace(from, 'e.newCopy ?? null];')}})), 1);
 });
+
+// Large selections read each store once instead of once per file: the same scenario through both
+// paths (the bulk path forced by lowering its threshold in a copy) gives the same plans and summaries.
+test('bulk evidence reads give the same plans and summaries as per-file reads', async () => {
+  const outcome = async sources => {
+    const b = await background({sources}), [a, c, d] = b.files, loc = (await b.request('backup-location-save', {label: 'Primary Backup', rootName: 'B'})).id;
+    await b.request('backup-apply', {locationId: loc, results: [{fileKey: a.fileKey, state: 'located', relativePath: 'B/x/' + a.fileName, size: 'match'}, {fileKey: c.fileKey, state: 'missing'}], expectedAccount: ACCOUNT});
+    await b.db.tx(['history', 'queue', 'imports'], 'readwrite', async t => {
+      await t.put('history', {accountId: ACCOUNT, fileKey: c.fileKey, purchaseId: c.purchaseId, intendedPath: 'x/' + c.fileName, intendedName: c.fileName, actualName: c.fileName, completedAt: '2026-11-02T00:00:00.000Z', evidence: 'browser-reported-complete'});
+      await t.put('queue', {id: 'q-failed', accountId: ACCOUNT, fileKey: d.fileKey, state: 'failed', seq: 1, sessionId: 's', file: d, downloadId: null});
+      await t.put('imports', {accountId: ACCOUNT, fileKey: d.fileKey, sourceId: 'src-1', association: 'same-account', conflict: null, record: {fileKey: d.fileKey, completion: {evidence: 'browser-reported-complete', completedAt: '2026-01-01T00:00:00.000Z'}}});
+      await t.put('imports', {accountId: ACCOUNT, fileKey: a.fileKey, sourceId: 'src-2', association: 'other-account', conflict: null, record: {fileKey: a.fileKey}});
+    });
+    const out = [];
+    for (const incremental of [{include: ['new', 'repair', 'retry']}, {locationId: loc, include: ['new', 'repair', 'retry'], trustImported: true}]) {
+      const plan = await b.request('plan', {purchaseIds: IDS, policy: {}, incremental, expectedAccount: ACCOUNT});
+      out.push(plan.entries.map(e => [e.fileName, e.status, e.include, e.selectable]));
+    }
+    out.push((await b.request('backup-summary', {locationId: loc, trustImported: true, expectedAccount: ACCOUNT})).categories);
+    out.push([...(await b.engine.historyFor(ACCOUNT, b.files.map(x => x.fileKey))).keys()], [...await b.engine.openFor(ACCOUNT, b.files.map(x => x.fileKey))]);
+    return JSON.stringify(out);
+  };
+  const read = name => fs.readFileSync(new URL('../' + name, import.meta.url), 'utf8');
+  const core = read('download-core.js'), bg = read('download-background.js');
+  assert.equal(core.split('const MANY = 200;').length, 2); assert.equal(bg.split('const bulk = keys.length > 200,').length, 2);
+  const perFile = await outcome({}), bulk = await outcome({'download-core.js': core.replace('const MANY = 200;', 'const MANY = 0;'), 'download-background.js': bg.replace('const bulk = keys.length > 200,', 'const bulk = keys.length > 0,')});
+  assert.equal(bulk, perFile);
+  assert(['satisfied', 'missing', 'needs-verification', 'not-recorded'].every(c => perFile.includes(c)), perFile);
+});

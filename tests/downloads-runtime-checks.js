@@ -739,7 +739,8 @@ async function installedDownloadChecks(phase, config) {
   if (phase === 'backup-scale') {
     const ms = () => performance.now(), out = {}, account = ACCOUNT;
     const { libraryEntitlements } = await chrome.storage.local.get('libraryEntitlements');
-    const rows = Array.from({ length: 8250 }, (_, i) => obs('scale-item-' + i, 'Synthetic Title ' + i, 'scale-group-' + Math.floor(i / 40), 'Humble Book Bundle: Synthetic Purchase ' + Math.floor(i / 40), ['epub']));
+    // Titles with an EPUB and a PDF each: 8,250 titles are 16,500 files (--scale-files sets the count).
+    const rows = Array.from({ length: Math.ceil((config.scaleFiles ?? 16500) / 2) }, (_, i) => obs('scale-item-' + i, 'Synthetic Title ' + i, 'scale-group-' + Math.floor(i / 40), 'Humble Book Bundle: Synthetic Purchase ' + Math.floor(i / 40), ['epub']));
     libraryEntitlements.scopes[0].observations.push(...rows);
     await chrome.storage.local.set({ libraryEntitlements });
     const md5 = n => n.toString(16).padStart(32, '0');
@@ -760,7 +761,7 @@ async function installedDownloadChecks(phase, config) {
         await tr.put('purchases', { accountId: account, purchaseId: parent.parentId, purchaseTitle: parent.parentTitle, status: 'complete', order: i, observedAt, items });
       }
     });
-    out.seed16500FilesMs = Math.round(ms() - t); await db.close();
+    out.seedFiles = rows.length * 2; out.seedMs = Math.round(ms() - t); await db.close();
     // Expected paths for the whole library, as a check requests them.
     const location = await request('backup-location-save', { label: 'Scale drive', rootName: 'Scale' });
     t = ms(); const expected = [];
@@ -776,13 +777,19 @@ async function installedDownloadChecks(phase, config) {
     out.heapGrowthMiB = heap0 === null ? null : +((performance.memory.usedJSHeapSize - heap0) / 1048576).toFixed(1);
     const states = {}; for (const r of result.results.values()) states[r.state] = (states[r.state] ?? 0) + 1; out.states = states;
     out.mismatchSample = [...result.results.values()].filter(r => r.state === 'mismatch').slice(0, 3).map(r => ({ fileName: r.file.fileName, expectedSize: r.file.expectedSize, paths: r.file.paths.map(p => p.layout + ':' + p.path), local: r.chosen?.entry.path, localSize: r.chosen?.entry.size }));
-    check(states.located > 13000 && result.scope?.prefix === '', 'large backup matched: ' + JSON.stringify([states, result.scope]));
+    check(states.located > rows.length * 2 * 0.8 && result.scope?.prefix === '', 'large backup matched: ' + JSON.stringify([states, result.scope]));
     const results = [...result.results.values()].filter(r => r.state !== 'unknown').map(r => ({ fileKey: r.file.fileKey, state: r.state, reason: r.reason, relativePath: r.chosen?.entry.path ?? null, localSize: r.chosen?.entry.size ?? null, localModified: 1, size: r.chosen?.size ?? 'unknown', method: 'fresh' }));
     t = ms(); for (let i = 0; i < results.length; i += 5000) await request('backup-apply', { locationId: location.id, results: results.slice(i, i + 5000), expectedAccount: account, check: i + 5000 >= results.length ? { id: 'scale-check', complete: true, scope: 'whole library', level: 'quick', counts: states } : null });
     out.applyResults = results.length; out.applyMs = Math.round(ms() - t);
     t = ms(); const summary = await request('backup-summary', { locationId: location.id, expectedAccount: account }); out.summaryMs = Math.round(ms() - t); out.summaryCategories = summary.categories;
     const ids = (await request('inventory')).purchases.map(p => p.purchaseId);
     t = ms(); const plan = await request('plan', { purchaseIds: ids, policy: {}, incremental: { locationId: location.id, include: ['new', 'repair'] }, expectedAccount: account }); out.incrementalPlanFiles = plan.entries.length; out.incrementalPlanMs = Math.round(ms() - t);
+    // An ordinary (not incremental) plan of the same purchases: the difference is evidence categorization.
+    t = ms(); const ordinary = await request('plan', { purchaseIds: ids, policy: {}, expectedAccount: account }); out.ordinaryPlanFiles = ordinary.entries.length; out.ordinaryPlanMs = Math.round(ms() - t);
+    t = ms(); const summaryOnly = await request('backup-summary', { locationId: location.id, expectedAccount: account }); out.summaryAgainMs = Math.round(ms() - t);
+    // Switching to another saved account and back, with the views' first requests.
+    t = ms(); await chrome.storage.local.set({ humbleAccountId: OTHER }); await request('state', { summaryOnly: true }); await request('inventory');
+    await chrome.storage.local.set({ humbleAccountId: ACCOUNT }); await request('state', { summaryOnly: true }); await request('inventory'); out.accountSwitchMs = Math.round(ms() - t);
     t = ms(); const exported = await request('history-export', { expectedAccount: account }); out.exportRecords = exported.records; out.exportMs = Math.round(ms() - t);
     const text = JSON.stringify(exported.manifest); out.exportMiB = +(text.length / 1048576).toFixed(1);
     const other = JSON.stringify({ ...exported.manifest, source: { id: '77777777-0000-4000-8000-000000000000' } });
@@ -803,7 +810,7 @@ async function installedDownloadChecks(phase, config) {
     check(listing.entries.length === 2000 && listing.complete, 'handle listing complete');
     // A plain folder input for timing a large selection (the Backup view's own input starts a check).
     if (!document.getElementById('hcl-scale-input')) document.body.append(Object.assign(document.createElement('input'), { id: 'hcl-scale-input', type: 'file', webkitdirectory: true, hidden: true }));
-    return { checks: ['library-scale backup measurements (16,500 files) completed'], metrics: out };
+    return { checks: [`library-scale backup measurements (${rows.length * 2} files) completed`], metrics: out };
   }
   if (phase === 'backup-scale-input') {
     const w0 = performance.now(), input = document.getElementById('hcl-scale-input');

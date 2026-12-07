@@ -77,7 +77,7 @@ const temporary = await mkdtemp(join(tmpdir(), 'hcl-downloads-test-')), profile 
 await mkdir(profile); await mkdir(stage); await mkdir(downloads); await mkdir(extension);
 let child, driver;
 const checksSource = await readFile(join(root, 'tests/downloads-runtime-checks.js'), 'utf8');
-const config = {port, slowSize: SLOW, firefox};
+const scaleArg = process.argv.indexOf('--scale-files'), config = {port, slowSize: SLOW, firefox, scaleFiles: scaleArg > 0 ? Number(process.argv[scaleArg + 1]) : 16500};
 // A synthetic backup in the reference backup tool's layout, inside this run's disposable folder.
 const backupDir = join(temporary, 'HumbleBundles_New');
 if (backup) {
@@ -185,7 +185,7 @@ try {
       const t = await phaseRunner('backup-throughput'); for (const c of t.checks) log(c);
       console.log('METRICS ' + JSON.stringify(t.metrics)); await backupEvidence('checksum-firefox.json', t.metrics);
       log('a file changing on disk during reading cannot be produced for an in-page selection in Firefox; covered in Chrome');
-      if (scale) { const m = await phaseRunner('backup-scale'); for (const c of m.checks) log(c); console.log('SCALE ' + JSON.stringify(m.metrics)); await backupEvidence('scale-firefox.json', m.metrics); }
+      if (scale) { const m = await phaseRunner('backup-scale'); for (const c of m.checks) log(c); console.log('SCALE ' + JSON.stringify(m.metrics)); await backupEvidence('scale-firefox.json', m.metrics); const r0 = Date.now(); await open(); console.log('RELOAD ' + JSON.stringify({managerReloadMs: Date.now() - r0})); }
       console.log('Installed Firefox backup checks passed.');
     } else if (manager) await managerChecks(async () => {
       const r = await driver.send('WebDriver:TakeScreenshot', {full: true}); return r.value ?? r;
@@ -264,7 +264,7 @@ try {
         await driver.send('DOM.setFileInputFiles', {backendNodeId: chooser.backendNodeId, files: [big]}, session);
         const selectMs = Date.now() - s0;
         await driver.send('Page.setInterceptFileChooserDialog', {enabled: false}, session);
-        const i = await phaseRunner('backup-scale-input'); for (const c of i.checks) log(c);
+        const i = await phaseRunner('backup-scale-input'); for (const c of i.checks) log(c); { await driver.send('Page.enable', {}, session); const r0 = Date.now(); await driver.send('Page.reload', {}, session); await ready(); console.log('RELOAD ' + JSON.stringify({managerReloadMs: Date.now() - r0})); }
         const metrics = {...m.metrics, diskFolderFilesWrittenMs: written, folderInputSelectMs: selectMs, ...i.metrics};
         console.log('SCALE-INPUT ' + JSON.stringify(i.metrics) + ' select ' + selectMs + ' ms');
         await backupEvidence('scale-chrome.json', metrics);

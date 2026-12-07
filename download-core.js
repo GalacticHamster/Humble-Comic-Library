@@ -850,12 +850,24 @@
     async function history(accountId, { limit = 500 } = {}) {
       return db.tx(['history'], 'readonly', t => t.query('history', { index: 'completed', prefix: [accountId], reverse: true, limit }));
     }
+    // For many files, one scan of the account's records replaces a lookup per file.
+    const MANY = 200;
     async function historyFor(accountId, fileKeys) {
-      return db.tx(['history'], 'readonly', async t => { const out = new Map(); for (const k of fileKeys) { const r = await t.get('history', [accountId, k]); if (r) out.set(k, r); } return out; });
+      return db.tx(['history'], 'readonly', async t => {
+        const out = new Map();
+        if (fileKeys.length > MANY) { const want = new Set(fileKeys); for (const r of await t.query('history', { prefix: [accountId] })) if (want.has(r.fileKey)) out.set(r.fileKey, r); return out; }
+        for (const k of fileKeys) { const r = await t.get('history', [accountId, k]); if (r) out.set(k, r); }
+        return out;
+      });
     }
     // File keys among fileKeys that have an open queue entry for the account.
     async function openFor(accountId, fileKeys) {
-      return db.tx(['queue'], 'readonly', async t => { const out = new Set(); for (const k of fileKeys) if ((await t.query('queue', { index: 'file', prefix: [accountId, k] })).some(it => !TERMINAL.has(it.state))) out.add(k); return out; });
+      return db.tx(['queue'], 'readonly', async t => {
+        const out = new Set();
+        if (fileKeys.length > MANY) { const want = new Set(fileKeys); for (const it of await t.query('queue', { index: 'file', prefix: [accountId] })) if (want.has(it.fileKey) && !TERMINAL.has(it.state)) out.add(it.fileKey); return out; }
+        for (const k of fileKeys) if ((await t.query('queue', { index: 'file', prefix: [accountId, k] })).some(it => !TERMINAL.has(it.state))) out.add(k);
+        return out;
+      });
     }
     async function attempts(itemId) { return db.tx(['attempts'], 'readonly', t => t.query('attempts', { index: 'item', prefix: [itemId] })); }
     // Asks the browser whether completed files are still where it saved them. The answer is the

@@ -176,12 +176,18 @@
     const [history, open] = await Promise.all([engine.historyFor(inv.accountId, keys), engine.openFor(inv.accountId, keys)]);
     const { imports, verifications, failed, lastCheck } = await db.tx(['imports', 'verifications', 'queue', 'checks'], 'readonly', async t => {
       const imports = new Map(), verifications = new Map(), failed = new Set();
+      // Per file: imported records (only of this same account, see LibraryDownloadHistory.association),
+      // the location's result and queue entries. For many files, one scan per store replaces a
+      // lookup per file; the records and their order are the same.
+      const bulk = keys.length > 200, want = new Set(keys), group = rows => { const m = new Map(); for (const r of rows) if (want.has(r.fileKey)) { if (!m.has(r.fileKey)) m.set(r.fileKey, []); m.get(r.fileKey).push(r); } return m; };
+      const allImports = bulk ? group(await t.query('imports', { prefix: [inv.accountId] })) : null;
+      const allVerifications = bulk && locationId ? group(await t.query('verifications', { prefix: [inv.accountId, locationId] })) : null;
+      const allQueue = bulk ? group(await t.query('queue', { index: 'file', prefix: [inv.accountId] })) : null;
       for (const k of keys) {
-        // Only history of this same account counts (see LibraryDownloadHistory.association).
-        const all = (await t.query('imports', { prefix: [inv.accountId, k] })).filter(i => i.association === 'same-account');
+        const all = (bulk ? allImports.get(k) ?? [] : await t.query('imports', { prefix: [inv.accountId, k] })).filter(i => i.association === 'same-account');
         if (all.length) imports.set(k, all.find(i => !i.conflict) ?? all[0]);
-        if (locationId) { const v = await t.get('verifications', [inv.accountId, locationId, k]); if (v) verifications.set(k, v); }
-        const q = await t.query('queue', { index: 'file', prefix: [inv.accountId, k] });
+        if (locationId) { const v = bulk ? allVerifications.get(k)?.[0] : await t.get('verifications', [inv.accountId, locationId, k]); if (v) verifications.set(k, v); }
+        const q = bulk ? [...(allQueue.get(k) ?? [])] : await t.query('queue', { index: 'file', prefix: [inv.accountId, k] });
         if (q.length && ['failed', 'unresolved', 'review'].includes(q.sort((a, b) => b.seq - a.seq)[0].state)) failed.add(k);
       }
       const lastCheck = locationId ? (await t.query('checks', { index: 'location', prefix: [inv.accountId, locationId], reverse: true, limit: 1 }))[0]?.finishedAt ?? null : null;

@@ -552,11 +552,13 @@ setting is never read or changed.
 | MD5 of a 256 MiB file in a worker | 182 MiB/s | 68 MiB/s |
 | Cancelling a running checksum | 17 ms | 109 ms |
 | Page timer lag while hashing (16 ms timer) | max 18 ms | max 18 ms |
-| 16,500 files: expected paths / match ~19,000 entries / save results | 3.8 s / 0.34 s / 6.1 s | 7.0 s / 0.17 s / 5.3 s |
-| Whole-library incremental plan | 7.4 s | 13.2 s |
-| History export / import of 16,500 records | 0.6 s / 13.7 s | 1.1 s / 13.7 s |
+| 50,000 files: expected paths / match ~49,000 entries / save results | 10.3 s / 1.0 s / 20.9 s | 12.1 s / 0.5 s / 17.6 s |
+| 50,000 files: backup summary / incremental plan (25,000 preferred files) | 2.4 s / 3.0 s | 1.5 s / 3.3 s |
+| History export / import of 50,000 records | 1.9 s / 32.6 s | 2.6 s / 40.8 s |
+| Manager reload / account switch with 50,000 files | 0.6 s / 4.0 s | 0.04 s / 2.2 s |
 | Listing a 20,000-file folder (folder input) | 5.7 s browser + 2.9 s | not measured (dialog not automatable) |
 
+Evidence reads for more than 200 files use one scan per store instead of one lookup per file.
 Exact figures vary by device and disk; projected time for a full checksum of a large backup is the
 backup size divided by the measured throughput and the disk's read speed, whichever is lower.
 
