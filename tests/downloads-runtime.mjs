@@ -97,8 +97,10 @@ try {
     child = spawn(binary, ['--headless', '--no-remote', '--profile', profile, '--marionette', '--remote-allow-system-access', 'about:blank'], {windowsHide: true, env: {...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1'}, stdio: ['ignore', 'pipe', 'pipe']}); child.on('error', () => {});
     driver = await firefoxMarionette(mport);
     await driver.send('WebDriver:NewSession', {capabilities: {alwaysMatch: {browserName: 'firefox'}}});
-    const installed = await driver.send('Addon:Install', {path: extension, temporary: true}), id = installed.value ?? installed;
     await driver.send('Marionette:SetContext', {value: 'chrome'});
+    const location = await driver.send('WebDriver:ExecuteScript', {script: 'return Services.prefs.getIntPref("browser.download.folderList") === 2 && Services.prefs.getBoolPref("browser.download.useDownloadDir") && Services.prefs.getStringPref("browser.download.dir");', args: [], newSandbox: true});
+    assert.equal(location.value ?? location, downloads, 'Firefox must use the disposable download directory');
+    const installed = await driver.send('Addon:Install', {path: extension, temporary: true}), id = installed.value ?? installed;
     const page = await driver.send('WebDriver:ExecuteScript', {script: 'return WebExtensionPolicy.getByID(arguments[0]).getURL("downloads.html");', args: [id], newSandbox: true});
     await driver.send('Marionette:SetContext', {value: 'content'});
     const open = async () => { await driver.send('WebDriver:Navigate', {url: page.value ?? page}); for (let n = 0; n < 100; n++) { const r = await driver.send('WebDriver:ExecuteScript', {script: 'return document.readyState==="complete"&&!!globalThis.LibraryDownloads;', args: []}); if ((r.value ?? r) === true) break; await pause(50); } };
@@ -128,6 +130,8 @@ try {
     await writeFile(join(profile, 'Default', 'Preferences'), JSON.stringify({download: {default_directory: downloads, prompt_for_download: false, directory_upgrade: true}, savefile: {default_directory: downloads}}));
     child = spawn(binary, ['--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', `--user-data-dir=${profile}`, '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', 'about:blank'], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe']});
     driver = chromePipe(child);
+    const prefs = JSON.parse(await readFile(join(profile, 'Default', 'Preferences'), 'utf8'));
+    assert.equal(prefs.download.default_directory, downloads, 'Chrome must use the disposable download directory');
     const installed = await driver.send('Extensions.loadUnpacked', {path: extension});
     const target = await driver.send('Target.createTarget', {url: `chrome-extension://${installed.id}/downloads.html`});
     const session = (await driver.send('Target.attachToTarget', {targetId: target.targetId, flatten: true})).sessionId;

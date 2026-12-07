@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import {spawn, execFileSync} from 'node:child_process';
 import {createServer} from 'node:http';
-import {writeFile, mkdtemp, mkdir, rm, readdir, access} from 'node:fs/promises';
+import {readFile, writeFile, mkdtemp, mkdir, rm, readdir, access} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {deflateRawSync} from 'node:zlib';
@@ -127,8 +127,10 @@ try {
     driver = await firefoxMarionette(mport);
     const session = await driver.send('WebDriver:NewSession', {capabilities: {alwaysMatch: {browserName: 'firefox'}}});
     report.browser = 'Firefox ' + ((session.value ?? session).capabilities?.browserVersion ?? '');
-    const installed = await driver.send('Addon:Install', {path: extension, temporary: true}), id = installed.value ?? installed;
     await driver.send('Marionette:SetContext', {value: 'chrome'});
+    const location = await driver.send('WebDriver:ExecuteScript', {script: 'return Services.prefs.getIntPref("browser.download.folderList") === 2 && Services.prefs.getBoolPref("browser.download.useDownloadDir") && Services.prefs.getStringPref("browser.download.dir");', args: [], newSandbox: true});
+    assert.equal(location.value ?? location, downloads, 'Firefox must use the disposable download directory');
+    const installed = await driver.send('Addon:Install', {path: extension, temporary: true}), id = installed.value ?? installed;
     const page = await driver.send('WebDriver:ExecuteScript', {script: 'return WebExtensionPolicy.getByID(arguments[0]).getURL("probe.html");', args: [id], newSandbox: true});
     await driver.send('Marionette:SetContext', {value: 'content'});
     await driver.send('WebDriver:Navigate', {url: page.value ?? page});
@@ -144,7 +146,8 @@ try {
     child.stderr.on('data', () => {});
     driver = chromePipe(child);
     const version = await driver.send('Browser.getVersion'); report.browser = version.product;
-    await driver.send('Browser.setDownloadBehavior', {behavior: 'default', downloadPath: downloads}).catch(() => {});
+    const prefs = JSON.parse(await readFile(join(profile, 'Default', 'Preferences'), 'utf8'));
+    assert.equal(prefs.download.default_directory, downloads, 'Chrome must use the disposable download directory');
     const {id} = await driver.send('Extensions.loadUnpacked', {path: extension});
     const {targetId} = await driver.send('Target.createTarget', {url: `chrome-extension://${id}/probe.html`});
     const session = (await driver.send('Target.attachToTarget', {targetId, flatten: true})).sessionId;
@@ -156,8 +159,12 @@ try {
     }
   }
   // What landed on disk, per mode folder. Every file must be inside the disposable download folder.
-  for (const mode of Object.keys(report.modes)) report.modes[mode].onDisk = await readdir(join(downloads, 'probe', mode)).catch(() => []);
+  for (const [mode, result] of Object.entries(report.modes)) {
+    if (!result.unsupported) assert.equal(result.results?.length, CASES.length, `Incomplete browser probe for ${mode}`);
+    result.onDisk = await readdir(join(downloads, 'probe', mode)).catch(() => []);
+  }
   const saved = Object.values(report.modes).flatMap(r => r.results ?? []).filter(x => x.state === 'complete').length;
+  assert(saved > 0, 'The filename probe must complete synthetic downloads');
   const inside = (await readdir(downloads, {recursive: true, withFileTypes: true})).filter(e => e.isFile()).length;
   assert.equal(inside, saved, 'every probe download landed in the disposable download folder');
 } finally {

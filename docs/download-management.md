@@ -41,6 +41,32 @@ provider-neutral                          download-humble.js (Humble adapter)
 chrome.downloads, IndexedDB (hcl-downloads-humble)
 ```
 
+The engine, record store, migration, path planner and discovery scheduler are provider-neutral.
+The Humble adapter resolves inventory, verifies account scope and acquires links from the
+provider tab. Each extension owns its queue and concurrency limit.
+
+### Record storage
+
+The background owns one IndexedDB database per provider. The Humble database is
+`hcl-downloads-humble`, schema version 1.
+
+| Store | Primary key | Purpose |
+|---|---|---|
+| `files` | `[accountId, fileKey]` | File facts, provider references and purchase lookup |
+| `purchases` | `[accountId, purchaseId]` | Discovery state, item resolutions and freshness |
+| `queue` | `id` | Account, state, session, file and unique browser download ID indexes |
+| `attempts` | `id` | Transfer intent and recovery evidence |
+| `history` | `[accountId, fileKey]` | Completed transfers |
+| `sessions` | `id` | Confirmed plans and holds |
+| `policies` | `[accountId, name]` | Saved format and organization settings |
+| `folders` | `[accountId, policyKey, purchaseId]` | Stable assignments with unique normalized folder keys within a policy |
+| `control` | `key` | Recovery controls, migration state and remembered signing action |
+
+Related writes share one transaction. Transactions await only their own requests.
+The memory backend implements the same ordered index, uniqueness and atomicity contract.
+Purchase, queue and history lookups use bounded or indexed reads; the UI's active account
+determines which plans and records can be used.
+
 ### Metadata and admission
 
 - The adapter reads a purchase's detail page in the Humble tab and checks the principal, the
@@ -58,8 +84,12 @@ chrome.downloads, IndexedDB (hcl-downloads-humble)
   count is kept.
 - An incomplete later reply never removes files verified before: an unresolved item keeps its
   earlier files, marked `staleSince`.
-- Discovery is bounded, paced and resumable per purchase (`download-discovery.js`), and never
-  downloads.
+- Discovery is bounded to 25 purchases per batch with 1.5 seconds between purchases, in addition
+  to the tab's request pacing. One-minute alarms resume work. Discovery supports new, stale
+  (older than 30 days), retry, all, and selected purchases. Account or provider-wide failures
+  pause the job. A per-purchase failure is retried after 1, 5 and 30 minutes. Cancelling restores
+  pending purchases to their prior states. Discovery saves metadata without queuing files or
+  changing ownership or synchronization records.
 
 ### Planning (deterministic)
 
@@ -76,12 +106,23 @@ chrome.downloads, IndexedDB (hcl-downloads-humble)
   unknown) are companions and are kept.
 - When an item has several distinct files in the chosen format, all of them are kept. Items with
   no preferred format keep every format. Identical content (same md5 and size) is kept once.
-- Paths come from the saved organization policy (`download-paths.js`):
-  - five layouts;
-  - date prefixes from the purchase date;
-  - bundle and file naming styles;
-  - a configurable root;
-  - a `reference-compatible` preset.
+- Paths are relative to the browser's download folder. The organization policy offers
+  `type-bundle`, `bundle`, `year-type-bundle`, `type-bundle-title` and `type` layouts.
+  It supports a configurable root, compact, underscore, hyphen and readable bundle styles,
+  and provider or compact file stems. The `hb-default`, `compact-dated` and
+  `reference-compatible` presets set the usual combinations.
+- Dates come from the saved, unambiguously associated Order History transaction date.
+  The literal calendar date is used without a timezone conversion. Supported prefixes are
+  `YYMMDD`, `YYYYMMDD` and `YYYY-MM-DD`. With no date, the prefix can be omitted or
+  zero-filled, and a year folder is `Undated`. First-seen, release and download times
+  do not substitute for the transaction date.
+- The Python `hb_sync.py`-compatible preset uses a `YYMMDD` prefix (or `000000`),
+  folds the title with NFKD to ASCII, strips apostrophes and the recognized Humble bundle
+  prefixes, and joins capitalized words up to 64 characters. It uses `Audio Books` for
+  bundles with at least half audiobooks and `Books/Comics` or `Books/Books` for comics and books.
+  The provider filename is retained within the filename limit. Stable collision suffixes
+  distinguish purchases with equal titles and dates. Readable text is retained when the
+  folded title is empty.
 - A purchase keeps the folder first assigned to it under a policy. A new folder that would match
   another purchase's gets a stable identity-derived suffix.
 - Names are sanitized:
@@ -95,6 +136,8 @@ chrome.downloads, IndexedDB (hcl-downloads-humble)
   never the file name.
 - Name clashes are resolved over all of a purchase's files: a clash moves the file into a title
   folder, and a remaining clash gets a ` [hash6]` suffix.
+- Changing the naming policy leaves files already on disk alone. History is keyed by account
+  and file, so a new organized copy requires the explicit new-copy option.
 - Every entry gets a status: `new`, `completed-before`, `changed-since-download` or
   `already-queued`. Pages send purchase IDs, a policy and chosen `fileKey`s. The background re-plans
   from saved, account-checked metadata. Paths and file facts are never taken from a page.
@@ -157,8 +200,11 @@ At startup, when the permission is granted, and on every pump, the engine reconc
   - nothing at all is re-queued, with the initiation still counted.
 - Running transfers are compared with the browser's state, so a missed event cannot leave an item
   waiting.
-- Download records from the older download store (`dlq:`, `dlh:`, `dlm:`, `dlqMeta:` in `storage.local`)
-  are migrated once, verified before removal; pending work is held for review.
+- Migration copies only the older `dlq:`, `dlh:`, `dlm:` and `dlqMeta:` download keys in
+  `storage.local`. Deterministic record identities let an interrupted migration repeat without
+  overwriting already copied or updated records. Source keys are removed only after every
+  copied record is verified. New work remains disabled until migration succeeds. Pending work
+  is held for review, and already tracked browser transfers retain their identity.
 
 ### Humble adapter boundary
 
@@ -170,6 +216,8 @@ The background never contacts Humble. It asks a registered Humble tab (`HCL_DL_P
   `https://www.humblebundle.com`.
 - Requests are spaced at least 1 s apart. The background waits up to 180 s for a tab's reply, which
   covers a cold action discovery.
+- The adapter shares an in-flight action discovery per tab. It validates the last remembered
+  build identifier by using it, and rediscovers once when the identifier is no longer accepted.
 - `sign` re-checks the account and scope, and re-reads detail data older than 2 minutes.
 - A signed link is accepted only if:
   - exactly one `ok` result names the file;
@@ -191,26 +239,21 @@ codes: signin | account | provider-unavailable | incompatible | rate-limited | t
 
 | Component | File | Reusable by another provider | Notes |
 |---|---|---|---|
-| Path and name sanitization | download-core.js | Yes, unchanged | Root folder is a parameter. |
+| Path and name sanitization | download-paths.js | Yes, unchanged | Root folder is a parameter. |
 | Normalized file model, format choice, planner | download-core.js | Yes | Format tables are policy data. A store with other media adds rows. |
-| Queue engine, states, retries, recovery, history | download-core.js | Yes, unchanged | Storage keys are prefixed by provider name. |
-| Sharded storage map | download-core.js | Yes | |
+| Queue engine, states, retries, recovery, history | download-core.js | Yes, unchanged | Account-scoped records live in a provider database. |
+| Record store | download-store.js | Yes | IndexedDB and memory expose the same contract. |
 | Installed-browser test driver and fake downloads | tests/download-fixture.mjs, tests/downloads-runtime*.{mjs,js} | Mostly | Synthetic provider path is generic. The `--humble` mode is Humble-specific. |
 | Manager page | downloads.html/js | Partly | Layout and queue views are generic. Wording and purchase list are Humble-specific. |
 | Inventory, detail parsing, admission, action discovery, signing, tab bridge | download-humble.js | No | Provider-specific by design. |
 | Background wiring | download-background.js | Pattern only | About 120 lines to copy per extension. |
 
-For a second extension such as Fanatical Library, the plan is to copy `download-core.js` as a
-versioned file and write a new adapter that does four things:
+An additional provider requires an adapter that can do four things:
 
 1. derive purchases from that extension's own synchronized data;
 2. read file metadata with that store's session;
 3. map files into the normalized model with stable `fileKey`s;
 4. implement `acquire`.
-
-Fanatical's delivery model (direct links, keys only, or another download API) has not been
-investigated. The adapter interface may need an extra field once a second real provider exists, so
-it is not generalized further now.
 
 There is no shared runtime, repository or cross-extension coordination. Each extension keeps its
 own queue, history and permission and stays independently installable. Two extensions downloading
@@ -249,8 +292,8 @@ at once each apply their own concurrency limit.
   - manager requests are accepted only from the extension's own pages;
   - Humble registration is accepted only from the top frame of `https://www.humblebundle.com`;
   - the content-script bridge accepts only the extension itself and no tab sender.
-- Account isolation: every account-owned record is keyed by `[accountId, …]`, so provider
-  identifiers are never assumed unique across accounts. Plans and history show only the active
+- Account isolation: account-scoped records use the account in their key or indexed lookup,
+  so provider identifiers are never assumed unique across accounts. Plans and history show only the active
   account. Signing re-checks account and scope, and a change holds the queue as `needs-signin`.
   An account change holds the other account's sessions until they are released.
 - Attempts keep a one-way digest of the signed URL (`fnv64:…`) to recognize the transfer, never the
@@ -268,5 +311,9 @@ Residual risks:
   transferred at most three times per decision.
 - A user with shell access to the profile can read download metadata (titles and relative provider
   links, no signed links).
+- On Windows, Chrome can save a file with the server's extension even when the plan requests
+  another one. The extension cannot rename the saved file through the browser download API.
+  Firefox retained the requested extension in the synthetic probe. Live Firefox provider
+  transfers remain unverified.
 - Provider markup changes break metadata reading until the parser is updated. Such failures are
   reported as `incompatible` and never guessed.

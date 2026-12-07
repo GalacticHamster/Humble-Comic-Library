@@ -9,7 +9,8 @@
 // tests/downloads-live-round.mjs, imported afresh for every command, so test code can change
 // without closing the browser. A failed round is reported and the host waits for the next.
 //
-// Commands: write {"id": <new value>, ...round fields} to dist/download-validation-chrome/control.json
+// Commands go to audit-artifacts/download-management/live-chrome/control.json.
+// Write {"id": <new value>, ...round fields}
 // (see downloads-live-round.mjs), or {"id": <new value>, "quit": true} to close the browser.
 //
 // The profile is separate from every everyday browser profile; no browser session is copied and the
@@ -22,13 +23,13 @@ import {homedir} from 'node:os';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as pause} from 'node:timers/promises';
 import {chromePipe} from './native-protocol.mjs';
-import {buildValidationPackage, VALIDATION_FOLDER} from './downloads-live-package.mjs';
+import {buildValidationPackage, VALIDATION_FOLDER, validationOutput} from './downloads-live-package.mjs';
 
 const arg = (name, fallback) => { const i = process.argv.indexOf('--' + name); return i > 0 ? process.argv[i + 1] : fallback; };
 const BASE = join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'HB-download-validation'), PROFILE = join(BASE, 'chrome-profile'), LEDGER = join(BASE, 'live-download-ledger.json');
 const DOWNLOADS = arg('downloads', join(homedir(), 'Downloads')), FOLDER = join(DOWNLOADS, VALIDATION_FOLDER);
 const BUDGET = 200 * 1024 * 1024;
-const OUT = join(process.cwd(), 'dist', 'download-validation-chrome'), CONTROL = join(OUT, 'control.json');
+const OUT = validationOutput(true), CONTROL = join(OUT, 'control.json');
 const binary = process.env.CHROME_BIN ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const say = (...a) => console.log(`[live ${new Date().toTimeString().slice(0, 8)}]`, ...a);
 

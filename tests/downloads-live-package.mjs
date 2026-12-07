@@ -6,11 +6,11 @@
 // clearly named validation folder.
 //
 //   node tests/downloads-live-package.mjs [--chrome]
-//     Firefox (default): dist/download-validation/extension, loaded as a temporary add-on.
-//     Chrome: dist/download-validation-chrome/extension, loaded unpacked by
+//     Firefox (default): audit-artifacts/download-management/live-firefox/extension.
+//     Chrome: audit-artifacts/download-management/live-chrome/extension, loaded unpacked by
 //     tests/downloads-live-chrome.mjs. Chrome cannot accept an optional-permission prompt under
 //     automation, so this package requests "downloads" at install.
-import {readFile, writeFile, mkdir, rm} from 'node:fs/promises';
+import {readFile, writeFile, mkdir, rm, realpath, lstat} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -18,12 +18,19 @@ import assert from 'node:assert/strict';
 
 export const VALIDATION_ID = 'humble-library-download-validation@galactichamster.com', VALIDATION_FOLDER = 'HB download validation';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+export const validationOutput = chrome => join(root, 'audit-artifacts', 'download-management', chrome ? 'live-chrome' : 'live-firefox');
 
 export async function buildValidationPackage({chrome = false} = {}) {
-  const out = join(root, 'dist', chrome ? 'download-validation-chrome' : 'download-validation'), stage = join(out, 'package'), extension = join(out, 'extension');
+  const out = validationOutput(chrome), stage = join(out, 'package'), extension = join(out, 'extension');
+  await mkdir(out, {recursive: true});
+  assert.equal(await realpath(out), join(await realpath(root), 'audit-artifacts', 'download-management', chrome ? 'live-chrome' : 'live-firefox'));
   // Only the package and extension folders are replaced: live results and the control file beside
   // them survive a rebuild.
-  for (const dir of [stage, extension]) await rm(dir, {recursive: true, force: true, maxRetries: 10, retryDelay: 200});
+  for (const dir of [stage, extension]) {
+    const existing = await lstat(dir).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    if (existing) assert(existing.isDirectory() && await realpath(dir) === dir, 'Validation build must stay in its disposable directory');
+    await rm(dir, {recursive: true, force: true, maxRetries: 10, retryDelay: 200});
+  }
   await mkdir(stage, {recursive: true}); await mkdir(extension, {recursive: true});
   execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(root, 'scripts/package-release.ps1'), '-Target', chrome ? 'Chrome' : 'Firefox', '-OutputDirectory', stage], {windowsHide: true, stdio: 'pipe'});
   const version = JSON.parse(await readFile(join(root, 'manifest.json'), 'utf8')).version;

@@ -16,7 +16,7 @@ software capabilities. An absent/unlinked companion or unadvertised media type
 leaves local results final. A participating companion's timeout, transport error
 or incompatible reply remains Check incomplete for unmatched items.
 
-[MATCHING_PHILOSOPHY.md](../MATCHING_PHILOSOPHY.md) is the authoritative product contract. Revision discovery uses shared structural and semantic rules: numeric/compositional English ordinals, revision labels, version/edition markers and complete-base-title qualifiers remain Possible across unfamiliar syntax. Discovery never supplies exact identity. Conflicting revision wording also prevents a shared ISBN from bypassing an edition warning. Format-only presentation normalization remains supported. See [the implementation and regression report](qualifier-matching-2026-10-03.md).
+[MATCHING_PHILOSOPHY.md](../MATCHING_PHILOSOPHY.md) is the authoritative product contract. Revision discovery uses shared structural and semantic rules: numeric/compositional English ordinals, revision labels, version/edition markers and complete-base-title qualifiers remain Possible across unfamiliar syntax. Discovery never supplies exact identity. Conflicting revision wording also prevents a shared ISBN from bypassing an edition warning. Format-only presentation normalization remains supported. The [shared revision cases](../tests/revision-matching-cases.json) exercise this behavior.
 
 | Evidence | Result |
 | --- | --- |
