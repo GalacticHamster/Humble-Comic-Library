@@ -23,7 +23,10 @@
   // ({ items: [{itemId, resolution, ...}], files: [...] }). Returns the files to store and the items.
   function merge(previous, record, observedAt) {
     const verified = new Set(record.items.filter(i => i.resolution === 'verified').map(i => i.itemId));
-    const files = record.files.map(f => ({ ...f, itemVerifiedAt: observedAt, staleSince: null }));
+    // When a file was first listed is kept across reads (incremental backups use it, never as a
+    // purchase date).
+    const first = new Map(previous.map(f => [f.fileKey, f.firstListedAt ?? f.observedAt ?? null]));
+    const files = record.files.map(f => ({ ...f, itemVerifiedAt: observedAt, staleSince: null, firstListedAt: first.get(f.fileKey) ?? observedAt }));
     const kept = [];
     for (const f of previous) {
       if (verified.has(f.itemId)) continue; // replaced by the new reply

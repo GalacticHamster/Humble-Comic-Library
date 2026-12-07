@@ -116,7 +116,55 @@
   // files: normalized files. paths: Map fileKey -> relative path (from download-paths.js).
   // history: Map fileKey -> completion record for the same account. unresolved: adapter-reported items
   // without downloadable files, passed through unchanged. active: file keys already queued.
-  function plan({ files = [], policy: rawPolicy, paths = new Map(), history = new Map(), unresolved = [], active = new Set() } = {}) {
+  // How a provider's file now differs from the one a completion or verification recorded.
+  // content-changed: a checksum of the same kind differs, or the size differs. checksum-added: a
+  // checksum is now published for a file of the same size. renamed: same contents, new name.
+  // A new signed link is never a change: links are not part of a file's facts.
+  function providerChange(previous, file) {
+    if (!previous) return null;
+    const before = previous.signature ?? null, now = signature(file);
+    const named = previous.intendedName && file.fileName && previous.intendedName !== file.fileName;
+    if (!before || !now) return 'unknown';
+    if (before === now) return named ? 'renamed' : 'unchanged';
+    const [kb, vb] = before.split(':'), [kn] = now.split(':');
+    if (kb === kn) return 'content-changed';
+    const priorSize = kb === 'size' ? Number(vb) : previous.expectedSize ?? null;
+    if (priorSize != null && file.expectedSize != null && priorSize !== file.expectedSize) return 'content-changed';
+    return kb === 'size' ? 'checksum-added' : 'unknown';
+  }
+  // One category per file for incremental backup planning, from all evidence. mode: 'record' (this
+  // browser's history, and imported history when trusted) or 'location' (a checked backup location).
+  // Imported history and history alone never establish that a file is in a checked location.
+  const INCLUDE = Object.freeze({ new: ['new-purchase', 'newly-listed', 'not-recorded'], repair: ['missing'], updates: ['changed'], retry: ['failed-before'] });
+  function incrementalCategory({ file, history = null, imported = null, verification = null, open = false, failed = false, purchasedAt = null, lastBackupAt = null, mode = 'record', trustImported = false }) {
+    if (open) return 'queued';
+    const prior = history ?? (imported?.completion ? { signature: imported.completion.signature, intendedName: imported.fileName, expectedSize: imported.expectedSize } : null);
+    if (providerChange(prior, file) === 'content-changed') return 'changed';
+    if (mode === 'location') {
+      const v = verification;
+      if (v?.state === 'located' && v.providerSignature && v.providerSignature !== signature(file) && providerChange({ signature: v.providerSignature, expectedSize: v.expectedSize }, file) === 'content-changed') return 'changed';
+      if (v?.state === 'located') return 'satisfied';
+      // Missing means downloaded before (here or elsewhere) and not in the folder now; a file never
+      // downloaded is simply not in the backup yet. A different copy needs replacing either way.
+      if (v?.state === 'mismatch' || v?.state === 'missing' && (history || imported)) return 'missing';
+      if (v && ['ambiguous', 'probable', 'needs-checksum'].includes(v.state)) return 'uncertain';
+      if (history || imported) return 'needs-verification';
+    } else {
+      if (history) return 'satisfied';
+      if (imported) return trustImported && !imported.conflict ? 'satisfied-imported' : 'needs-verification';
+    }
+    if (failed) return 'failed-before';
+    // New since the last backup activity, by the purchase's verified date or else by when the file
+    // was first listed. Without either date nothing is called new: it is simply not recorded.
+    if (lastBackupAt && purchasedAt && purchasedAt > lastBackupAt) return 'new-purchase';
+    if (lastBackupAt && file.firstListedAt && file.firstListedAt > lastBackupAt) return 'newly-listed';
+    return 'not-recorded';
+  }
+  // files: normalized files. paths: Map fileKey -> relative path (from download-paths.js).
+  // categories: optional Map fileKey -> { category, include, newCopy } from incrementalCategory; when
+  // given it decides each entry's status and default selection.
+  function plan({ files = [], policy: rawPolicy, paths = new Map(), history = new Map(), unresolved = [], active = new Set(), categories = null } = {}) {
+
     const policy = policyOf(rawPolicy), seen = new Set(), duplicates = [];
     const byItem = new Map(), cmp = (a, b) => a < b ? -1 : a > b ? 1 : 0;
     // Input order never affects the result.
@@ -145,8 +193,13 @@
     for (const f of selected) {
       const target = paths.get(f.fileKey);
       if (!validRelativePath(target)) { excluded.push({ file: f, reason: 'no-path' }); continue; }
-      const done = history.get(f.fileKey), sig = signature(f);
-      const status = active.has(f.fileKey) ? 'already-queued' : done ? (done.signature && sig && done.signature !== sig ? 'changed-since-download' : 'completed-before') : 'new';
+      if (categories) {
+        const c = categories.get(f.fileKey) ?? { category: 'not-recorded', include: false };
+        entries.push({ file: f, target, status: c.category, include: c.include === true, newCopy: c.newCopy === true });
+        continue;
+      }
+      const done = history.get(f.fileKey), change = providerChange(done, f);
+      const status = active.has(f.fileKey) ? 'already-queued' : done ? (change === 'content-changed' ? 'changed-since-download' : 'completed-before') : 'new';
       entries.push({ file: f, target, status, include: status === 'new' || status === 'changed-since-download' || status === 'completed-before' && policy.redownload });
     }
     const included = entries.filter(e => e.include);
@@ -268,7 +321,7 @@
           try { file = normalizeFile(raw.file); } catch { skipped.push({ fileKey: raw?.file?.fileKey ?? null, reason: 'invalid' }); continue; }
           if (file.provider !== provider.id) { skipped.push({ fileKey: file.fileKey, reason: 'wrong-provider' }); continue; }
           if (!validRelativePath(raw.target)) { skipped.push({ fileKey: file.fileKey, reason: 'invalid-path' }); continue; }
-          valid.push({ file, target: raw.target });
+          valid.push({ file, target: raw.target, newCopy: typeof raw.newCopy === 'boolean' ? raw.newCopy : undefined });
         }
         const accounts = new Set(valid.map(v => v.file.accountId));
         if (accounts.size > 1) throw Error('One plan belongs to one account.');
@@ -283,18 +336,20 @@
         let session = sessionId ? await t.get('sessions', sessionId) : null;
         if (session && (session.status !== 'active' || !accounts.has(session.accountId))) session = null;
         const seen = new Set();
-        for (const { file, target } of valid) {
+        for (const { file, target, newCopy: entryCopy } of valid) {
+          // A plan may ask for a new copy of particular files (a repair) rather than all of them.
+          const copy = entryCopy ?? newCopy;
           const k = file.accountId + '\u0000' + file.fileKey;
           if (seen.has(k)) { skipped.push({ fileKey: file.fileKey, reason: 'duplicate' }); continue; }
           seen.add(k);
           const open = (await t.query('queue', { index: 'file', prefix: [file.accountId, file.fileKey] })).filter(it => !TERMINAL.has(it.state));
           if (open.length) { skipped.push({ fileKey: file.fileKey, reason: 'already-queued' }); continue; }
           const previous = await t.get('history', [file.accountId, file.fileKey]);
-          if (previous && previous.signature === signature(file) && !redownload && !newCopy) { skipped.push({ fileKey: file.fileKey, reason: 'completed-before' }); continue; }
+          if (previous && previous.signature === signature(file) && !redownload && !copy) { skipped.push({ fileKey: file.fileKey, reason: 'completed-before' }); continue; }
           if (!session) { session = { id: uuid(), accountId: file.accountId, createdAt: stamp(), status: 'active', held: null, label: label ? cleanText(label, 80) : null, planned: 0, initiations: 0 }; }
           const at = stamp(), item = {
             id: uuid(), seq: ++m.seq, accountId: file.accountId, sessionId: session.id, fileKey: file.fileKey, file, target, state: 'queued',
-            kind: newCopy ? 'new-copy' : previous ? 'redownload' : 'initial',
+            kind: copy && previous ? 'new-copy' : previous ? 'redownload' : 'initial',
             signings: 0, initiations: 0, resumes: 0, holds: 0, claim: 0, downloadId: null, attemptId: null, resumeId: null,
             nextAttemptAt: null, error: null, createdAt: at, updatedAt: at, completedAt: null, bytes: null
           };
@@ -834,7 +889,7 @@
   }
 
   global.LibraryDownloads = Object.freeze({
-    hash, segment, fileName, joinPath, validRelativePath, normalizeFile, signature, plan, policyOf, chooseForItem, formatBytes, urlDigest,
+    hash, segment, fileName, joinPath, validRelativePath, normalizeFile, signature, plan, policyOf, chooseForItem, formatBytes, urlDigest, providerChange, incrementalCategory, INCLUDE,
     createEngine, DEFAULT_POLICY, EDITIONS, STATES, OPEN, TRANSITIONS, INTERRUPT, LIMITS, DEFAULTS, redact
   });
 })(globalThis);
