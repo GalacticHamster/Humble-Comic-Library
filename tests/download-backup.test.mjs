@@ -144,3 +144,11 @@ test('large backups: 50,000 local files against 16,500 provider files use lookup
   console.log(`# ${entries.length} local files indexed in ${(t1 - t0).toFixed(0)} ms; 16,500 provider files matched in ${(t2 - t1).toFixed(0)} ms`);
   assert(t2 - t1 < 5000);
 });
+
+// Found at library scale in an installed browser: an EPUB missing beside its PDF sibling was reported
+// as a different copy of itself.
+test("a sibling with the same stem and another format is another file, not a copy that differs", () => {
+  const epub = pf("e", "book.epub", 1000, {paths: [{layout: "r", path: "Humble Library/Books/Shelf/book.epub"}]}), pdf = pf("p", "book.pdf", 2000, {paths: [{layout: "r", path: "Humble Library/Books/Shelf/book.pdf"}]});
+  const r = B.match(B.buildIndex([local("Backup/Books/Shelf/book.pdf", 2000)]), [epub, pdf]);
+  assert.deepEqual(copy(states(r)), {e: "missing", p: "located"});
+});

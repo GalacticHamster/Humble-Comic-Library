@@ -110,6 +110,9 @@
           if (a.k >= need && (!best || a.k > best.a.k)) best = { a, layout: p.layout };
         }
         const size = f.expectedSize == null ? 'unknown' : entry.size === f.expectedSize ? 'match' : 'mismatch';
+        // A file with the same stem but another extension is a candidate only when its size agrees: a
+        // book.pdf beside a missing book.epub is another file, never a damaged copy of it.
+        if (nameKind === 'extension-changed' && size !== 'match') return;
         const prev = candidates.get(entry.id);
         const rank = best && size !== 'mismatch' ? (nameKind === 'extension-changed' ? 'path-renamed' : 'path') : !best && size === 'match' && nameKind !== 'extension-changed' ? 'name-size' : !best && size === 'match' ? 'name-size-renamed' : best ? 'path-size-mismatch' : null;
         if (!rank || prev && RANK[prev.rank] <= RANK[rank]) return;

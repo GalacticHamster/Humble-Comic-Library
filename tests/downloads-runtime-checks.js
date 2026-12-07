@@ -553,6 +553,7 @@ async function installedDownloadChecks(phase, config) {
     t = ms(); const result = B.match(index, expected); out.matchMs = Math.round(ms() - t);
     out.heapGrowthMiB = heap0 === null ? null : +((performance.memory.usedJSHeapSize - heap0) / 1048576).toFixed(1);
     const states = {}; for (const r of result.results.values()) states[r.state] = (states[r.state] ?? 0) + 1; out.states = states;
+    out.mismatchSample = [...result.results.values()].filter(r => r.state === 'mismatch').slice(0, 3).map(r => ({ fileName: r.file.fileName, expectedSize: r.file.expectedSize, paths: r.file.paths.map(p => p.layout + ':' + p.path), local: r.chosen?.entry.path, localSize: r.chosen?.entry.size }));
     check(states.located > 13000 && result.scope?.prefix === '', 'large backup matched: ' + JSON.stringify([states, result.scope]));
     const results = [...result.results.values()].filter(r => r.state !== 'unknown').map(r => ({ fileKey: r.file.fileKey, state: r.state, reason: r.reason, relativePath: r.chosen?.entry.path ?? null, localSize: r.chosen?.entry.size ?? null, localModified: 1, size: r.chosen?.size ?? 'unknown', method: 'fresh' }));
     t = ms(); for (let i = 0; i < results.length; i += 5000) await request('backup-apply', { locationId: location.id, results: results.slice(i, i + 5000), expectedAccount: account, check: i + 5000 >= results.length ? { id: 'scale-check', complete: true, scope: 'whole library', level: 'quick', counts: states } : null });
