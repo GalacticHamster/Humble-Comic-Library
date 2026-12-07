@@ -10,9 +10,10 @@
   const rotl = (x, n) => (x << n) | (x >>> (32 - n));
 
   // A shared block buffer: bytes are gathered into 64-byte blocks; a 64-bit bit length is appended.
-  function blocks(processBlock, littleEndian) {
+  function blocks(processBlock, littleEndian, from = null) {
     const buffer = new Uint8Array(64), view = new DataView(buffer.buffer);
     let used = 0, length = 0, done = false;
+    if (from) { buffer.set(from.buffer); used = from.used; length = from.length; }
     return {
       update(data) {
         if (done) throw Error('Hash already finished.');
@@ -25,6 +26,7 @@
         if (i < bytes.length) { buffer.set(bytes.subarray(i), 0); used = bytes.length - i; }
       },
       finish() {
+        if (done) throw Error('Hash already finished.');
         done = true;
         buffer[used++] = 0x80;
         if (used > 56) { buffer.fill(0, used); processBlock(view); used = 0; }
@@ -34,15 +36,22 @@
         else { view.setUint32(56, high, false); view.setUint32(60, low, false); }
         processBlock(view);
       },
-      get length() { return length; }
+      get length() { return length; },
+      state() { if (done) throw Error('Hash already finished.'); return { buffer: buffer.slice(), used, length }; }
     };
   }
 
   // ---------------------------------------------------------------- MD5
-  const K = new Uint32Array(64).map((_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000));
+  // RFC 1321 section 3.4: floor(abs(sin(i + 1)) * 2^32), as a literal table because ECMAScript does
+  // not specify the precision of Math.sin.
+  const K = Uint32Array.of(0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391);
   const R = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
-  function md5() {
-    const h = new Uint32Array([0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]), m = new Uint32Array(16);
+  function md5(from = null) {
+    const h = from ? from.h.slice() : new Uint32Array([0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]), m = new Uint32Array(16);
+    let result = null;
     const b = blocks((view, offset = 0) => {
       for (let i = 0; i < 16; i++) m[i] = view.getUint32(offset + i * 4, true);
       let a = h[0], bb = h[1], c = h[2], d = h[3];
@@ -57,16 +66,19 @@
         a = t;
       }
       h[0] = (h[0] + a) | 0; h[1] = (h[1] + bb) | 0; h[2] = (h[2] + c) | 0; h[3] = (h[3] + d) | 0;
-    }, true);
+    }, true, from?.blocks);
     return {
       algorithm: 'md5', update(d) { b.update(d); return this; },
-      digest() { b.finish(); const out = new DataView(new ArrayBuffer(16)); h.forEach((w, i) => out.setUint32(i * 4, w, true)); return Array.from(new Uint8Array(out.buffer), x => x.toString(16).padStart(2, '0')).join(''); }
+      // The digest is computed once; asking again returns the same value.
+      digest() { if (result === null) { b.finish(); const out = new DataView(new ArrayBuffer(16)); h.forEach((w, i) => out.setUint32(i * 4, w, true)); result = Array.from(new Uint8Array(out.buffer), x => x.toString(16).padStart(2, '0')).join(''); } return result; },
+      copy() { return md5({ h, blocks: b.state() }); }
     };
   }
 
   // ---------------------------------------------------------------- SHA-1
-  function sha1() {
-    const h = new Uint32Array([0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]), w = new Uint32Array(80);
+  function sha1(from = null) {
+    const h = from ? from.h.slice() : new Uint32Array([0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]), w = new Uint32Array(80);
+    let result = null;
     const b = blocks((view, offset = 0) => {
       for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
       for (let i = 16; i < 80; i++) w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
@@ -78,11 +90,11 @@
         e = d; d = c; c = rotl(bb, 30); bb = a; a = t;
       }
       h[0] = (h[0] + a) | 0; h[1] = (h[1] + bb) | 0; h[2] = (h[2] + c) | 0; h[3] = (h[3] + d) | 0; h[4] = (h[4] + e) | 0;
-    }, false);
-    return { algorithm: 'sha1', update(d) { b.update(d); return this; }, digest() { b.finish(); return hex(h); } };
+    }, false, from?.blocks);
+    return { algorithm: 'sha1', update(d) { b.update(d); return this; }, digest() { if (result === null) { b.finish(); result = hex(h); } return result; }, copy() { return sha1({ h, blocks: b.state() }); } };
   }
 
   const ALGORITHMS = Object.freeze({ md5, sha1 });
-  const create = algorithm => { const f = ALGORITHMS[algorithm]; if (!f) throw Error('Unsupported checksum algorithm.'); return f(); };
-  global.LibraryDownloadHash = Object.freeze({ md5, sha1, create, ALGORITHMS: Object.keys(ALGORITHMS) });
+  const create = algorithm => { const f = Object.hasOwn(ALGORITHMS, algorithm) ? ALGORITHMS[algorithm] : null; if (!f) throw Error('Unsupported checksum algorithm.'); return f(); };
+  global.LibraryDownloadHash = Object.freeze({ md5: () => md5(), sha1: () => sha1(), create, ALGORITHMS: Object.keys(ALGORITHMS), MD5_CONSTANTS: Object.freeze([...K]) });
 })(globalThis);

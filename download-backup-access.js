@@ -59,11 +59,19 @@
     for (let i = 0; i < Math.max(1, Math.min(workers, 4)); i++) {
       const w = new Worker(url); all.push(w); idle.push(w);
       w.onmessage = e => { const m = e.data, job = pending.get(m.id); if (!job) return; if (m.type === 'progress') { job.onProgress?.(m); return; } pending.delete(m.id); job.resolve(m); idle.push(job.worker); pump(); };
-      w.onerror = e => { e.preventDefault?.(); for (const [id, job] of pending) if (job.worker === w) { pending.delete(id); job.resolve({ id, status: 'unreadable', error: 'WorkerError' }); } };
+      // A worker that fails is stopped: its file counts as unreadable and the others continue. When
+      // no worker is left, the files still waiting are unreadable too (nothing waits forever).
+      w.onerror = e => {
+        e.preventDefault?.();
+        for (const [id, job] of pending) if (job.worker === w) { pending.delete(id); job.resolve({ id, status: 'unreadable', error: 'WorkerError' }); }
+        all.splice(all.indexOf(w), 1); if (idle.includes(w)) idle.splice(idle.indexOf(w), 1); w.terminate();
+        if (!all.length) for (const job of waiting.splice(0)) job.resolve({ id: job.id, status: 'unreadable', error: 'WorkerError' });
+        pump();
+      };
     }
     function pump() { while (!closed && idle.length && waiting.length) { const job = waiting.shift(), worker = idle.pop(); job.worker = worker; pending.set(job.id, job); worker.postMessage({ op: 'verify', id: job.id, file: job.file, algorithms: job.algorithms, head: job.head }); } }
     return {
-      verify(file, algorithms, { head = 0, onProgress } = {}) { return new Promise(resolve => { if (closed) { resolve({ status: 'cancelled' }); return; } const id = ++next; waiting.push({ id, file, algorithms, head, onProgress, resolve }); pump(); }); },
+      verify(file, algorithms, { head = 0, onProgress } = {}) { return new Promise(resolve => { if (closed) { resolve({ status: 'cancelled' }); return; } if (!all.length) { resolve({ status: 'unreadable', error: 'WorkerError' }); return; } const id = ++next; waiting.push({ id, file, algorithms, head, onProgress, resolve }); pump(); }); },
       cancel() { for (const job of waiting.splice(0)) job.resolve({ id: job.id, status: 'cancelled' }); for (const [id, job] of pending) job.worker.postMessage({ op: 'cancel', id }); },
       close() { closed = true; this.cancel(); setTimeout(() => { for (const w of all) w.terminate(); }, 1000); },
       get busy() { return pending.size + waiting.length; }

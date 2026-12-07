@@ -6,18 +6,20 @@
    computer: nothing here sends data anywhere. */
 importScripts('download-hash.js');
 const CHUNK = 4 * 1024 * 1024, PROGRESS = 16 * 1024 * 1024;
-const cancelled = new Set();
+// Files being read, and those asked to stop. A cancel for a file that already finished is ignored.
+const active = new Set(), cancelled = new Set();
 onmessage = async event => {
   const m = event.data;
-  if (m?.op === 'cancel') { cancelled.add(m.id); return; }
+  if (m?.op === 'cancel') { if (active.has(m.id)) cancelled.add(m.id); return; }
   if (m?.op !== 'verify') return;
   const { id, file, algorithms = [], head = 0 } = m;
+  active.add(id);
   try {
     const hashers = algorithms.filter(a => LibraryDownloadHash.ALGORITHMS.includes(a)).map(a => LibraryDownloadHash.create(a));
     const total = file.size;
     let offset = 0, reported = 0, first = null;
     while (offset < total) {
-      if (cancelled.has(id)) { cancelled.delete(id); postMessage({ id, type: 'result', status: 'cancelled', bytes: offset }); return; }
+      if (cancelled.has(id)) { postMessage({ id, type: 'result', status: 'cancelled', bytes: offset }); return; }
       const end = Math.min(total, offset + CHUNK);
       const bytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
       // A short read means the file changed after it was selected.
@@ -28,12 +30,11 @@ onmessage = async event => {
       if (offset - reported >= PROGRESS) { reported = offset; postMessage({ id, type: 'progress', bytes: offset, total }); }
     }
     if (total === 0 && head) first = new Uint8Array(0);
-    cancelled.delete(id);
+    if (cancelled.has(id)) { postMessage({ id, type: 'result', status: 'cancelled', bytes: offset }); return; }
     postMessage({ id, type: 'result', status: 'complete', bytes: offset, digests: Object.fromEntries(hashers.map(h => [h.algorithm, h.digest()])), head: first });
   } catch (error) {
-    cancelled.delete(id);
     // Browsers refuse to read a selected file that changed or disappeared since it was chosen.
     const name = String(error?.name ?? '');
     postMessage({ id, type: 'result', status: name === 'NotReadableError' || name === 'NotFoundError' ? 'changed' : 'unreadable', error: name.slice(0, 40) || 'Error' });
-  }
+  } finally { active.delete(id); cancelled.delete(id); }
 };
