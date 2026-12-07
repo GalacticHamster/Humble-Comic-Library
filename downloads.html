@@ -1,89 +1,126 @@
 <!doctype html>
 <html lang="en" class="gh-app" data-gh-app="hb" data-gh-theme="light">
-  <head><script src="theme.js"></script><link rel="stylesheet" href="theme.css"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Humble Library downloads (experimental)</title><link rel="icon" type="image/png" sizes="16x16" href="icons/icon16.png"><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="theme-app.css">
-  <style>
-    .dl-table { width: 100%; border-collapse: collapse; font-size: .92em; }
-    .dl-table th, .dl-table td { text-align: left; padding: .3em .4em; border-bottom: 1px solid color-mix(in srgb, currentColor 15%, transparent); vertical-align: top; }
-    .dl-table td.num { text-align: right; white-space: nowrap; }
-    .dl-list { max-height: 26em; overflow: auto; }
-    .dl-purchases label { display: block; padding: .15em 0; }
-    .dl-muted { opacity: .75; }
-    progress { width: 8em; }
-  </style></head>
-  <body>
-    <main class="settings">
-      <h1>Downloads (experimental)</h1>
-      <p>Download DRM-free files from purchases in your saved Humble Library to your browser's download folder. This is an early test version: start with one small purchase.</p>
-      <section aria-labelledby="dl-setup-heading">
-        <h2 id="dl-setup-heading">Setup</h2>
-        <p id="dl-permission" role="status"></p>
-        <div class="actions"><button id="dl-enable" type="button">Allow downloads</button><button id="dl-disable" type="button" hidden>Turn off downloads</button></div>
-        <p id="dl-provider" role="status"></p>
-        <p id="dl-migration" role="status"></p>
-        <div class="actions"><button id="dl-open-humble" type="button">Open Humble Library</button></div>
-        <div class="actions"><button id="dl-report" type="button">Save compatibility report</button></div>
-        <p id="dl-report-status" role="status"></p>
-        <details class="settings-help"><summary>How downloads work</summary><p>The extension asks your open Humble Library tab for a short-lived link to one file at a time, using your existing Humble sign-in, and hands the link to your browser's own download manager. It never reads your Humble password, cookies or keys, and download links are not saved. Files go into a folder inside your browser's download folder; existing files are never overwritten. Purchases and ownership records are not changed.</p><p>A compatibility report describes how Humble's download pages and links are structured (field names, counts, formats, sizes and download hosts) to help diagnose problems. It contains no titles, file names, account details, keys or links, and is saved only to your download folder.</p></details>
-      </section>
-      <section aria-labelledby="dl-plan-heading">
-        <h2 id="dl-plan-heading">Choose purchases</h2>
-        <label>Find purchases <input id="dl-search" type="search" placeholder="Filter by purchase name"></label>
-        <p id="dl-inventory-status" role="status"></p>
-        <div id="dl-purchases" class="dl-purchases dl-list"></div>
-        <div class="actions"><button id="dl-load" type="button">Read download details for selected purchases</button><button id="dl-discover-new" type="button">Read details for purchases not read yet</button>
-          <button id="dl-discover-pause" type="button">Pause reading</button><button id="dl-discover-resume" type="button">Resume reading</button><button id="dl-discover-cancel" type="button">Stop reading</button></div>
-        <p id="dl-load-status" role="status"></p>
-        <p class="dl-muted">Reading details only looks at what Humble offers for each purchase. It never downloads anything.</p>
-      </section>
-      <section aria-labelledby="dl-org-heading">
-        <h2 id="dl-org-heading">Folders and file names</h2>
-        <p class="dl-muted">Where files go inside your browser's download folder. The browser decides the download folder itself; these settings arrange folders inside it. Changing them never moves, renames or deletes files already downloaded, and never downloads anything again.</p>
-        <div class="actions">
-          <label>Preset <select id="dl-org-preset"><option value="hb-default">Media type, then purchase name</option><option value="reference-compatible">Dated compact folders (backup tool compatible)</option><option value="compact-dated">Dated compact folders by media type</option><option value="custom">Custom</option></select></label>
-          <label>Main folder <input id="dl-org-root" type="text" maxlength="60"></label>
-        </div>
-        <div class="actions">
-          <label>Layout <select id="dl-org-layout"></select></label>
-          <label>Date <select id="dl-org-date"><option value="none">No date</option><option value="YYMMDD">261028</option><option value="YYYYMMDD">20261028</option><option value="YYYY-MM-DD">2026-10-28</option></select></label>
-          <label>Without a purchase date <select id="dl-org-undated"><option value="omit">Leave the date out</option><option value="zeros">Use zeros (000000)</option></select></label>
-          <label>Purchase folder names <select id="dl-org-bundle"><option value="readable">As written</option><option value="compact">Compact (AstroCityBundle)</option><option value="underscore">Underscores (Astro_City_Bundle)</option><option value="hyphen">Hyphens (Astro-City-Bundle)</option></select></label>
-          <label><input id="dl-org-strip" type="checkbox"> Leave out "Humble … Bundle:" at the start</label>
-          <label>File names <select id="dl-org-file"><option value="provider">As Humble names them</option><option value="compact">Compact</option></select></label>
-        </div>
-        <div class="actions"><button id="dl-org-save" type="button">Save folder settings</button><button id="dl-org-preview" type="button">Preview folders for selected purchases</button></div>
-        <p id="dl-org-status" role="status"></p>
-        <div id="dl-org-list" class="dl-list"></div>
-      </section>
-      <section aria-labelledby="dl-start-heading">
-        <h2 id="dl-start-heading">Download</h2>
-        <div class="actions">
-          <label>Formats <select id="dl-mode"><option value="preferred">Preferred format for each title</option><option value="all">All available formats</option></select></label>
-          <label><input id="dl-supplemental" type="checkbox" checked> Include supplements and bonus files</label>
-          <label><input id="dl-redownload" type="checkbox"> Download a new copy of files this browser already downloaded</label>
-        </div>
-        <div class="actions"><button id="dl-plan" type="button">Show download plan</button></div>
-        <p id="dl-plan-summary" role="status"></p>
-        <div id="dl-plan-list" class="dl-list"></div>
-        <details class="settings-help" id="dl-unresolved-box" hidden><summary id="dl-unresolved-summary">Items that cannot be downloaded here</summary><ul id="dl-unresolved"></ul></details>
-        <div class="actions"><button id="dl-start" type="button" disabled>Download selected files</button></div>
-        <p id="dl-start-status" role="status"></p>
-      </section>
-      <section aria-labelledby="dl-queue-heading">
-        <h2 id="dl-queue-heading">Download queue</h2>
-        <p id="dl-queue-status" role="status"></p>
-        <p id="dl-safety" role="alert" hidden></p>
-        <div class="actions"><button id="dl-pause-all" type="button">Pause all</button><button id="dl-resume-all" type="button">Resume all</button><button id="dl-clear" type="button">Remove finished from list</button><button id="dl-safety-reset" type="button" hidden>Continue after checking</button></div>
-        <h3>Waiting work</h3>
-        <p class="dl-muted">Each Download selection is kept as one group. A group from before an update, or from another Humble account, waits here until you continue or cancel it.</p>
-        <div id="dl-sessions" class="dl-list"></div>
-        <div id="dl-queue" class="dl-list"></div>
-      </section>
-      <section aria-labelledby="dl-history-heading">
-        <h2 id="dl-history-heading">Downloaded files</h2>
-        <p class="dl-muted">Recorded when your browser reported the download complete. A file you later moved or deleted may still be listed; the size check compares with the size Humble reports and is not a checksum. When the browser saved a file under a different name than planned, both names are shown.</p>
-        <div id="dl-history" class="dl-list"></div>
-      </section>
-    </main>
-    <script src="download-store.js"></script><script src="download-paths.js"></script><script src="download-core.js"></script><script src="downloads.js"></script>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Download Manager · Humble Library</title>
+  <link rel="icon" type="image/png" sizes="16x16" href="icons/icon16.png">
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="ui.css">
+  <link rel="stylesheet" href="theme-app.css">
+  <link rel="stylesheet" href="downloads.css">
+</head>
+<body>
+<main class="settings download-manager">
+  <header class="dl-header">
+    <div><a href="options.html">Humble Library</a><h1>Download Manager</h1><p id="dl-account"></p></div>
+    <button id="dl-open-humble" class="secondary" type="button">Open Humble Library</button>
+  </header>
+  <section aria-labelledby="dl-setup-heading" id="dl-setup">
+    <h2 id="dl-setup-heading">Browser permission</h2>
+    <p id="dl-permission" role="status">Checking download permission…</p>
+    <p id="dl-permission-help">Allow downloads to start selected files and monitor, pause, resume or cancel Humble Library transfers. The browser permission covers downloads generally. This extension manages only its own transfers.</p>
+    <div class="actions"><button id="dl-enable" type="button" hidden>Allow downloads</button><button id="dl-disable" class="secondary" type="button" hidden>Turn off downloads</button></div>
+    <p id="dl-provider" role="status"></p>
+    <p id="dl-migration" role="status"></p>
+    <details class="settings-help"><summary>How downloads work</summary><p>Keep a signed-in Humble Library tab available so the manager can request short-lived download links. File transfers continue when this manager closes. Humble Library keeps no signed links in its own records. Your browser manages its native download history separately.</p>
+      <button id="dl-report" class="secondary" type="button">Save compatibility report</button><p id="dl-report-status" role="status"></p>
+    </details>
+  </section>
+  <nav aria-label="Download Manager" class="dl-navigation">
+    <button type="button" data-view="library" aria-controls="dl-library" aria-pressed="true">Select content</button>
+    <button type="button" data-view="preferences" aria-controls="dl-preferences" aria-pressed="false">Preferences</button>
+    <button type="button" data-view="activity" aria-controls="dl-activity" aria-pressed="false">Activity</button>
+    <button type="button" data-view="completed" aria-controls="dl-completed" aria-pressed="false">History</button>
+  </nav>
+  <p id="dl-message" role="status"></p>
+  <section id="dl-library" aria-labelledby="dl-library-heading">
+    <h2 id="dl-library-heading">Select content</h2>
+    <p id="dl-inventory-status" role="status"></p>
+    <div class="dl-fields">
+      <label>Search titles or purchases <input id="dl-search" type="search" maxlength="200"></label>
+      <label>Content type <select id="dl-media"></select></label>
+      <label>File information <select id="dl-availability"><option value="">Any status</option><option value="unread">Not checked yet</option><option value="pending">Check pending</option><option value="verified">Download files listed</option><option value="stale">Earlier or incomplete information</option><option value="no-files">No direct files found</option><option value="failed">Needs another check</option></select></label>
+      <label>Purchase download activity <select id="dl-download-filter"><option value="">Any activity</option><option value="completed">Has a completed file</option><option value="open">Has a queued or active file</option><option value="attention">Has a file that needs attention</option></select></label>
+      <label>Sort <select id="dl-sort"><option value="title">Purchase name</option><option value="newest">Recent purchase date</option></select></label>
+    </div>
+    <div class="actions">
+      <button type="button" class="secondary" id="dl-select-page">Select this page</button><button type="button" class="secondary" id="dl-select-filtered">Select all filtered titles</button>
+      <button type="button" class="secondary" id="dl-select-all">Select entire eligible library</button><button type="button" class="secondary" id="dl-clear-selection">Clear selection</button>
+    </div>
+    <p id="dl-selection" role="status"></p>
+    <div id="dl-purchases"></div><div id="dl-purchase-pages" class="actions dl-pages"></div>
+    <details class="settings-help" id="dl-discovery"><summary>Check file availability</summary>
+      <p>Checking file information uses the saved Humble Library. It starts no file transfers.</p>
+      <div class="actions"><button id="dl-load" type="button">Check selected purchases</button><button id="dl-discover-new" class="secondary" type="button">Check new purchases</button></div>
+      <div class="actions"><label>Other purchases to check <select id="dl-discover-scope"><option value="stale">Earlier file information</option><option value="retry">Unsuccessful checks</option><option value="all">Entire eligible library</option></select></label><button id="dl-discover-scope-check" class="secondary" type="button">Check these purchases</button></div>
+      <div class="actions"><button class="secondary" data-discover="stale" type="button">Refresh older information</button><button class="secondary" data-discover="retry" type="button">Retry unsuccessful checks</button><button class="secondary" data-discover="all" type="button">Check entire library</button></div>
+      <div class="actions"><button id="dl-discover-pause" class="secondary" type="button">Pause checking</button><button id="dl-discover-resume" class="secondary" type="button">Resume checking</button><button id="dl-discover-cancel" class="secondary" type="button">Cancel checking</button></div>
+      <p id="dl-load-status" role="status"></p>
+    </details>
+    <section aria-labelledby="dl-plan-heading">
+      <h3 id="dl-plan-heading">Download plan</h3>
+      <div class="actions"><button id="dl-plan" type="button">Review download plan</button><label><input id="dl-redownload" type="checkbox"> Allow new copies of completed files</label></div>
+      <p id="dl-plan-summary" role="status"></p>
+      <div id="dl-plan-list"></div><div id="dl-plan-pages" class="actions dl-pages"></div>
+      <details class="settings-help" id="dl-unresolved-box" hidden><summary id="dl-unresolved-summary">Files to check</summary><ul id="dl-unresolved"></ul></details>
+      <button id="dl-start" type="button" disabled>Start selected downloads</button>
+      <p id="dl-start-status" role="status"></p>
+    </section>
+  </section>
+  <section id="dl-preferences" aria-labelledby="dl-org-heading" hidden>
+    <h2 id="dl-org-heading">Download preferences</h2>
+    <h3>File formats</h3>
+    <label>Formats <select id="dl-mode"><option value="preferred">Preferred format when available</option><option value="all">All available formats</option></select></label>
+    <p>Preferred formats keep distinct parts of a title. When no preference matches, available formats are kept. Files such as software components and unknown formats stay available.</p>
+    <div id="dl-format-preferences" class="dl-fields"></div>
+    <label><input id="dl-supplemental" type="checkbox" checked> Include supplements and bonus files</label>
+    <h3>Folders and file names</h3>
+    <p>The main folder is inside your browser’s download directory. Change that directory in your browser before a large backup if needed. Naming changes leave existing files and download history in place.</p>
+    <div class="dl-fields">
+      <label>Preset <select id="dl-org-preset"><option value="hb-default">Standard Humble Library</option><option value="compact-dated">Compact dated folders</option><option value="reference-compatible">Python backup tool compatible</option><option value="custom">Custom</option></select></label>
+      <label>Main folder <input id="dl-org-root" type="text" maxlength="60" value="Humble Library"></label>
+      <label>Layout <select id="dl-org-layout"></select></label>
+      <label>Purchase date <select id="dl-org-date"><option value="none">No date prefix</option><option>YYMMDD</option><option>YYYYMMDD</option><option>YYYY-MM-DD</option></select></label>
+      <label>With no purchase date <select id="dl-org-undated"><option value="omit">Omit the date</option><option value="zeros">Use zeros</option></select></label>
+      <label>Purchase folder names <select id="dl-org-bundle"><option value="readable">Readable</option><option value="compact">Compact</option><option value="underscore">Underscore-separated</option><option value="hyphen">Hyphen-separated</option></select></label>
+      <label>File names <select id="dl-org-file"><option value="provider">Provider file names</option><option value="compact">Compact</option></select></label>
+      <label><input id="dl-org-strip" type="checkbox"> Omit the Humble bundle prefix</label>
+    </div>
+    <p>Dates come from saved purchase transactions. A missing date never uses the day of download.</p>
+    <h3>Destination preview</h3>
+    <p id="dl-org-status" role="status"></p>
+    <ul id="dl-org-list"></ul>
+    <button id="dl-org-save" type="button">Save preferences</button>
+  </section>
+  <section id="dl-activity" aria-labelledby="dl-queue-heading" hidden>
+    <h2 id="dl-queue-heading">Download activity</h2>
+    <p id="dl-queue-status" role="status"></p>
+    <p id="dl-safety" role="alert" hidden></p>
+    <div class="actions"><button id="dl-pause-all" class="secondary" type="button">Pause all</button><button id="dl-resume-all" class="secondary" type="button">Resume active groups</button>
+      <button id="dl-safety-reset" type="button" hidden>Continue after checking</button></div>
+    <h3>Download groups</h3>
+    <p>Held groups require their own release. Starting a new plan or resuming active groups leaves held groups in place.</p>
+    <div id="dl-sessions"></div>
+    <label>Show transfers <select id="dl-queue-filter"><option value="open">Active and waiting</option><option value="problems">Needs attention</option><option value="finished">Completed or cancelled</option></select></label>
+    <button id="dl-cancel-selected" class="secondary" type="button" disabled>Cancel selected transfers</button>
+    <div id="dl-queue"></div><div id="dl-queue-pages" class="actions dl-pages"></div>
+  </section>
+  <section id="dl-completed" aria-labelledby="dl-history-heading" hidden>
+    <h2 id="dl-history-heading">Download history</h2>
+    <p>Completion is recorded from your browser or your confirmation. This extension cannot read the file contents or check its checksum.</p>
+    <div class="dl-fields">
+      <label>Search titles, purchases or files <input id="dl-history-search" type="search" maxlength="200"></label>
+      <label>Content type <select id="dl-history-media"></select></label>
+      <label>File format <input id="dl-history-format" type="text" maxlength="12" placeholder="e.g. EPUB"></label>
+      <label>Completed on <input id="dl-history-date" type="date"></label>
+      <label>Completion source <select id="dl-history-evidence"><option value="">Any</option><option value="browser-reported-complete">Browser reported</option><option value="user-confirmed">Confirmed by you</option></select></label>
+      <label><input id="dl-history-discrepancy" type="checkbox"> Filename differences only</label>
+    </div>
+    <p id="dl-history-status" role="status"></p><div id="dl-history"></div><div id="dl-history-pages" class="actions dl-pages"></div>
+  </section>
+</main>
+<script src="download-store.js"></script><script src="download-paths.js"></script><script src="download-core.js"></script><script src="downloads.js"></script>
+</body>
 </html>

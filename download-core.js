@@ -258,7 +258,8 @@
     // entries: [{file, target}] from a confirmed plan. A new session is created for them unless
     // sessionId names an active session of the same account. folders: stable folder assignments to
     // record with them ([{accountId, policyKey, purchaseId, folder}]).
-    async function enqueue(entries, { redownload = false, newCopy = false, sessionId = null, folders = [], label = null } = {}) {
+    async function enqueue(entries, { redownload = false, newCopy = false, sessionId = null, folders = [], label = null, expectedAccount, validateSavedFiles = false } = {}) {
+      if (expectedAccount !== undefined && await account() !== expectedAccount) throw Error('The saved account changed. Review the plan again.');
       const r = await tx(async t => {
         const m = await control(t, 'queue', QUEUE_DEFAULT), skipped = [], added = [];
         const valid = [];
@@ -271,6 +272,14 @@
         }
         const accounts = new Set(valid.map(v => v.file.accountId));
         if (accounts.size > 1) throw Error('One plan belongs to one account.');
+        if (expectedAccount !== undefined && (accounts.size !== 1 || !accounts.has(expectedAccount))) throw Error('The saved account changed. Review the plan again.');
+        if (validateSavedFiles) for (const { file } of valid) {
+          const row = await t.get('files', [file.accountId, file.fileKey]);
+          if (!row) throw Error('A selected file changed. Review a new plan.');
+          const { observedAt: nowObserved, ...current } = normalizeFile(row);
+          const { observedAt: plannedObserved, ...planned } = file;
+          if (JSON.stringify(current) !== JSON.stringify(planned)) throw Error('A selected file changed. Review a new plan.');
+        }
         let session = sessionId ? await t.get('sessions', sessionId) : null;
         if (session && (session.status !== 'active' || !accounts.has(session.accountId))) session = null;
         const seen = new Set();
@@ -292,10 +301,14 @@
           await t.put('queue', item); added.push(item.id); session.planned++;
         }
         if (session && added.length) await t.put('sessions', session);
-        for (const f of folders) await t.put('folders', { accountId: f.accountId, policyKey: f.policyKey, purchaseId: f.purchaseId, folder: f.folder, folderKey: P.pathKey(f.folder), assignedAt: stamp() });
+        if (added.length) for (const f of folders) {
+          const saved = await t.get('folders', [f.accountId, f.policyKey, f.purchaseId]);
+          if (saved && saved.folder !== f.folder) throw Error('The download folders changed. Review the plan again.');
+          if (!saved) await t.put('folders', { accountId: f.accountId, policyKey: f.policyKey, purchaseId: f.purchaseId, folder: f.folder, folderKey: P.pathKey(f.folder), assignedAt: stamp() });
+        }
         if (added.length) await t.put('control', m);
         return { added: added.length, skipped, sessionId: added.length ? session.id : null };
-      }, [...Q, 'folders']);
+      }, validateSavedFiles ? [...Q, 'folders', 'files'] : [...Q, 'folders']);
       pump(); return r;
     }
 
@@ -437,7 +450,7 @@
         await t.put('queue', it); await t.put('control', { ...m, ...metaPatch });
       };
       if (code === 'signin' || code === 'account') return hold('needs-signin', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
-      if (code === 'provider-unavailable' || code === 'incompatible') return hold('queued', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
+      if (code === 'provider-unavailable' || code === 'incompatible' || code === 'library-sync') return hold('queued', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
       if (code === 'rate-limited') { const wait = Math.max(config.cooldownMs, int(result.retryAfterMs) ?? 0); return hold('retry-wait', { error: code, nextAttemptAt: now() + wait }, { cooldownUntil: now() + wait }); }
       if (code === 'transient') return retryOrFail(t, it, code);
       move(it, 'unresolved', { error: code }); await t.put('queue', it);
@@ -486,7 +499,7 @@
       const bytes = int(d?.fileSize) ?? int(d?.bytesReceived);
       const record = {
         accountId: it.accountId, fileKey: it.fileKey, provider: provider.id, purchaseId: it.file.purchaseId, itemId: it.file.itemId,
-        purchaseTitle: it.file.purchaseTitle, itemTitle: it.file.itemTitle, format: it.file.format, intendedPath: it.target, intendedName: intended, actualName: actual,
+        purchaseTitle: it.file.purchaseTitle, itemTitle: it.file.itemTitle, contentType: it.file.contentType, format: it.file.format, intendedPath: it.target, intendedName: intended, actualName: actual,
         // The browser may change a name (a " (n)" suffix, or an extension from the server's own file
         // name). The difference is recorded and shown; it never causes another transfer.
         nameDiffers: actual !== null && actual !== intended, completedAt: stamp(), bytes, expectedSize: it.file.expectedSize, signature: signature(it.file),
@@ -639,12 +652,18 @@
       const toCancel = [], toPause = [], toResume = [];
       // Read before the transaction: an IndexedDB transaction may only await its own requests.
       const active = await account().catch(() => null);
+      if (options.expectedAccount !== undefined && options.expectedAccount !== active) throw Error('The saved account changed. Review the download list again.');
       const r = await tx(async t => {
         const m = await control(t, 'queue', QUEUE_DEFAULT); let changedCount = 0;
         if (op === 'pause-all' || op === 'resume-all') {
           // resume-all clears the queue-wide pause and provider holds; it never releases a held session.
           await t.put('control', { ...m, paused: op === 'pause-all', ...(op === 'resume-all' ? { blocked: null, cooldownUntil: 0 } : {}) });
-          if (op === 'pause-all') {
+          if (op === 'pause-all' && options.holdWaiting && active) {
+            for (const s of await t.query('sessions', { index: 'account', prefix: [active] })) {
+              if (s.status !== 'active') continue;
+              await t.put('sessions', { ...s, status: 'held', held: { reason: 'permission-revoked', at: stamp() } });
+            }
+          } else if (op === 'pause-all') {
             if (active) for (const it of await inState(t, active, 'downloading', 2000)) { toPause.push(it.downloadId); move(it, 'paused'); await t.put('queue', it); changedCount++; }
           }
         }
@@ -653,6 +672,7 @@
           if (active) for (const s of ['completed', 'cancelled']) for (const it of await inState(t, active, s, 5000)) { await t.delete('queue', it.id); changedCount++; }
         }
         for (const it of await byIds(t, ids.slice(0, 50000))) {
+          if (it.accountId !== active) continue;
           if (op === 'pause') {
             if (it.state === 'downloading') { toPause.push(it.downloadId); move(it, 'paused'); }
             else if (['queued', 'retry-wait'].includes(it.state)) move(it, 'paused');
@@ -702,17 +722,23 @@
           const items = await t.query('queue', { index: 'session', prefix: [s.id] }), counts = {};
           for (const it of items) counts[it.state] = (counts[it.state] ?? 0) + 1;
           const open = items.filter(it => !TERMINAL.has(it.state)).length;
-          out.push({ id: s.id, createdAt: s.createdAt, status: s.status, held: s.held, label: s.label, planned: s.planned, initiations: s.initiations, open, counts });
+          const sum = (rows, field) => rows.reduce((total, row) => total + (field(row) ?? 0), 0);
+          const completed = items.filter(it => it.state === 'completed'), pending = items.filter(it => !TERMINAL.has(it.state));
+          out.push({ id: s.id, createdAt: s.createdAt, status: s.status, held: s.held, label: s.label, planned: s.planned, initiations: s.initiations, open, counts,
+            bytesComplete: sum(completed, it => it.bytes), bytesRemaining: sum(pending, it => it.file.expectedSize), unknownRemaining: pending.filter(it => it.file.expectedSize === null).length });
         }
         return out;
       });
     }
     // release: a held session may run again. hold: stop starting its files. cancel: cancel its open files.
-    async function sessionCommand(op, sessionId) {
+    async function sessionCommand(op, sessionId, expectedAccount) {
       const toCancel = [];
+      const active = await account();
+      if (!active || expectedAccount !== undefined && active !== expectedAccount) throw Error('The saved account changed. Review the download list again.');
       const r = await tx(async t => {
         const s = await t.get('sessions', sessionId);
         if (!s) return { changed: 0 };
+        if (s.accountId !== active) throw Error('This download group belongs to another saved account.');
         if (op === 'release') { s.status = 'active'; s.held = null; }
         else if (op === 'hold') { s.status = 'held'; s.held = { reason: 'held-by-request', at: stamp() }; }
         else if (op === 'cancel') {
@@ -737,13 +763,18 @@
       return pump();
     }
     // The queue view: counts per state and a page of entries; never URLs, browser paths or provider references.
-    async function status({ accountId = null, states = OPEN, limit = 200 } = {}) {
+    async function status({ accountId = null, states = OPEN, limit = 200, offset = 0 } = {}) {
       const active = accountId ?? await account().catch(() => null);
       const view = await db.tx(['queue', 'control', 'sessions'], 'readonly', async t => {
         const m = await control(t, 'queue', QUEUE_DEFAULT), b = await control(t, 'breaker', { tripped: null, events: [] }), counts = Object.fromEntries(STATES.map(s => [s, 0])), items = [];
+        let skip = offset;
         if (active) for (const s of STATES) {
           counts[s] = await t.count('queue', { index: 'state', prefix: [active, s] });
-          if (states.includes(s) && items.length < limit) items.push(...await inState(t, active, s, limit - items.length));
+          if (!states.includes(s) || items.length >= limit) continue;
+          if (skip >= counts[s]) { skip -= counts[s]; continue; }
+          const rows = await inState(t, active, s, skip + limit - items.length);
+          items.push(...rows.slice(skip));
+          skip = 0;
         }
         const held = active ? (await t.query('sessions', { index: 'account', prefix: [active] })).filter(s => s.status === 'held').length : 0;
         return { m, b, counts, items, held };
@@ -784,8 +815,18 @@
       }
       return result;
     }
+    async function show(accountId, fileKey) {
+      if (!api?.show || !accountId || await account() !== accountId) return false;
+      const row = (await historyFor(accountId, [fileKey])).get(fileKey);
+      const attempt = row?.attemptId ? await db.tx(['attempts'], 'readonly', t => t.get('attempts', row.attemptId)) : null;
+      if (!Number.isInteger(attempt?.downloadId)) return false;
+      const [native] = await api.search({ id: attempt.downloadId }).catch(() => []);
+      if (!native || !ours({ target: row.intendedPath }, attempt, native) || native.exists === false || await account() !== accountId) return false;
+      await api.show(native.id);
+      return true;
+    }
     return {
-      enqueue, pump, changed, command, sessions, sessionCommand, status, unblock, presence, history, historyFor, attempts, openFor,
+      enqueue, pump, changed, command, sessions, sessionCommand, status, unblock, presence, show, history, historyFor, attempts, openFor,
       reconcile: async () => { reconciled = false; return pump(); },
       setDownloads(next) { api = next ?? null; reconciled = false; },
       get idle() { return !pumping; }, get lastError() { return lastError; }, config

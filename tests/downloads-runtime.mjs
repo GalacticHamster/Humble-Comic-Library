@@ -14,6 +14,7 @@ import {setTimeout as pause} from 'node:timers/promises';
 import {chromePipe, firefoxMarionette, freePort} from './native-protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), firefox = process.argv.includes('--firefox'), humble = process.argv.includes('--humble');
+const manager = process.argv.includes('--manager'), evidence = process.argv.includes('--evidence');
 // --humble (Chrome): the real content script on an intercepted https://www.humblebundle.com page signs the files.
 if (humble && firefox) throw Error('--humble uses Chrome request interception and runs in Chrome only.');
 const storeFirefox = () => { if (process.platform !== 'win32') return []; try { const l = execFileSync('powershell.exe', ['-NoProfile', '-Command', '(Get-AppxPackage -Name Mozilla.Firefox).InstallLocation'], {windowsHide: true, encoding: 'utf8'}).trim(); return l ? [join(l, 'VFS/ProgramFiles/Firefox Package Root/firefox.exe')] : []; } catch { return []; } };
@@ -73,7 +74,7 @@ const temporary = await mkdtemp(join(tmpdir(), 'hcl-downloads-test-')), profile 
 await mkdir(profile); await mkdir(stage); await mkdir(downloads); await mkdir(extension);
 let child, driver;
 const checksSource = await readFile(join(root, 'tests/downloads-runtime-checks.js'), 'utf8');
-const config = {port, slowSize: SLOW};
+const config = {port, slowSize: SLOW, firefox};
 const replaceOnce = async (file, from, to) => { const p = join(extension, file), s = await readFile(p, 'utf8'); assert.equal(s.split(from).length, 2, `${file} test rewrite must apply exactly once`); await writeFile(p, s.replace(from, to)); };
 try {
   execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(root, 'scripts/package-release.ps1'), '-Target', firefox ? 'Firefox' : 'Chrome', '-OutputDirectory', stage], {windowsHide: true, stdio: 'pipe'});
@@ -89,6 +90,19 @@ try {
   }
   const log = check => console.log(`PASS installed ${firefox ? 'Firefox' : 'Chrome'}: ${check}`);
   let phaseRunner, reload, enable;
+  async function managerChecks(capture, reopen, narrowKeyboard) {
+    for (const view of ['library', 'preferences', 'metadata', 'activity', 'completed', 'scale']) {
+      if (view === 'scale') await reopen();
+      for (const c of (await phaseRunner('manager-' + view)).checks) log(c);
+      if (evidence && !['metadata', 'scale'].includes(view)) {
+        const out = join(root, 'audit-artifacts/download-management/phase4');
+        await mkdir(out, {recursive: true});
+        await writeFile(join(out, `manager-${firefox ? 'firefox' : 'chrome'}-${view}.png`), Buffer.from(await capture(), 'base64'));
+      }
+    }
+    await narrowKeyboard();
+    for (const c of (await phaseRunner('manager-narrow')).checks) log(c);
+  }
   if (firefox) {
     const mport = await freePort();
     await writeFile(join(profile, 'user.js'), [['marionette.port', mport], ['browser.shell.checkDefaultBrowser', false], ['browser.startup.homepage', '"about:blank"'], ['toolkit.telemetry.enabled', false], ['datareporting.healthreport.uploadEnabled', false],
@@ -110,7 +124,18 @@ try {
       throw Error(`Installed ${phase} checks did not finish.`);
     };
     // The page's own "Allow downloads" button: a real user-input event, so permissions.request is allowed.
-    enable = async () => { const el = await driver.send('WebDriver:FindElement', {using: 'css selector', value: '#dl-enable'}); await driver.send('WebDriver:ElementClick', {id: (el.value ?? el)['element-6066-11e4-a52e-4f735466cecf']}); };
+    enable = async () => {
+      for (let n = 0; n < 100; n++) {
+        const visible = await driver.send('WebDriver:ExecuteScript', {script: 'return !document.getElementById("dl-enable").hidden;', args: []});
+        if ((visible.value ?? visible) === true) {
+          const el = await driver.send('WebDriver:FindElement', {using: 'css selector', value: '#dl-enable'});
+          await driver.send('WebDriver:ElementClick', {id: (el.value ?? el)['element-6066-11e4-a52e-4f735466cecf']});
+          return;
+        }
+        await pause(100);
+      }
+      throw Error('The manager did not offer the optional permission.');
+    };
     reload = async () => {
       await driver.send('WebDriver:Navigate', {url: 'about:blank'}); await driver.send('Marionette:SetContext', {value: 'chrome'});
       const r = await driver.send('WebDriver:ExecuteAsyncScript', {script: 'const done=arguments[arguments.length-1];const {AddonManager}=ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");AddonManager.getAddonByID(arguments[0]).then(a=>a.reload()).then(()=>done(true),e=>done(String(e)));', args: [id], newSandbox: true});
@@ -119,12 +144,21 @@ try {
     await open(); await enable();
     for (let n = 0; n < 100; n++) { const r = await driver.send('WebDriver:ExecuteAsyncScript', {script: 'chrome.storage.local.get("hclDownloadsExperimental").then(v=>arguments[arguments.length-1](v.hclDownloadsExperimental===true));', args: []}); if ((r.value ?? r) === true) break; await pause(100); }
     log('the page requested and received the optional downloads permission');
+    if (manager) await managerChecks(async () => {
+      const r = await driver.send('WebDriver:TakeScreenshot', {full: true}); return r.value ?? r;
+    }, open, async () => {
+      await driver.send('WebDriver:SetWindowRect', {width: 500, height: 820});
+      await driver.send('WebDriver:ExecuteScript', {script: 'document.querySelector("[data-view=preferences]").focus();', args: []});
+      await driver.send('WebDriver:PerformActions', {actions: [{type: 'key', id: 'manager-keyboard', actions: [{type: 'keyDown', value: '\uE007'}, {type: 'keyUp', value: '\uE007'}]}]});
+    });
+    else {
     for (const c of (await phaseRunner('main')).checks) log(c);
     for (const c of (await phaseRunner('revoke')).checks) log(c);
     await open(); await enable();
     for (const c of (await phaseRunner('regrant')).checks) log(c);
     // Leave a slow transfer running, then restart the extension mid-download.
     await reload(); log('extension restarted mid-download'); await open();
+    }
   } else {
     await mkdir(join(profile, 'Default'));
     await writeFile(join(profile, 'Default', 'Preferences'), JSON.stringify({download: {default_directory: downloads, prompt_for_download: false, directory_upgrade: true}, savefile: {default_directory: downloads}}));
@@ -142,7 +176,22 @@ try {
       for (let n = 0; n < 1600; n++) { const r = await driver.send('Runtime.evaluate', {expression: 'document.documentElement.dataset.hclChecks ?? null', returnByValue: true}, session); if (r.result.value) { const v = JSON.parse(r.result.value); assert.equal(v.error, undefined, v.error); return v; } await pause(250); }
       throw Error(`Installed ${phase} checks did not finish.`);
     };
-    if (humble) {
+    if (manager) await managerChecks(async () => {
+      const {cssContentSize} = await driver.send('Page.getLayoutMetrics', {}, session);
+      return (await driver.send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: true,
+        clip: {...cssContentSize, scale: 1}}, session)).data;
+    }, async () => {
+      await driver.send('Page.enable', {}, session);
+      await driver.send('Page.reload', {}, session);
+      await ready();
+    }, async () => {
+      await driver.send('Emulation.setDeviceMetricsOverride', {width: 500, height: 820, deviceScaleFactor: 1, mobile: false}, session);
+      await driver.send('Page.bringToFront', {}, session);
+      await driver.send('Runtime.evaluate', {expression: 'document.querySelector("[data-view=preferences]").focus();'}, session);
+      await driver.send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13}, session);
+      await driver.send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13}, session);
+    });
+    else if (humble) {
       for (const c of (await phaseRunner('seed')).checks) log(c);
       const tab = await driver.send('Target.createTarget', {url: 'about:blank'});
       const hs = (await driver.send('Target.attachToTarget', {targetId: tab.targetId, flatten: true})).sessionId;
@@ -169,7 +218,7 @@ try {
     await driver.send('Page.enable', {}, session); await driver.send('Page.reload', {}, session); await ready();
     }
   }
-  if (!humble) {
+  if (!humble && !manager) {
   const final = await phaseRunner('restart');
   for (const c of final.checks) log(c);
   // The files themselves, in the disposable download directory.

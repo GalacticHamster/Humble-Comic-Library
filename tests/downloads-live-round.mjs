@@ -165,7 +165,8 @@ export async function run(ctx, cmd) {
     const before = await folderBytes();
     // Earlier (cancelled) entries for the same file stay listed: follow only the new one.
     const earlier = new Set((await request('state')).items.filter(i => i.fileKey === entry.fileKey).map(i => i.id));
-    const q = await request('enqueue', {purchaseIds: [purchaseId], policy: ALL, fileKeys: [entry.fileKey]});
+    const plan = await request('plan', {purchaseIds: [purchaseId], policy: ALL});
+    const q = await request('enqueue', {purchaseIds: [purchaseId], policy: ALL, fileKeys: [entry.fileKey], stamp: plan.stamp});
     assert.equal(q.added, 1, 'exactly one file queued');
     const fresh = (await request('state')).items.filter(i => i.fileKey === entry.fileKey && !earlier.has(i.id));
     assert.equal(fresh.length, 1, 'one new queue entry'); const itemId = fresh[0].id;

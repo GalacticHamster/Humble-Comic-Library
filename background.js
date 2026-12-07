@@ -61,6 +61,16 @@ chrome.runtime.onMessage.addListener((message,sender)=>{
   if(message?.type!=='HCL_OPEN_OPTIONS'||sender.id!==chrome.runtime.id)return false;
   chrome.runtime.openOptionsPage().catch(()=>{});return false;
 });
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (message?.type !== 'HCL_OPEN_DOWNLOADS' || sender.id !== chrome.runtime.id || sender.frameId !== 0) return false;
+  try {
+    const page = new URL(sender.url);
+    if (page.origin === 'https://www.humblebundle.com' && /^\/home\/library(?:\/|$)/u.test(page.pathname)) {
+      chrome.tabs.create({ url: chrome.runtime.getURL('downloads.html') }).catch(() => {});
+    }
+  } catch {}
+  return false;
+});
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message?.type !== 'HCL_OPEN_GALACTIC_REVIEW' || sender.id !== chrome.runtime.id) return false;
   (async () => {

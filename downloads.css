@@ -1,0 +1,26 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.download-manager { box-sizing:border-box; width:100%; max-width:64rem; padding:0 .75rem; overflow-wrap:anywhere; }
+.download-manager h1 { margin: .3rem 0; font-size: 1.6rem; }
+.download-manager h2 { margin-top: 0; }
+.download-manager section { min-width: 0; }
+.dl-header { display:flex; justify-content:space-between; flex-wrap:wrap; align-items:center; gap:.6rem; margin-bottom:1rem; }
+.dl-header p { margin:.4rem 0; color:var(--gh-text-muted); }
+.dl-navigation, .dl-fields, .dl-item-actions { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; }
+.dl-navigation { padding: .4rem 0; }
+.dl-navigation button[aria-pressed="false"] { background: var(--gh-surface-raised); color: var(--gh-text); }
+.dl-fields { align-items:end; gap:.25rem 1rem; }
+.dl-fields > label { flex: 1 1 10rem; max-width:100%; min-width: 0; }
+.dl-fields :is(input:not([type="checkbox"]), select) { display:block; width:100%; }
+.dl-row { padding:.65rem .1rem; border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent); min-width:0; }
+.dl-row > summary { cursor:pointer; padding:.2rem; }
+.dl-row p { margin:.35rem 0; }
+.dl-row label { margin:.2rem 0; }
+.dl-children { margin-left:1.1rem; padding-left:.55rem; border-left:1px solid color-mix(in srgb, currentColor 22%, transparent); }
+.dl-muted { font-size:.92em; color:var(--gh-text-muted); }
+.dl-path { font-family:ui-monospace,monospace; font-size:.9em; overflow-wrap:anywhere; }
+.dl-pages { margin:.5rem 0; align-items:center; }
+.dl-warning { border-left:.2rem solid var(--gh-possible); padding-left:.5rem; }
+.download-manager progress { display:block; width:min(15rem,100%); }
+.download-manager [hidden] { display:none !important; }
+.download-manager :focus-visible { outline:2px solid var(--gh-link); outline-offset:2px; }
+@media (max-width: 38rem) { .download-manager { padding:0 .5rem; } .dl-children { margin-left:.4rem; } }

@@ -16,7 +16,7 @@
   'use strict';
   const DEFAULTS = Object.freeze({ batch: 25, spacingMs: 1500, maxAttempts: 3, backoffMs: Object.freeze([60000, 300000, 1800000]), staleMs: 30 * 24 * 3600000 });
   // Conditions that concern the provider as a whole: discovery pauses instead of failing purchases.
-  const PROVIDER_WIDE = new Set(['provider-unavailable', 'signin', 'account', 'incompatible', 'rate-limited']);
+  const PROVIDER_WIDE = new Set(['provider-unavailable', 'signin', 'account', 'incompatible', 'rate-limited', 'library-sync']);
   const MODES = ['new', 'stale', 'retry', 'all', 'selected'];
 
   // previous: the purchase's stored file records. record: the adapter's newly admitted purchase

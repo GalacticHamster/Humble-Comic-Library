@@ -1017,6 +1017,7 @@
     const button = (action, text) => { const b = make('button', { type: 'button', textContent: text }); b.dataset.action = action; actions.append(b); return b; };
     const startFull = button('full', 'Sync full Library'), refresh = button('refresh', 'Check recent purchases'), datesButton = button('dates', 'Refresh purchase dates'), pause = button('pause', 'Pause'), resume = button('resume', 'Resume'), cancel = button('cancel', 'Cancel'), browse = button('browse', 'Browse your library');
     browse.addEventListener('click', () => { global.chrome.runtime.sendMessage({ type: 'HCL_OPEN_OPTIONS' }).catch(() => {}); });
+    button('downloads', 'Download Manager').addEventListener('click', () => { global.chrome.runtime.sendMessage({ type: 'HCL_OPEN_DOWNLOADS' }).catch(() => {}); });
     footer.append(status, actions);
     const details = make('details', { className: 'hcl-sync-details' }), facts = make('ul', { className: 'hcl-sync-facts' }), note = make('p', { className: 'hcl-sync-note' });
     const exportReport = make('button', { type: 'button', textContent: 'Export scan report', className: 'secondary' }), reportNote = make('p', { className: 'hcl-sync-note' });

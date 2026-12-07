@@ -26,6 +26,7 @@ const runtimeFiles = [
   'download-humble.js',
   'download-background.js',
   'downloads.html',
+  'downloads.css',
   'downloads.js',
   'collection-mappings.js',
   'ownership.js',

@@ -619,6 +619,17 @@
     return { count: counted.count, exact: counted.exact, imported: counted.count > 0 && records.some(rec => rec.purchaseKey || String(rec.sourceBundle || '').trim()), library: copies.length > 0, purchases: [...purchases.values()] };
   }
 
+  function downloadLink(purchaseId, itemId) {
+    const link = document.createElement('a');
+    link.textContent = itemId ? 'Download files' : 'Download purchase';
+    link.href = 'downloads.html?purchase=' + encodeURIComponent(purchaseId) +
+      (itemId ? '&title=' + encodeURIComponent(itemId) : '') +
+      (renderedAccountId ? '&account=' + encodeURIComponent(renderedAccountId) : '');
+    link.target = '_blank';
+    link.rel = 'noopener';
+    return link;
+  }
+
   function renderLibraryRow(item) {
     const row = document.createElement('li');
     row.className = 'library-item';
@@ -700,7 +711,10 @@
         }
         // With Library copies, every purchase row uses the Bundles & Orders row layout.
         if (copies.length) li.className = 'library-provenance-item library-group-item';
-        if (copy) li.append(humbleButton(copy.route, `Open ${title} on Humble`));
+        if (copy) {
+          li.append(humbleButton(copy.route, `Open ${title} on Humble`));
+          if (copy.namespace === 'download_drm_free') li.append(downloadLink(copy.parentId, copy.nativeId));
+        }
 
         const legacyParts = [];
         if (rec.sourceBundle) legacyParts.push(`Bundle: ${rec.sourceBundle}`);
@@ -932,6 +946,13 @@
       facts.append(...groupFacts(group).map((text) => { const li = document.createElement('li'); li.textContent = text; return li; }));
       details.append(facts);
       if (group.route) details.append(humbleButton(group.route, `Open ${groupName(group)} on Humble`));
+      if (group.parentId && group.items.some(i => i.nativeId && !i.excluded && i.namespace === 'download_drm_free')) {
+        details.append(downloadLink(group.parentId));
+      } else if (group.source === 'historical') {
+        const reason = document.createElement('p');
+        reason.textContent = 'Sync your Humble Library to find verified downloads. This older purchase record has no verified download link.';
+        details.append(reason);
+      }
       renderGroupContents(details, group, matches);
     });
     row.append(details);
@@ -1076,6 +1097,7 @@
     secondary.textContent = parts.join(' · ');
     li.append(primary, secondary);
     if (copy.route) li.append(humbleButton(copy.route, `Open ${title}${copy.purchase ? ` from ${copy.purchase}` : ''} on Humble`));
+    if (copy.namespace === 'download_drm_free') li.append(downloadLink(copy.parentId, copy.nativeId));
     return li;
   }
 
