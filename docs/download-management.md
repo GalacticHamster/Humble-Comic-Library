@@ -36,8 +36,10 @@ closed while the background and browser continue already authorized work.
 purchase, title or filename, or filter by media, format, completion date, confirmation
 source and filename differences. The browser may change a suggested filename, including
 its extension. The manager shows both names, and can ask the browser about file presence
-or open its folder when the download can still be correlated. Completion, presence and
-size comparison are separate signals. A download alone is not checked against Humble's
+or open its folder when the download can still be correlated. The browser's answer is its last
+known state, not a check on disk; when the browser no longer lists a matching download (its list
+was cleared, or the file was moved), opening the folder is unavailable and the record is kept.
+Completion, presence and size comparison are separate signals. A download alone is not checked against Humble's
 checksums; the **Backup** view can check files in a folder you choose. Any file rename is left
 to you.
 
@@ -49,8 +51,10 @@ to you.
    it is changed, moved, renamed or deleted.
 2. Choose how thoroughly to check. **Quick** finds files and compares sizes. **Confirm
    uncertain matches** reads only files whose identity is uncertain. **Full** compares every
-   file with Humble's published checksums and can take hours for a large backup. Unchanged files
-   reuse an earlier checksum result unless you ask for a full check that ignores earlier checks.
+   file with Humble's published checksums and can take hours for a large backup. When you check a
+   folder kept in Chrome again, unchanged files reuse an earlier checksum result after a few of
+   them are read again; a newly chosen folder, and every folder in Firefox, is checked afresh.
+   A full check that ignores earlier checks never reuses.
 3. Review the results before saving them: files found, confirmed by checksum, missing,
    different, or uncertain. Choose the right file where several could match. Incomplete
    downloads such as `.part` files never count.
@@ -63,7 +67,7 @@ to you.
 **Export download history** saves your downloads and checks as a file, without download links,
 sign-in details or browser paths. **Import download history** on another browser or computer
 records it as history from elsewhere. It never proves the files are on that computer: check a
-folder to confirm them.
+folder to confirm them. Only history of the same Humble account can be imported.
 
 Download records and saved ownership are separate. Switching or clearing the library does
 not clear completion history. The engine rechecks the active account and current entitlement
@@ -384,11 +388,20 @@ an absolute path and none is stored. Directory handles stay in a page-owned data
 never exported. Neither adapter writes, renames, moves or deletes. Folders named `_sync_state`,
 `.git`, `$RECYCLE.BIN` and similar are skipped without being read.
 
+A check belongs to a folder selection, apart from the location it is saved under. A Chrome folder
+kept for the location and opened again, or a newly chosen folder that Chrome reports is the same
+entry (`isSameEntry`), continues the selection; any other folder, and every folder input (both
+browsers), starts a new one. Browsers cannot show that a folder is on the same physical drive:
+another drive mounted at the same place passes the comparison, which is why earlier checksums are
+reused only after a fresh sample (see Checksums).
+
 ### Backup locations
 
 A location is the browser download folder or a labelled folder. Verification results are kept
-per account and location, so a check of one drive never counts for another. Removing a location
-removes its results, never files.
+per account and location, so a check of one location never counts for another. Each result also
+records the folder selection it came from and whether that selection continued the one checked
+before. A location name is organization, not evidence: two folders checked under one name are
+two selections. Removing a location removes its results, never files.
 
 ### Evidence
 
@@ -399,14 +412,16 @@ removes its results, never files.
 | Imported completion | `imports` | Another installation reported it; never presence here |
 | Located | `verifications` | Found in a checked folder, with how it matched |
 | Size matched | `verifications.size` | Equal to the provider size; not integrity |
-| Checksum verified | `verifications.checksum` | The provider's MD5 or SHA-1 matches; algorithm recorded |
+| Checksum verified | `verifications.checksum` | The provider's MD5 or SHA-1 matches, calculated by the latest check or reused within the same selection; algorithm and provider checksum recorded |
+| Earlier checksum | `verifications.earlier` | An earlier check matched; the latest check did not repeat it |
 | Mismatch | `verifications` | Found, but the size or checksum differs |
 | Missing | `verifications` | Absent from a completed check whose scope included it |
 | Unknown | no record | Outside the checked scope, or not checked |
 | Provider changed | computed | Current provider facts differ from the recorded version |
 
-Each record carries its time and whether a checksum was computed fresh or reused. Earlier
-results describe the folder when it was checked.
+Each record carries its time, its folder selection and whether a checksum was calculated or reused.
+Results describe the folder when it was checked; size and modification time cannot show that
+contents are unchanged. Summaries count checksums calculated, reused and earlier-only separately.
 
 ### Matching
 
@@ -428,19 +443,30 @@ ambiguous; the review lists the candidates, and a person can choose one. Identic
 contents at another purchase's path are reported as equivalent contents, not as this purchase's
 copy. `.part`, `.crdownload` and similar files never count; an empty file is a mismatch.
 
-The selected folder's place in the library is inferred from aligned paths (at least 90% must
-agree). A file is missing only when the listing completed and the file's expected path lies in
-that place. Selecting one category or purchase folder never makes other files missing; an
-incomplete listing makes nothing missing.
+The selected folder's place in the library is inferred from aligned paths: at least 90% must
+agree, and the place must be shown by at least a tenth of the files expected there (up to three),
+so one stray file never places a folder at the root of the library. A file is missing only when
+the listing completed and the file's expected path lies in that place. Selecting one category or
+purchase folder never makes other files missing; an incomplete listing, or a folder whose place
+is not established, makes nothing missing. The review points out a place where fewer than half of
+the expected files were found ("not in the checked folder" means only that).
 
 ### Checksums
 
 Levels: quick (sizes only), uncertain matches only, full, and full ignoring earlier results.
 Files are hashed in a worker pool (two workers) in 4 MiB slices with progress and cancellation.
 A cancelled, short or failed read, or a file whose size or modification time changed, never
-receives a checksum result. An earlier match is reused only for the same location, path, size,
-modification time (within 2 s) and provider checksum, and is labelled as reused. Completed
-checksums of an interrupted check are kept in the page's database so the next check continues.
+receives a checksum result. Browsers offer no atomic snapshot of a folder: a file replaced while it
+is read with the same size and time is not detected. A worker that fails is stopped and its file
+counts as unreadable.
+
+An earlier match is reused only within the same continuing folder selection, for the same path,
+size, exact modification time and provider checksum, and only after a fresh read of a random sample
+of those files (about one in ten, one to four files) still matches; any difference means nothing
+is reused. Reuse is labelled as such. A result is saved only against the provider checksum it was
+compared with, while that is still the provider's checksum. Completed checksums of an interrupted
+check are kept in the page's database so a check of the same selection continues; a new selection
+starts afresh.
 
 MD5 and SHA-1 are used only to compare local files with the provider's published checksums.
 
@@ -464,8 +490,13 @@ Each preferred file is in one category:
 
 The last backup activity is the newest recorded completion or the location's last check. A
 missing date never becomes "new". A changed file is downloaded as a new copy beside the old one;
-a repair is a new copy of the missing file. Incremental options are part of the plan's review
-stamp, so a plan reviewed for one selection cannot start another.
+a repair is a new copy of the missing file. Incremental options and each file's latest recorded
+completion are part of the plan's review stamp: a plan reviewed for one selection cannot start
+another, and a reviewed new copy cannot run again once that copy has finished.
+
+Several Download Manager pages may be open at once; the background decides every action. A plan
+reviewed in one page is refused after another page changes preferences, evidence or the account;
+simultaneous starts of one file start one transfer.
 
 Provider changes: the same kind of checksum differing, or a different size, is a content change.
 A checksum newly published for the same size, a new file name with the same contents, a new
@@ -490,10 +521,12 @@ the same file changes nothing; an older export from the same source never replac
 A record whose checksum or size differs from Humble's current file is kept as a conflict and never
 used. A record for a file not in the verified file information has no effect until it is.
 
-Account association: automatic when the digest matches. Otherwise it is offered only when this
-account's verified files corroborate the history (at least half of its records, and at least 10
-or all, match by checksum or size), and needs the person's confirmation. Imported history never
-authorizes a download, starts or releases work, resets limits, or adopts a browser download.
+Account association: the digest is derived from the provider's own account identifiers, so every
+installation of an account (another browser, a reinstall) has the same digest and its history is
+imported. A history with another digest is refused: customers of the same bundle receive identical
+files, so matching files never show that two accounts belong to one person; the overlap is only
+reported. Only same-account imports count in plans and summaries. Imported history never authorizes
+a download, starts or releases work, resets limits, or adopts a browser download.
 
 ### Reference backup tool compatibility
 
@@ -529,7 +562,10 @@ backup size divided by the measured throughput and the disk's read speed, whiche
 
 ### Limits
 
-- Browser-reported presence is a cached estimate.
+- Browser-reported presence is a cached estimate. Clearing the browser's download list removes
+  its correlation (presence unknown, Show in folder unavailable) and nothing else: completion
+  records, verification results, limits and held work are unchanged, and nothing starts.
+- Firefox lists no download history after a full restart in the measured configuration.
 - Firefox has no directory picker; each check needs a new folder selection.
 - A kept Chrome handle may need a renewed permission after a restart.
 - Symbolic links and junctions: in the measured Chrome and Firefox listings, a junction inside

@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Galactic Hamster
+// Browser side of the independent live-download limits (see core.mjs). Launches a dedicated
+// profile with a development package, observes what the browser and the file system report, and
+// carries out stops. Never reads the extension's own database or queue.
+//
+// Observers:
+//   - native downloads: the browser's own download list (downloads.search, all downloads with the
+//     starting extension), polled from an extension context every POLL ms;
+//   - bytes on disk: the approved destinations, polled from Node (independent of the browser);
+//   - provider requests: Chrome DevTools network events of every target; Firefox's privileged
+//     http-on-modify-request observer;
+//   - restarts: Chrome's extension service worker target going away; Firefox's add-on reload events.
+// Stop: cancel every in-progress download this extension started (never others), remove the
+// extension's optional downloads permission where the package allows it, and keep cancelling any
+// later start until the session closes.
+import {spawn, execFileSync} from 'node:child_process';
+import {readdir, stat, mkdir, writeFile, readFile, access} from 'node:fs/promises';
+import fs from 'node:fs';
+import {join} from 'node:path';
+import {setTimeout as pause} from 'node:timers/promises';
+import {chromePipe, firefoxMarionette, freePort} from '../native-protocol.mjs';
+
+export const POLL = 250;
+const firefoxBinary = () => {
+  if (process.env.FIREFOX_BIN) return process.env.FIREFOX_BIN;
+  if (fs.existsSync('C:/Program Files/Mozilla Firefox/firefox.exe')) return 'C:/Program Files/Mozilla Firefox/firefox.exe';
+  try { const l = execFileSync('powershell.exe', ['-NoProfile', '-Command', '(Get-AppxPackage -Name Mozilla.Firefox).InstallLocation'], {windowsHide: true, encoding: 'utf8'}).trim(); if (l) return join(l, 'VFS/ProgramFiles/Firefox Package Root/firefox.exe'); } catch {}
+  return null;
+};
+async function exists(p) { try { await access(p); return true; } catch { return false; } }
+
+// Files (including partial files) under the approved destinations, with sizes.
+export async function diskSnapshot(dirs) {
+  const out = new Map();
+  for (const dir of dirs) {
+    let entries = []; try { entries = await readdir(dir, {recursive: true, withFileTypes: true}); } catch { continue; }
+    for (const e of entries) if (e.isFile()) { const p = join(e.parentPath ?? e.path, e.name); try { out.set(p, (await stat(p)).size); } catch {} }
+  }
+  return out;
+}
+
+// browser: 'chrome' | 'firefox'. extension: an unpacked development package directory.
+// downloads: the profile's download directory (must already be set as its default; verified here).
+export async function openSession({browser, profile, extension, downloads, headless = true, chromeBinary = 'C:/Program Files/Google/Chrome/Application/chrome.exe', log = () => {}}) {
+  await mkdir(profile, {recursive: true}); await mkdir(downloads, {recursive: true});
+  const s = {browser, events: [], restarts: 0, requests: []};
+  if (browser === 'chrome') {
+    const prefsPath = join(profile, 'Default', 'Preferences');
+    if (!await exists(prefsPath)) { await mkdir(join(profile, 'Default'), {recursive: true}); await writeFile(prefsPath, JSON.stringify({download: {default_directory: downloads, prompt_for_download: false, directory_upgrade: true}})); }
+    const prefs = JSON.parse(await readFile(prefsPath, 'utf8'));
+    if (prefs.download?.default_directory !== downloads || prefs.download?.prompt_for_download !== false) throw Error('The profile must download to the approved directory without asking.');
+    // A pipe, not a port: no debugging listener is reachable from the network.
+    const child = spawn(chromeBinary, [...(headless ? ['--headless=new'] : []), '--no-first-run', '--no-default-browser-check', '--disable-background-networking', `--user-data-dir=${profile}`, '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', 'about:blank'], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe']});
+    const driver = chromePipe(child); s.child = child; s.driver = driver;
+    s.extensionId = (await driver.send('Extensions.loadUnpacked', {path: extension})).id;
+    const swUrl = `chrome-extension://${s.extensionId}/`;
+    let sw = null, lastWorker = null;
+    driver.on(e => {
+      // The worker going away (destroyed, or detached because it stopped) is a background restart.
+      if (e.method === 'Target.targetDestroyed' && e.params.targetId === lastWorker || sw && e.method === 'Target.detachedFromTarget' && e.params.sessionId === sw.session && !sw.detaching) {
+        if (e.method === 'Target.targetDestroyed') lastWorker = null;
+        sw = null; s.restarts++; s.events.push({type: 'restart', what: 'background'}); log('extension service worker went away');
+      }
+      if (e.method === 'Network.requestWillBeSent') s.requests.push(e.params.request.url);
+      // Pages (a provider tab) are attached as they appear, to count their requests.
+      if (e.method === 'Target.targetCreated' && e.params.targetInfo.type === 'page') driver.send('Target.attachToTarget', {targetId: e.params.targetInfo.targetId, flatten: true}).then(r => driver.send('Network.enable', {}, r.sessionId)).catch(() => {});
+    });
+    await driver.send('Target.setDiscoverTargets', {discover: true});
+    const attachSw = async () => {
+      for (let n = 0; n < 200; n++) {
+        const t = (await driver.send('Target.getTargets')).targetInfos.find(x => x.type === 'service_worker' && x.url.startsWith(swUrl));
+        if (t) { lastWorker = t.targetId; sw = {targetId: t.targetId, session: (await driver.send('Target.attachToTarget', {targetId: t.targetId, flatten: true})).sessionId}; await driver.send('Network.enable', {}, sw.session).catch(() => {}); return sw; }
+        await pause(50);
+      }
+      throw Error('The extension service worker did not start.');
+    };
+    // The observer runs in an extension page of its own (only extension contexts see the browser's
+    // list of extension downloads). It reads the browser's records, never the extension's own data,
+    // and keeps working while the background worker is stopped or restarting.
+    const observer = (await driver.send('Target.attachToTarget', {targetId: (await driver.send('Target.createTarget', {url: swUrl + 'downloads.html'})).targetId, flatten: true})).sessionId;
+    for (let n = 0; n < 200; n++) { const r = await driver.send('Runtime.evaluate', {expression: 'document.readyState === "complete" && typeof chrome.runtime?.id === "string"', returnByValue: true}, observer).catch(() => null); if (r?.result?.value) break; await pause(50); }
+    s.extensionEval = async expression => {
+      const r = await driver.send('Runtime.evaluate', {expression: '(async () => (' + expression + '))()', awaitPromise: true, returnByValue: true}, observer);
+      if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? 'evaluation failed');
+      return r.result.value;
+    };
+    // For synthetic validation: stop the worker as the browser does when idle (an attached debugger
+    // would keep it running, so detach first; the destroyed target is still observed).
+    s.stopBackground = async () => {
+      if (sw) { sw.detaching = true; await driver.send('Target.detachFromTarget', {sessionId: sw.session}).catch(() => {}); sw = null; }
+      const page = (await driver.send('Target.attachToTarget', {targetId: (await driver.send('Target.createTarget', {url: 'about:blank'})).targetId, flatten: true})).sessionId;
+      await driver.send('ServiceWorker.enable', {}, page); await driver.send('ServiceWorker.stopAllWorkers', {}, page);
+      for (let n = 0; n < 100; n++) { if (!(await driver.send('Target.getTargets')).targetInfos.some(x => x.type === 'service_worker' && x.url.startsWith(swUrl))) break; await pause(30); }
+    };
+    s.pageDownload = async url => { const page = (await driver.send('Target.attachToTarget', {targetId: (await driver.send('Target.createTarget', {url: 'about:blank'})).targetId, flatten: true})).sessionId; await driver.send('Runtime.evaluate', {expression: `const a=document.createElement('a');a.href=${JSON.stringify(url)};a.download='';document.body.append(a);a.click();true`}, page); };
+    s.close = async () => { try { await driver.send('Browser.close'); } catch {} child.kill(); };
+    await attachSw();
+  } else {
+    const binary = firefoxBinary(); if (!binary) throw Error('Firefox not found.');
+    const mport = await freePort();
+    // Marionette listens on the loopback interface only.
+    await writeFile(join(profile, 'user.js'), [['marionette.port', mport], ['browser.shell.checkDefaultBrowser', false], ['toolkit.telemetry.enabled', false], ['datareporting.healthreport.uploadEnabled', false], ['browser.download.folderList', 2],
+      ['browser.download.dir', JSON.stringify(downloads)], ['browser.download.useDownloadDir', true], ['browser.download.always_ask_before_handling_new_types', false], ['browser.download.start_downloads_in_tmp_dir', false], ['extensions.webextOptionalPermissionPrompts', false]].map(([k, v]) => `user_pref("${k}", ${v});`).join('\n') + '\n');
+    const child = spawn(binary, [...(headless ? ['--headless'] : []), '--no-remote', '--profile', profile, '--marionette', '--remote-allow-system-access', 'about:blank'], {windowsHide: true, env: {...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1'}, stdio: ['ignore', 'pipe', 'pipe']}); child.on('error', () => {});
+    const driver = await firefoxMarionette(mport); s.child = child; s.driver = driver;
+    await driver.send('WebDriver:NewSession', {capabilities: {alwaysMatch: {browserName: 'firefox'}}});
+    const value = r => r && typeof r === 'object' && 'value' in r ? r.value : r;
+    const privileged = async (script, args = []) => { await driver.send('Marionette:SetContext', {value: 'chrome'}); try { return value(await driver.send('WebDriver:ExecuteScript', {script, args, newSandbox: false})); } finally { await driver.send('Marionette:SetContext', {value: 'content'}); } };
+    const dir = await privileged('return Services.prefs.getStringPref("browser.download.dir");');
+    if (dir !== downloads) throw Error('The profile must download to the approved directory.');
+    s.extensionId = value(await driver.send('Addon:Install', {path: extension, temporary: true}));
+    await privileged(`const w = Services.wm.getMostRecentWindow(null); const g = w.__hbGuard = {requests: [], restarts: 0};
+      Services.obs.addObserver({observe(subject) { try { g.requests.push(subject.QueryInterface(Ci.nsIHttpChannel).URI.spec); } catch {} }}, 'http-on-modify-request');
+      const id = arguments[0], {AddonManager} = ChromeUtils.importESModule('resource://gre/modules/AddonManager.sys.mjs');
+      AddonManager.addAddonListener({onDisabled(a) { if (a.id === id) g.restarts++; }, onInstalled(a) { if (a.id === id) g.restarts++; }});
+      return true;`, [s.extensionId]);
+    const page = await privileged('return WebExtensionPolicy.getByID(arguments[0]).getURL("downloads.html");', [s.extensionId]);
+    await driver.send('WebDriver:Navigate', {url: page});
+    s.extensionEval = async expression => {
+      const r = value(await driver.send('WebDriver:ExecuteAsyncScript', {script: `const done = arguments[arguments.length - 1]; Promise.resolve().then(async () => (${expression})).then(v => done({v}), e => done({e: String(e && e.message || e)}));`, args: [], newSandbox: false}));
+      if (r?.e) throw Error(r.e); return r?.v;
+    };
+    s.drainPrivileged = async () => privileged('const g = Services.wm.getMostRecentWindow(null).__hbGuard; const out = {requests: g.requests.splice(0), restarts: g.restarts}; g.restarts = 0; return out;');
+    s.stopBackground = async () => privileged('const id = arguments[0]; return (async () => { const {AddonManager} = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs"); const a = await AddonManager.getAddonByID(id); await a.reload(); return true; })();', [s.extensionId]).catch(e => { if (!/unloaded/u.test(String(e))) throw e; }).then(async () => {
+      // The add-on's pages unload with it; open the page again once the add-on is back.
+      for (let n = 0; n < 50; n++) { await pause(200); try { const url = await privileged('return WebExtensionPolicy.getByID(arguments[0])?.getURL("downloads.html") ?? null;', [s.extensionId]); if (!url) continue; await driver.send('WebDriver:Navigate', {url}); if (value(await driver.send('WebDriver:ExecuteScript', {script: 'return typeof chrome?.downloads === "object";', args: []})) === true) return; } catch {} }
+    });
+    s.pageDownload = async url => { await driver.send('WebDriver:NewWindow', {type: 'tab'}).catch(() => {}); };
+    s.close = async () => { try { await driver.send('Marionette:Quit', {flags: ['eForceQuit']}); } catch {} child.kill(); };
+  }
+  return s;
+}
+
+// The browser's download list as this extension's context sees it: every download, with the
+// starting extension. Only paths and sizes leave the browser; URLs are reduced to their path.
+export const LIST = `(await chrome.downloads.search({})).map(d => ({ id: d.id, url: (() => { try { const u = new URL(d.url); return u.origin + u.pathname; } catch { return null; } })(), filename: d.filename, state: d.state, bytes: d.bytesReceived, total: d.totalBytes, paused: d.paused, error: d.error ?? null, owned: d.byExtensionId === chrome.runtime.id }))`;
+
+// Runs the limits against a session until stop or until done() returns true. Returns the guard summary.
+export async function enforce(session, guard, {destinations, revoke = true, stopFile = null, until = async () => false, onStop = async () => {}, log = () => {}} = {}) {
+  // Downloads the browser listed before the run began are not part of it: recorded, never counted.
+  const seen = new Map(), baseline = await session.extensionEval(LIST).catch(() => []);
+  for (const d of baseline) seen.set(d.id, d);
+  // Files already in the destinations (an existing backup, earlier runs) count only by growth.
+  const diskBefore = await diskSnapshot(destinations);
+  let stopped = false, revocation = null;
+  const stop = async reason => {
+    if (stopped) return; stopped = true; log('STOP: ' + reason);
+    // 1. Cancel every in-progress download this extension started.
+    await cancelOwned();
+    // 2. No further starts: remove the optional downloads permission where the package allows it.
+    if (revoke) revocation = await session.extensionEval(`chrome.permissions.remove({ permissions: ['downloads'] }).then(r => r ? 'removed' : 'not-removed', e => 'refused: ' + e.message)`).catch(e => 'unavailable: ' + e.message);
+    log('permission: ' + revocation);
+    await onStop();
+  };
+  const cancelOwned = async () => {
+    const list = await session.extensionEval(LIST).catch(() => []);
+    for (const d of list) if (d.owned && d.state === 'in_progress') await session.extensionEval(`chrome.downloads.cancel(${d.id}).then(() => true, () => false)`).catch(() => false);
+  };
+  for (;;) {
+    // Native downloads, from the browser's list.
+    const list = await session.extensionEval(LIST).catch(() => null);
+    if (list) for (const d of list) {
+      const known = seen.get(d.id);
+      if (!known) { seen.set(d.id, d); guard.start({id: d.id, url: d.url, filename: d.filename ? d.filename.replace(/\\/gu, '/').split('/').at(-1) : (d.url ?? '').split('/').at(-1), path: d.filename || null, owned: d.owned}); if (stopped && d.owned && d.state === 'in_progress') await cancelOwned(); continue; }
+      if (d.filename && d.filename !== known.filename) guard.destination(d.id, d.filename);
+      guard.progress({id: d.id, bytes: d.bytes, totalBytes: d.total > 0 ? d.total : null, state: d.state === 'in_progress' ? (d.paused ? 'in_progress' : 'in_progress') : d.state});
+      seen.set(d.id, d);
+    }
+    // Bytes on disk in the approved destinations, from the file system.
+    for (const [path, bytes] of await diskSnapshot(destinations)) guard.disk(path, Math.max(0, bytes - (diskBefore.get(path) ?? 0)));
+    // Provider requests and restarts.
+    if (session.browser === 'chrome') { for (const url of session.requests.splice(0)) guard.request(url); for (const e of session.events.splice(0)) if (e.type === 'restart') guard.restart(e.what); }
+    else { const p = await session.drainPrivileged().catch(e => { log('request observer unavailable: ' + String(e.message ?? e).slice(0, 200)); return {requests: [], restarts: 0}; }); if (p.requests.length) log('requests observed: ' + p.requests.length + ' (' + [...new Set(p.requests.map(u => { try { return new URL(u).host; } catch { return '?'; } }))].join(', ') + ')'); for (const url of p.requests) guard.request(url); if (p.restarts) guard.restart('add-on reloaded'); }
+    const r = guard.tick();
+    if (r.stop && !stopped) await stop(r.violations.map(v => v.code).join(', '));
+    if (!stopped && stopFile && await exists(stopFile)) { guard.emergency('stop file'); await stop('emergency stop file'); }
+    if (stopped) await cancelOwned();
+    if (await until({stopped, list})) break;
+    await pause(POLL);
+  }
+  return {...guard.summary(), revocation, baseline: baseline.length};
+}
