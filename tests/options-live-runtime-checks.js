@@ -3,6 +3,9 @@
 async function installedRuntimeChecks(phase){
   const E=HumbleLibraryEntitlements,H=HumbleComicLibrary,checks=[],check=(v,label)=>{if(!v)throw Error(label);checks.push(label);};
   const store=(operation,...args)=>H.storageRequest(operation,...args),tick=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  // Group contents render from the details element's toggle event, which browsers dispatch as a separate
+  // task: wait for that event (bounded, so a missing render fails the check instead of hanging).
+  const expand=details=>new Promise(resolve=>{const limit=setTimeout(resolve,10000);details.addEventListener('toggle',()=>{clearTimeout(limit);resolve();},{once:true});details.open=true;});
   const until=async(test,label,ms=30000)=>{const end=Date.now()+ms;while(!(await test())&&Date.now()<end)await tick(25);check(await test(),label);};
   const fire=(el,type)=>el.dispatchEvent(new Event(type,{bubbles:true})),stats=()=>LibraryBrowser.getRefreshStats?.()??{renders:0,pending:false};
   const u=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`,content=n=>'https://www.humblebundle.com/home/library/content/'+u(n);
@@ -108,7 +111,7 @@ async function installedRuntimeChecks(phase){
   await view('groups');await search('monstress');
   const combined=rows().find(r=>/Historical \+ Native · Likely match/.test(r.querySelector('summary').textContent));
   check(rows().length===1&&combined,'Bundles & Orders shows one combined purchase containing the title');
-  combined.querySelector('details').open=true;await tick(50);
+  await expand(combined.querySelector('details'));
   const purchaseKey=combined.dataset.rowKeys.split('\n')[0];
   library=[...library,[5,103,'Monstress #1']];
   await runSync('second full sync completes while Options stays open');await settled('Options settles after the second sync');

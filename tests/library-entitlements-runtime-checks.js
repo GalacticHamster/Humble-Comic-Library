@@ -166,8 +166,11 @@ function syncTransport(rows,{title=null,orders=null}={}){
 }
 // Drives the real Options page: 2,345 synthetic native entitlements under one parent whose IDs are not UUIDs.
 async function installedBrowserChecks({check,store}){
-  const before=JSON.stringify(await chrome.storage.local.get(null)),tick=()=>new Promise(resolve=>setTimeout(resolve,50));
+  const before=JSON.stringify(await chrome.storage.local.get(null));
   const fire=(el,type)=>el.dispatchEvent(new Event(type,{bubbles:true}));
+  // Group contents render from the details element's toggle event, which browsers dispatch as a separate
+  // task: wait for that event (bounded, so a missing render fails the check instead of hanging).
+  const expand=details=>new Promise(resolve=>{const limit=setTimeout(resolve,10000);details.addEventListener('toggle',()=>{clearTimeout(limit);resolve();},{once:true});details.open=true;});
   await LibraryBrowser.renderOptions();
   const groupsRadio=document.getElementById('library-view-groups');groupsRadio.checked=true;fire(groupsRadio,'change');
   let rows=[...document.querySelectorAll('#library-preview > li.library-group')];
@@ -175,14 +178,14 @@ async function installedBrowserChecks({check,store}){
   check(rows.length===2&&native&&legacy&&/2345 titles/.test(native.textContent)&&/name appears after the next full sync/.test(native.textContent),'installed Bundles & Orders view lists the native purchase and the historical order separately');
   check([...document.querySelectorAll('.library-title-only')].every(l=>l.hidden)&&[...document.querySelectorAll('.library-group-only')].every(l=>!l.hidden)&&document.getElementById('library-search-scope').value==='both','installed view switch shows that view\'s filters and search scope');
   check(!native.querySelector('.library-group-contents'),'installed group contents are not rendered until expanded');
-  const details=native.querySelector('details');details.open=true;await tick();
+  const details=native.querySelector('details');await expand(details);
   const contents=details.querySelectorAll('.library-group-contents > li'),more=details.querySelector('.library-group-more');
   check(contents.length===100&&more&&!more.hidden&&!details.querySelector('.library-open-humble')&&/No verified Humble page/.test(details.textContent)&&/Activation unknown/.test(contents[0].textContent),'installed expanded group renders in batches and offers no unverified Humble link');
   more.click();check(details.querySelectorAll('.library-group-contents > li').length===200,'installed group shows more titles on request');
   const search=document.getElementById('library-search');search.value='Synthetic game 1042';fire(search,'input');
   rows=[...document.querySelectorAll('#library-preview > li.library-group')];
   check(rows.length===1&&/1 matching title/.test(rows[0].textContent),'installed contained-title search reports matching titles');
-  rows[0].querySelector('details').open=true;await tick();
+  await expand(rows[0].querySelector('details'));
   check(/^Match: Synthetic game 1042$/.test(rows[0].querySelector('.library-group-contents > li .library-provenance-primary').textContent),'installed matching titles are listed first and marked');
   search.value='';fire(search,'input');
   const titlesRadio=document.getElementById('library-view-titles');titlesRadio.checked=true;fire(titlesRadio,'change');
