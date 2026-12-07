@@ -22,7 +22,7 @@ async function installedDownloadChecks(phase, config) {
     const q = m.message;
     if (mode === 'unavailable') { respond({ ok: false, code: 'provider-unavailable' }); return false; }
     if (q.op === 'metadata') respond({ ok: true, detail: { purchaseId: q.purchaseId, purchaseTitle: PURCHASES[q.purchaseId].title, otherEntitlements: 0,
-      items: PURCHASES[q.purchaseId].items.map(([itemId, title, files]) => ({ itemId, title, status: 'downloadable', problems: [], files: files.map(([label, link, size]) => ({ platform: 'ebook', downloadKey: null, label, link, size, md5: null, sha1: null })) })) } });
+      items: PURCHASES[q.purchaseId].items.map(([itemId, title, files]) => ({ itemId, title, status: 'downloadable', problems: [], files: files.map(([label, link, size]) => ({ platform: 'ebook', downloadKey: null, label, link, size, md5: config.md5?.[link] ?? null, sha1: null })) })) } });
     else if (q.op === 'sign') {
       const n = signs[q.ref.link] = (signs[q.ref.link] ?? 0) + 1;
       // The first link for expiring.epub has already expired (HTTP 403).
@@ -377,6 +377,130 @@ async function installedDownloadChecks(phase, config) {
     check(h?.sizeCheck === 'matches-expected', 'restart completion recorded'); checks.push('a transfer that finished while the background was stopped is reconciled');
     const s = await request('state');
     return { checks, targets: s.items.filter(i => i.state === 'completed').map(i => i.target), counts: s.counts };
+  }
+  // ---------------------------------------------------------------- existing-backup checks
+  const backupView = () => globalThis.HumbleBackupView;
+  if (phase === 'backup-prepare') {
+    await seed();
+    for (const id of ['purchase-1', 'purchase-2']) check((await request('metadata', { purchaseId: id })).ok, 'details read for ' + id);
+    await planAndQueue('purchase-1', ['prose.epub', 'comic vol 2.cbz']);
+    await until('two downloads complete', async () => (await request('state')).counts.completed >= 2);
+    checks.push('two files downloaded and recorded before the backup check');
+    document.querySelector('[data-view="backup"]').click();
+    await until('backup locations listed', async () => document.getElementById('dl-backup-location').options.length >= 2);
+    document.getElementById('dl-backup-location').value = '__new'; document.getElementById('dl-backup-label').value = 'Synthetic drive';
+    document.getElementById('dl-backup-level').value = 'full';
+    document.getElementById('dl-backup-input').dataset.location = '__new';
+    checks.push('the Backup view lists the browser download folder and offers a new folder');
+    return { checks };
+  }
+  // Firefox: its directory dialog cannot be answered by automation, so the page builds the same
+  // files (same names, relative paths and bytes) and hands them to the same adapter shape.
+  if (phase === 'backup-inject') {
+    const body = (name, size) => { const seed = [...name].reduce((a, c) => a + c.charCodeAt(0), 0), b = new Uint8Array(size); for (let i = 0; i < size; i++) b[i] = (i * 31 + seed) & 255; return b; };
+    const files = new Map(), entries = [];
+    for (const e of config.listing) { const f = new File([e.source ? body(e.source, e.size) : new Uint8Array(e.size).fill(1)], e.path.split('/').at(-1), { lastModified: 1700000000000 }); files.set(e.path, f); entries.push({ path: e.path, size: f.size, lastModified: f.lastModified }); }
+    const location = await request('backup-location-save', { label: 'Synthetic drive', rootName: entries[0].path.split('/')[0] });
+    await backupView().loadLocations(location.id);
+    backupView().runWith({ kind: 'input', root: entries[0].path.split('/')[0], entries, complete: true, errors: 0, file: async p => files.get(p) ?? null }, location.id);
+    checks.push('the same synthetic backup was handed to the folder adapter in the page');
+    return { checks };
+  }
+  if (phase === 'backup-review') {
+    const review = await until('the check finished', async () => backupView().review, 120000);
+    const row = name => review.rows.find(r => r.fileName === name);
+    check(review.scope && review.scope.prefix === '' && review.complete, 'whole library scope: ' + JSON.stringify(review.scope));
+    check(review.ignored.includes('_sync_state') && review.partial.some(p => p.path.endsWith('comic vol 2.cbz.part')), 'tool folder skipped and partial transfer excluded: ' + JSON.stringify([review.ignored, review.partial]));
+    check(row('prose.epub').state === 'located' && row('prose.epub').reason === 'expected-path' && row('prose.epub').checksum?.result === 'match', 'prose.epub at its reference-compatible path, checksum matches: ' + JSON.stringify(row('prose.epub')));
+    check(row('comic vol 1.cbz').state === 'located' && row('comic vol 1.cbz').checksum?.result === 'match', 'comic vol 1 found and verified');
+    check(row('comic vol 2.cbz').state === 'missing', 'a .part file is not a copy: ' + JSON.stringify(row('comic vol 2.cbz')));
+    check(row('prose.pdf').state === 'located' && row('prose.pdf').reason === 'name-and-size-elsewhere' && row('prose.pdf').checksum?.result === 'match', 'a copy elsewhere is confirmed by its checksum: ' + JSON.stringify(row('prose.pdf')));
+    check(row('slow.epub').state === 'missing', 'files of a purchase absent from the backup are missing in a whole-library check');
+    checks.push('the check recognized expected paths, a copy elsewhere (by checksum), a partial transfer and missing files, and skipped the tool folder');
+    document.getElementById('dl-backup-apply').click();
+    await until('results saved', async () => /Saved \d/u.test(document.getElementById('dl-backup-progress').textContent), 30000);
+    const locationId = review.locationId, account = ACCOUNT;
+    const summary = await request('backup-summary', { locationId, expectedAccount: account });
+    const stored = (await request('backup-expected', { locationId, page: 0, expectedAccount: account })).files.map(f => [f.fileName, f.wanted, f.previous?.state, f.previous?.reason]);
+    check(summary.categories.satisfied >= 2 && summary.categories.missing >= 1 && summary.evidence.checksumVerified >= 2, 'location summary: ' + JSON.stringify([summary, stored]));
+    const record = await request('backup-summary', { expectedAccount: account });
+    check(record.categories.satisfied === 2 && !record.categories.missing, 'without a location the summary uses this browser’s history: ' + JSON.stringify(record));
+    checks.push('results saved per location; the summary separates the checked folder from browser history');
+    // A repair plan: only the file recorded as downloaded but missing from the folder, as a new copy.
+    const plan = await request('plan', { purchaseIds: ['purchase-1', 'purchase-2'], policy: {}, incremental: { locationId, include: ['repair'] }, expectedAccount: account });
+    const byName = Object.fromEntries(plan.entries.map(e => [e.fileName, e]));
+    check(byName['comic vol 2.cbz'].status === 'missing' && byName['comic vol 2.cbz'].include && byName['comic vol 2.cbz'].newCopy, 'repair entry: ' + JSON.stringify(byName['comic vol 2.cbz']));
+    check(byName['prose.epub'].status === 'satisfied' && !byName['prose.epub'].include && !byName['prose.epub'].selectable, 'a verified file is neither chosen nor choosable');
+    check(byName['slow.epub'].status === 'not-recorded' && !byName['slow.epub'].include, 'a never-downloaded file is not a repair: ' + JSON.stringify(byName['slow.epub']));
+    const before = (await request('state')).counts.completed;
+    const queued = await request('enqueue', { purchaseIds: ['purchase-1', 'purchase-2'], policy: {}, incremental: { locationId, include: ['repair'] }, fileKeys: [byName['comic vol 2.cbz'].fileKey], stamp: plan.stamp, expectedAccount: account });
+    check(queued.added === 1, 'one repair queued');
+    await until('repair completes', async () => (await request('state')).counts.completed > before);
+    checks.push('a repair plan downloads only the missing file, as a new copy beside the earlier one');
+    // The page’s own plan view shows the categories.
+    await globalThis.HumbleDownloadManager.planIncremental({ locationId, include: ['new', 'repair'] });
+    await until('incremental plan shown', async () => /Incremental plan:/u.test(document.getElementById('dl-plan-summary').textContent), 30000);
+    checks.push('the Download Manager reviews an incremental plan with its categories');
+    // Portable history: export, re-import, an import from elsewhere, and a foreign manifest.
+    const exported = await request('history-export', { expectedAccount: account });
+    const text = JSON.stringify(exported.manifest);
+    for (const secret of ['SYNTHETIC_SECRET', '127.0.0.1', 'token=', 'downloadId', 'principal-A', 'hub-A', ACCOUNT]) check(!text.includes(secret), 'the history file leaks ' + secret);
+    const first = await request('history-import', { text, apply: true, expectedAccount: account });
+    const again = await request('history-import', { text, expectedAccount: account });
+    check(first.association === 'same-account' && again.counts.present === exported.records && again.counts.accepted === 0, 'repeated import changes nothing: ' + JSON.stringify([first.counts, again.counts]));
+    const slow = (await request('plan', { purchaseIds: ['purchase-2'], policy: {} })).entries.find(e => e.fileName === 'slow.epub').fileKey;
+    const elsewhere = { ...exported.manifest, source: { id: '99999999-0000-4000-8000-000000000000' }, records: [{ fileKey: slow, fileName: 'slow.epub', expectedSize: config.slowSize, checksums: {}, completion: { evidence: 'browser-reported-complete', completedAt: '2026-01-01T00:00:00.000Z', sizeCheck: 'matches-expected' }, verifications: [] }] };
+    const imported = await request('history-import', { text: JSON.stringify(elsewhere), apply: true, expectedAccount: account });
+    check(imported.applied === 1, 'history from another installation imported');
+    const cat = async trust => (await request('plan', { purchaseIds: ['purchase-2'], policy: {}, incremental: { include: ['new'], trustImported: trust }, expectedAccount: account })).entries.find(e => e.fileName === 'slow.epub').status;
+    check(await cat(false) === 'needs-verification' && await cat(true) === 'satisfied-imported', 'imported history needs checking unless trusted');
+    const located = (await request('plan', { purchaseIds: ['purchase-2'], policy: {}, incremental: { locationId, include: ['new', 'repair'] }, expectedAccount: account })).entries.find(e => e.fileName === 'slow.epub').status;
+    check(located === 'missing', 'imported history never makes a file present in a checked folder: ' + located);
+    const foreign = { ...exported.manifest, account: { digest: 'f'.repeat(64) }, records: exported.manifest.records.map(r => ({ ...r, fileKey: 'humble:other:' + r.fileKey.split(':').at(-1), expectedSize: 7 })) };
+    const refused = await request('history-import', { text: JSON.stringify(foreign), expectedAccount: account });
+    check(refused.association === 'not-corroborated', 'a foreign history is not offered: ' + refused.association);
+    let threw = false; try { await request('history-import', { text: JSON.stringify(foreign), apply: true, confirmAssociation: true, expectedAccount: account }); } catch { threw = true; }
+    check(threw, 'a foreign history cannot be imported even with confirmation');
+    checks.push('history exports carry no links or account identifiers; re-import is idempotent; imported history needs a check; a foreign history is refused');
+    const { report } = await request('diagnostics');
+    check(report.storage.database.storesWithLinks.length === 0 && report.storage.database.stores.verifications >= 4 && report.storage.database.stores.imports >= 1, 'database link scan: ' + JSON.stringify(report.storage.database));
+    checks.push('no store, including verification and imported history, holds a link');
+    return { checks, locationId };
+  }
+  // Checksum throughput, cancellation, responsiveness and a file changing while it is read.
+  if (phase === 'backup-show') {
+    document.querySelector('[data-view="backup"]').click();
+    await until('summary shown', async () => document.getElementById('dl-backup-summary').textContent.length > 20, 30000);
+    return { checks: ['the Backup view summarizes the checked location'] };
+  }
+  if (phase === 'backup-throughput') {
+    const A = globalThis.LibraryBackupAccess, source = backupView().source;
+    const big = config.firefox ? new File(Array.from({ length: 64 }, () => new Uint8Array(4 * 1024 * 1024).fill(7)), 'large.bin') : await source.file(source.entries.find(e => e.path.endsWith('large.bin')).path);
+    const pool = A.verifier({ workers: 1 }), lags = []; let ticking = true, lastTick = performance.now();
+    const tick = () => { const now = performance.now(); lags.push(now - lastTick); lastTick = now; if (ticking) setTimeout(tick, 16); }; setTimeout(tick, 16);
+    const heap0 = performance.memory?.usedJSHeapSize ?? null; let heapMax = heap0;
+    const sampler = setInterval(() => { if (performance.memory) heapMax = Math.max(heapMax, performance.memory.usedJSHeapSize); }, 50);
+    const t0 = performance.now(), r = await pool.verify(big, ['md5']), ms = performance.now() - t0;
+    ticking = false; clearInterval(sampler);
+    check(r.status === 'complete' && r.bytes === big.size, 'large file hashed: ' + JSON.stringify({ status: r.status, bytes: r.bytes }));
+    // Cancellation: how soon a running read stops.
+    const started = pool.verify(big, ['md5']); await new Promise(res => setTimeout(res, 300)); const c0 = performance.now(); pool.cancel(); const cancelled = await started; const cancelMs = performance.now() - c0;
+    check(cancelled.status === 'cancelled' && !cancelled.digests, 'a cancelled read produces no checksum');
+    pool.close();
+    const sorted = [...lags].sort((a, b) => a - b);
+    return { checks: ['a large file is hashed in bounded slices in a worker; cancellation stops it without a result'], metrics: { bytes: big.size, ms: Math.round(ms), mibPerSecond: +(big.size / 1048576 / (ms / 1000)).toFixed(1),
+      cancelMs: Math.round(cancelMs), mainThreadLagMedianMs: +sorted[Math.floor(sorted.length / 2)].toFixed(1), mainThreadLagMaxMs: +sorted.at(-1).toFixed(1), heapGrowthMiB: heap0 === null ? null : +((heapMax - heap0) / 1048576).toFixed(1) } };
+  }
+  if (phase === 'backup-modify-start') {
+    const source = backupView().source, pool = globalThis.LibraryBackupAccess.verifier({ workers: 1 });
+    const file = await source.file(source.entries.find(e => e.path.endsWith('large.bin')).path);
+    globalThis.hclModified = pool.verify(file, ['md5']).then(r => { pool.close(); return r; });
+    return { checks: [] };
+  }
+  if (phase === 'backup-modify-finish') {
+    const r = await globalThis.hclModified;
+    check(r.status !== 'complete' && !r.digests, 'a file changed during reading gets no checksum: ' + JSON.stringify({ status: r.status, error: r.error }));
+    return { checks: ['a file that changed while being read is reported as changed, never verified (' + r.status + ')'] };
   }
   throw Error('Unknown phase ' + phase);
 }

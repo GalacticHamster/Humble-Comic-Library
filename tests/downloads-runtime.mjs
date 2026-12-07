@@ -15,6 +15,8 @@ import {chromePipe, firefoxMarionette, freePort} from './native-protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), firefox = process.argv.includes('--firefox'), humble = process.argv.includes('--humble');
 const manager = process.argv.includes('--manager'), evidence = process.argv.includes('--evidence');
+// --backup: the Backup view against a synthetic existing backup in a disposable folder.
+const backup = process.argv.includes('--backup');
 // --humble (Chrome): the real content script on an intercepted https://www.humblebundle.com page signs the files.
 if (humble && firefox) throw Error('--humble uses Chrome request interception and runs in Chrome only.');
 const storeFirefox = () => { if (process.platform !== 'win32') return []; try { const l = execFileSync('powershell.exe', ['-NoProfile', '-Command', '(Get-AppxPackage -Name Mozilla.Firefox).InstallLocation'], {windowsHide: true, encoding: 'utf8'}).trim(); return l ? [join(l, 'VFS/ProgramFiles/Firefox Package Root/firefox.exe')] : []; } catch { return []; } };
@@ -23,7 +25,8 @@ let binary; for (const c of candidates.filter(Boolean)) try { await access(c); b
 if (!binary) throw Error(`Set ${firefox ? 'FIREFOX_BIN' : 'CHROME_BIN'} to run installed download checks.`);
 
 const SLOW = 320 * 1024, requests = [];
-const body = (name, size) => { const b = Buffer.alloc(size); for (let i = 0; i < size; i++) b[i] = (i * 31 + name.length) & 255; return b; };
+// Synthetic file contents that differ for every name (distinct volumes never share a checksum).
+const body = (name, size) => { const seed = [...name].reduce((a, c) => a + c.charCodeAt(0), 0), b = Buffer.alloc(size); for (let i = 0; i < size; i++) b[i] = (i * 31 + seed) & 255; return b; };
 const SIZES = {'prose.epub': 1000, 'prose.pdf': 2000, 'comic vol 1.cbz': 3000, 'comic vol 2.cbz': 3000, 'expiring.epub': 1000, 'slow.epub': SLOW, 'cancel.epub': SLOW, 'restart.epub': SLOW};
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1'), name = decodeURIComponent(url.pathname.replace(/^\/files\//u, ''));
@@ -75,6 +78,20 @@ await mkdir(profile); await mkdir(stage); await mkdir(downloads); await mkdir(ex
 let child, driver;
 const checksSource = await readFile(join(root, 'tests/downloads-runtime-checks.js'), 'utf8');
 const config = {port, slowSize: SLOW, firefox};
+// A synthetic backup in the reference backup tool's layout, inside this run's disposable folder.
+const backupDir = join(temporary, 'HumbleBundles_New');
+if (backup) {
+  const {createHash} = await import('node:crypto');
+  config.md5 = Object.fromEntries(Object.entries(SIZES).map(([name, size]) => [name, createHash('md5').update(body(name, size)).digest('hex')]));
+  const shelf = 'Books/Comics/000000_SyntheticShelf';
+  const layout = [[shelf + '/prose.epub', 'prose.epub', 1000], [shelf + '/comic vol 1.cbz', 'comic vol 1.cbz', 3000], [shelf + '/comic vol 2.cbz.part', null, 100],
+    ['Loose copies/prose.pdf', 'prose.pdf', 2000], ['_sync_state/download_log.jsonl', null, 40], ['notes.txt', null, 12]];
+  for (const [path, source, size] of layout) { await mkdir(dirname(join(backupDir, path)), {recursive: true}); await writeFile(join(backupDir, path), source ? body(source, size) : Buffer.alloc(size, 1)); }
+  config.listing = layout.map(([path, source, size]) => ({path: 'HumbleBundles_New/' + path, source, size}));
+  if (!firefox) { await mkdir(join(backupDir, 'big'), {recursive: true}); const fd = await (await import('node:fs/promises')).open(join(backupDir, 'big', 'large.bin'), 'w'); const chunk = Buffer.alloc(4 * 1024 * 1024, 7); for (let i = 0; i < 64; i++) await fd.write(chunk); await fd.close(); }
+}
+const phase5 = join(root, 'audit-artifacts/download-management/phase5');
+async function backupEvidence(name, data) { if (!evidence) return; await mkdir(phase5, {recursive: true}); await writeFile(join(phase5, name), typeof data === 'string' ? data : Buffer.isBuffer(data) ? data : JSON.stringify(data, null, 2)); }
 const replaceOnce = async (file, from, to) => { const p = join(extension, file), s = await readFile(p, 'utf8'); assert.equal(s.split(from).length, 2, `${file} test rewrite must apply exactly once`); await writeFile(p, s.replace(from, to)); };
 try {
   execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(root, 'scripts/package-release.ps1'), '-Target', firefox ? 'Firefox' : 'Chrome', '-OutputDirectory', stage], {windowsHide: true, stdio: 'pipe'});
@@ -144,7 +161,20 @@ try {
     await open(); await enable();
     for (let n = 0; n < 100; n++) { const r = await driver.send('WebDriver:ExecuteAsyncScript', {script: 'chrome.storage.local.get("hclDownloadsExperimental").then(v=>arguments[arguments.length-1](v.hclDownloadsExperimental===true));', args: []}); if ((r.value ?? r) === true) break; await pause(100); }
     log('the page requested and received the optional downloads permission');
-    if (manager) await managerChecks(async () => {
+    if (backup) {
+      const shot = async name => { const r = await driver.send('WebDriver:TakeScreenshot', {full: true}); await backupEvidence(name, Buffer.from(r.value ?? r, 'base64')); };
+      for (const c of (await phaseRunner('backup-prepare')).checks) log(c);
+      for (const c of (await phaseRunner('backup-inject')).checks) log(c);
+      const review = await phaseRunner('backup-review');
+      for (const c of review.checks) log(c);
+      await shot('backup-firefox-plan.png');
+      for (const c of (await phaseRunner('backup-show')).checks) log(c);
+      await shot('backup-firefox-summary.png');
+      const t = await phaseRunner('backup-throughput'); for (const c of t.checks) log(c);
+      console.log('METRICS ' + JSON.stringify(t.metrics)); await backupEvidence('checksum-firefox.json', t.metrics);
+      log('a file changing on disk during reading cannot be produced for an in-page selection in Firefox; covered in Chrome');
+      console.log('Installed Firefox backup checks passed.');
+    } else if (manager) await managerChecks(async () => {
       const r = await driver.send('WebDriver:TakeScreenshot', {full: true}); return r.value ?? r;
     }, open, async () => {
       await driver.send('WebDriver:SetWindowRect', {width: 500, height: 820});
@@ -176,7 +206,37 @@ try {
       for (let n = 0; n < 1600; n++) { const r = await driver.send('Runtime.evaluate', {expression: 'document.documentElement.dataset.hclChecks ?? null', returnByValue: true}, session); if (r.result.value) { const v = JSON.parse(r.result.value); assert.equal(v.error, undefined, v.error); return v; } await pause(250); }
       throw Error(`Installed ${phase} checks did not finish.`);
     };
-    if (manager) await managerChecks(async () => {
+    if (backup) {
+      const shot = async name => { const {cssContentSize} = await driver.send('Page.getLayoutMetrics', {}, session); await backupEvidence(name, Buffer.from((await driver.send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: true, clip: {...cssContentSize, scale: 1}}, session)).data, 'base64')); };
+      for (const c of (await phaseRunner('backup-prepare')).checks) log(c);
+      // A real directory selection: the chooser opened by a click on the folder input is answered
+      // with the disposable backup folder, so the page reads the files from disk.
+      await driver.send('Page.enable', {}, session);
+      await driver.send('Page.setInterceptFileChooserDialog', {enabled: true}, session);
+      let chooser = null; const off = driver.on(e => { if (e.method === 'Page.fileChooserOpened' && e.sessionId === session) chooser = e.params; });
+      await driver.send('Runtime.evaluate', {expression: 'document.getElementById("dl-backup-input").click()', userGesture: true}, session);
+      for (let n = 0; n < 100 && !chooser; n++) await pause(50);
+      off(); assert(chooser?.backendNodeId, 'the folder chooser opened');
+      await driver.send('DOM.setFileInputFiles', {backendNodeId: chooser.backendNodeId, files: [backupDir]}, session);
+      await driver.send('Page.setInterceptFileChooserDialog', {enabled: false}, session);
+      log('the backup folder was chosen through the folder input and read from disk');
+      const review = await phaseRunner('backup-review');
+      for (const c of review.checks) log(c);
+      await shot('backup-chrome-plan.png');
+      for (const c of (await phaseRunner('backup-show')).checks) log(c);
+      await shot('backup-chrome-summary.png');
+      const t = await phaseRunner('backup-throughput'); for (const c of t.checks) log(c);
+      console.log('METRICS ' + JSON.stringify(t.metrics)); await backupEvidence('checksum-chrome.json', t.metrics);
+      // The file changes on disk while it is being read.
+      await phaseRunner('backup-modify-start'); await pause(150);
+      await (await import('node:fs/promises')).appendFile(join(backupDir, 'big', 'large.bin'), Buffer.alloc(1024, 9));
+      for (const c of (await phaseRunner('backup-modify-finish')).checks) log(c);
+      // Nothing was written into the backup folder by the extension.
+      const listed = (await readdir(backupDir, {recursive: true, withFileTypes: true})).filter(e => e.isFile()).map(e => join(e.parentPath ?? e.path, e.name).slice(backupDir.length + 1).replace(/\\/gu, '/')).sort();
+      assert.deepEqual(listed, [...config.listing.map(x => x.path.slice('HumbleBundles_New/'.length)), 'big/large.bin'].sort(), 'the backup folder holds only the files the test created');
+      log('the extension wrote nothing into the checked folder');
+      console.log('Installed Chrome backup checks passed.');
+    } else if (manager) await managerChecks(async () => {
       const {cssContentSize} = await driver.send('Page.getLayoutMetrics', {}, session);
       return (await driver.send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: true,
         clip: {...cssContentSize, scale: 1}}, session)).data;
@@ -218,7 +278,7 @@ try {
     await driver.send('Page.enable', {}, session); await driver.send('Page.reload', {}, session); await ready();
     }
   }
-  if (!humble && !manager) {
+  if (!humble && !manager && !backup) {
   const final = await phaseRunner('restart');
   for (const c of final.checks) log(c);
   // The files themselves, in the disposable download directory.
