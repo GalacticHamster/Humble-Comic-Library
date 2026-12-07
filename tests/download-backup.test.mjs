@@ -119,13 +119,21 @@ test('the reference tool state folder, unsafe paths and oversized listings', () 
   const big = B.buildIndex(Array.from({length: 10}, (_, i) => local(`r/${i}.pdf`, 1)), {limit: 4});
   assert.equal(big.files.length, 4); assert.equal(big.truncated, true);
 });
-test('earlier checksum verification is reused only for the same file, unchanged, with the same provider checksum', () => {
-  const file = {checksums: {md5: 'aa'}}, entry = {path: 'r/a.pdf', size: 10, lastModified: 1700000001000};
-  const prev = {relativePath: 'r/a.pdf', localSize: 10, localModified: 1700000000000, checksum: {algorithm: 'md5', result: 'match', expected: 'aa'}};
-  assert.equal(B.reusable(prev, entry, file), true, 'within filesystem time resolution');
-  assert.equal(B.reusable(prev, entry, file, {force: true}), false, 'a full verification never reuses');
-  for (const changed of [{...entry, size: 11}, {...entry, lastModified: 1700000005000}, {...entry, lastModified: null}, {...entry, path: 'r/b.pdf'}]) assert.equal(B.reusable(prev, changed, file), false);
-  assert.equal(B.reusable(prev, entry, {checksums: {md5: 'bb'}}), false, 'the provider published a new checksum');
+test('earlier checksum verification is reused only within one folder selection, for the same unchanged file and provider checksum', () => {
+  const file = {checksums: {md5: 'aa'}}, entry = {path: 'r/a.pdf', size: 10, lastModified: 1700000000000}, key = 'selection-A';
+  const prev = {relativePath: 'r/a.pdf', localSize: 10, localModified: 1700000000000, selectionKey: key, checksum: {algorithm: 'md5', result: 'match', expected: 'aa'}};
+  assert.equal(B.reusable(prev, entry, file, {selectionKey: key}), true, 'same selection, unchanged');
+  assert.equal(B.reusable(prev, entry, file), false, 'no established selection');
+  assert.equal(B.reusable(prev, entry, file, {selectionKey: 'selection-B'}), false, 'another folder selection, even with the same paths, sizes and times');
+  assert.equal(B.reusable({...prev, selectionKey: null}, entry, file, {selectionKey: key}), false, 'an earlier result without a selection');
+  assert.equal(B.reusable(prev, entry, file, {force: true, selectionKey: key}), false, 'a full verification never reuses');
+  for (const changed of [{...entry, size: 11}, {...entry, lastModified: 1700000001000}, {...entry, lastModified: 1699999999000}, {...entry, lastModified: null}, {...entry, path: 'r/b.pdf'}]) assert.equal(B.reusable(prev, changed, file, {selectionKey: key}), false, JSON.stringify(changed));
+  assert.equal(B.reusable(prev, entry, {checksums: {md5: 'bb'}}, {selectionKey: key}), false, 'the provider published a new checksum');
+});
+test('a checksum result names the provider checksum it was compared with', () => {
+  assert.deepEqual({...B.checksumResult({checksums: {md5: 'AB'}}, {md5: 'ab'})}, {algorithm: 'md5', result: 'match', expected: 'ab'});
+  assert.deepEqual({...B.checksumResult({checksums: {md5: 'ab', sha1: 'cd'}}, {md5: 'ab', sha1: 'ce'})}, {algorithm: 'sha1', result: 'mismatch', expected: 'cd'});
+  assert.equal(B.checksumResult({checksums: {}}, {md5: 'ab'}).result, 'unavailable');
 });
 test('summaries partition states, count overlapping evidence separately, and never claim 100% with gaps', () => {
   const rows = [{state: 'located', expectedSize: 100, size: 'match', checksum: {result: 'match'}}, {state: 'located', expectedSize: 100, size: 'match'}, {state: 'missing', expectedSize: 300}, {state: 'unknown', expectedSize: null}];

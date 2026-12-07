@@ -127,10 +127,16 @@
       const aligned = list.find(c => c.scope);
       if (aligned) { const k = JSON.stringify(aligned.scope); scopeVotes.set(k, (scopeVotes.get(k) ?? 0) + 1); }
     }
-    // The scope: the place most aligned paths agree on (at least 90% of them).
+    // The scope: the place most aligned paths agree on (at least 90% of them), shown by enough files:
+    // a tenth of the files expected there, up to three. One stray file at its expected place never
+    // makes the rest of a large library missing.
     const votes = [...scopeVotes.entries()].sort((a, b) => b[1] - a[1]), total = votes.reduce((n, [, c]) => n + c, 0);
-    const scope = votes.length && votes[0][1] / total >= 0.9 ? JSON.parse(votes[0][0]) : null;
-    const inScope = f => scope !== null && f.paths.some(p => p.layout === scope.layout && (scope.prefix === '' || p.lower.slice(1).join('/').startsWith(norm(scope.prefix) + '/')));
+    const under = s => f => f.paths.some(p => p.layout === s.layout && (s.prefix === '' || p.lower.slice(1).join('/').startsWith(norm(s.prefix) + '/')));
+    const top = votes.length && votes[0][1] / total >= 0.9 ? JSON.parse(votes[0][0]) : null;
+    const scope = top && votes[0][1] >= Math.min(3, Math.max(1, Math.ceil(files.filter(under(top)).length / 10))) ? top : null;
+    // How much of the scope was found, so a mostly empty place can be pointed out.
+    const coverage = { expected: 0, found: 0 };
+    const inScope = f => scope !== null && under(scope)(f);
     for (const [fileKey, r] of results) {
       const f = r.file, list = r.candidates;
       const owned = c => (claims.get(c.entry.id) ?? []).every(o => o.fileKey === fileKey || RANK[o.rank] > RANK[c.rank]) ;
@@ -146,6 +152,7 @@
       else if (complete && inScope(f)) { state = 'missing'; reason = 'not-in-selected-folder'; }
       else { state = 'unknown'; reason = scope === null ? 'scope-undetermined' : complete ? 'outside-selected-scope' : 'listing-incomplete'; }
       r.state = state; r.reason = reason; r.chosen = chosen; r.inScope = inScope(f);
+      if (r.inScope) { coverage.expected++; if (!['missing', 'unknown'].includes(state)) coverage.found++; }
       // Identical published content claimed by another file's expected path: equivalent content,
       // not this file's own copy.
       if (state !== 'located' && f.checksums?.md5) for (const c of list) for (const o of claims.get(c.entry.id) ?? []) {
@@ -153,7 +160,7 @@
         if (o.fileKey !== fileKey && o.rank === 'path' && other?.checksums?.md5 === f.checksums.md5) r.equivalentContent = { fileKey: o.fileKey, path: c.entry.path };
       }
     }
-    return { results, scope, complete, partial: index.partial, ignored: index.ignored, ignoredFolders: index.ignoredFolders, rejected: index.rejected, truncated: index.truncated };
+    return { results, scope, coverage, complete, partial: index.partial, ignored: index.ignored, ignoredFolders: index.ignoredFolders, rejected: index.rejected, truncated: index.truncated };
   }
   const RANK = { path: 0, 'path-renamed': 1, 'name-size': 2, 'name-size-renamed': 3, 'path-size-mismatch': 4 };
 
@@ -163,7 +170,9 @@
   function checksumResult(file, digests) {
     for (const algorithm of ['sha1', 'md5']) {
       const expected = file.checksums?.[algorithm];
-      if (expected && digests?.[algorithm]) return { algorithm, result: digests[algorithm].toLowerCase() === expected.toLowerCase() ? 'match' : 'mismatch' };
+      // expected: the provider checksum compared against, so a result is never recorded against a
+      // checksum the provider published later.
+      if (expected && digests?.[algorithm]) return { algorithm, result: digests[algorithm].toLowerCase() === expected.toLowerCase() ? 'match' : 'mismatch', expected: expected.toLowerCase() };
     }
     return { algorithm: null, result: 'unavailable' };
   }
@@ -186,15 +195,18 @@
   }
 
   // ---------------------------------------------------------------- reuse of earlier verification
-  // An earlier checksum verification of the same file at the same place may be reused when the size
-  // and modification time are unchanged and the provider checksum is the same. Reused evidence is
-  // labelled as such; a requested full verification never reuses.
-  function reusable(previous, entry, file, { force = false } = {}) {
-    if (force || !previous || previous.checksum?.result !== 'match') return false;
+  // An earlier checksum verification may be reused only within the same folder selection (a kept
+  // folder the browser confirmed is the one checked before: selectionKey), for the same path, size,
+  // exact modification time and provider checksum. A newly chosen folder never reuses, even under
+  // the same location name: another drive can hold the same paths, sizes and times. Size and time
+  // cannot show that contents are unchanged, so reuse is labelled as such and a requested full
+  // verification never reuses.
+  function reusable(previous, entry, file, { force = false, selectionKey = null } = {}) {
+    if (force || !selectionKey || !previous || previous.checksum?.result !== 'match') return false;
+    if (previous.selectionKey !== selectionKey) return false;
     if (previous.relativePath !== entry.path || previous.localSize !== entry.size) return false;
-    if (previous.localModified == null || entry.lastModified == null) return false;
-    // Filesystem time resolution differs (FAT: 2 s); a larger difference is a change.
-    if (Math.abs(previous.localModified - entry.lastModified) > 2000) return false;
+    // The same browser reports the same time for an unchanged file; any difference is a change.
+    if (previous.localModified == null || previous.localModified !== entry.lastModified) return false;
     const now = file.checksums?.[previous.checksum.algorithm];
     return Boolean(now) && now.toLowerCase() === previous.checksum.expected?.toLowerCase();
   }

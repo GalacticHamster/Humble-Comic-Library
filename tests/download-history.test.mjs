@@ -52,15 +52,20 @@ test('unsafe or malformed records are rejected individually; duplicates and conf
   const seven = v.manifest.records.find(r => r.fileKey === 'humble:x:7');
   assert.equal(seven.downloadId, undefined); assert.equal(seven.url, undefined);
 });
-test('account association: automatic only for the same account; otherwise corroborated and confirmed', () => {
+test('account association: only the same account; matching files never establish identity', () => {
   const v = Hy.validate(manifest(), {provider: 'humble'}).manifest;
+  // Every installation of one account (another browser, a reinstall) has the same digest.
   assert.equal(Hy.association(v, {accountDigest: DIGEST, localFiles: files}).status, 'same-account');
-  // Another installation of the same account (different local identifiers, digest differs): corroborated by the files.
   const local = new Map(Array.from({length: 12}, (_, i) => [file(i + 1).fileKey, file(i + 1)]));
   const many = Hy.validate(manifest({history: Array.from({length: 12}, (_, i) => history(i + 1)), files: local}), {provider: 'humble'}).manifest;
-  assert.equal(Hy.association(many, {accountDigest: OTHER, localFiles: local}).status, 'needs-confirmation');
-  // A manifest from a different account: its files are not this account's.
-  assert.equal(Hy.association(many, {accountDigest: OTHER, localFiles: new Map()}).status, 'not-corroborated');
+  // Another account with exactly the same files (customers of one bundle receive identical files):
+  // the overlap is reported, never an association.
+  const overlap = Hy.association(many, {accountDigest: OTHER, localFiles: local});
+  assert.equal(overlap.status, 'other-account'); assert.deepEqual({...overlap.overlap}, {records: 12, known: 12, agree: 12});
+  assert.equal(Hy.association(many, {accountDigest: OTHER, localFiles: new Map()}).status, 'other-account');
+  // A manifest of one matching record, and one with only common files: still another account.
+  const one = Hy.validate(manifest({history: [history(1)], files: new Map([[file(1).fileKey, file(1)]])}), {provider: 'humble'}).manifest;
+  assert.equal(Hy.association(one, {accountDigest: OTHER, localFiles: local}).status, 'other-account');
 });
 test('conflicting provider facts are kept apart; unknown files wait for metadata; history never becomes presence', () => {
   const v = Hy.validate(manifest(), {provider: 'humble'}).manifest;

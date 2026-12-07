@@ -458,7 +458,7 @@ async function installedDownloadChecks(phase, config) {
     check(located === 'missing', 'imported history never makes a file present in a checked folder: ' + located);
     const foreign = { ...exported.manifest, account: { digest: 'f'.repeat(64) }, records: exported.manifest.records.map(r => ({ ...r, fileKey: 'humble:other:' + r.fileKey.split(':').at(-1), expectedSize: 7 })) };
     const refused = await request('history-import', { text: JSON.stringify(foreign), expectedAccount: account });
-    check(refused.association === 'not-corroborated', 'a foreign history is not offered: ' + refused.association);
+    check(refused.association === 'other-account', 'a foreign history is not offered: ' + refused.association);
     let threw = false; try { await request('history-import', { text: JSON.stringify(foreign), apply: true, confirmAssociation: true, expectedAccount: account }); } catch { threw = true; }
     check(threw, 'a foreign history cannot be imported even with confirmation');
     checks.push('history exports carry no links or account identifiers; re-import is idempotent; imported history needs a check; a foreign history is refused');
@@ -473,6 +473,66 @@ async function installedDownloadChecks(phase, config) {
     await until('summary shown', async () => document.getElementById('dl-backup-summary').textContent.length > 20, 30000);
     return { checks: ['the Backup view summarizes the checked location'] };
   }
+  // Folder continuity: a different folder with the same paths, sizes and times as one checked
+  // before (drive A, then drive B under the same location name) never inherits its checksums.
+  if (phase === 'backup-continuity') {
+    const view = backupView(), level = document.getElementById('dl-backup-level');
+    // Later phases read the folder the backup check used.
+    globalThis.backupSourceForLaterPhases = view.source;
+    const body = (name, size, salt) => { const seed = [...name].reduce((a, c) => a + c.charCodeAt(0), 0) + salt, b = new Uint8Array(size); for (let i = 0; i < size; i++) b[i] = (i * 31 + seed) & 255; return b; };
+    // salt 0: the contents the synthetic provider serves; salt 1: other contents, same sizes and times.
+    const sourceOf = salt => { const files = new Map(), entries = []; for (const e of config.listing) { const f = new File([e.source ? body(e.source, e.size, salt) : new Uint8Array(e.size).fill(1)], e.path.split('/').at(-1), { lastModified: 1700000000000 }); files.set(e.path, f); entries.push({ path: e.path, size: f.size, lastModified: f.lastModified }); } return { kind: 'input', root: entries[0].path.split('/')[0], entries, complete: true, errors: 0, file: async p => files.get(p) ?? null }; };
+    const location = await request('backup-location-save', { label: 'Primary Backup', rootName: 'HumbleBundles_New' });
+    await view.loadLocations(location.id);
+    const run = async (source, selection, lvl) => { level.value = lvl; await view.runWith(source, location.id, selection); check(view.review, 'check finished: ' + document.getElementById('dl-backup-progress').textContent); return view.review; };
+    const save = async () => { document.getElementById('dl-backup-apply').click(); await until('results saved', async () => !view.review, 30000); };
+    const row = (r, name) => r.rows.find(x => x.fileName === name), matched = r => r.rows.filter(x => x.checksum?.result === 'match');
+    const A = { key: 'continuity-drive-A', continuity: 'same-handle' };
+    let r = await run(sourceOf(0), A, 'full');
+    check(matched(r).length >= 2 && matched(r).every(x => x.method === 'fresh') && !r.notes.reused, 'drive A: every checksum calculated: ' + JSON.stringify(r.notes));
+    await save();
+    r = await run(sourceOf(0), A, 'full');
+    check(r.notes.reused >= 1 && matched(r).some(x => x.method === 'fresh') && matched(r).filter(x => x.method === 'reused').length === r.notes.reused && !r.notes.reuseRefused,
+      'the same kept folder again: earlier results reused after a fresh sample matched: ' + JSON.stringify(r.notes));
+    checks.push('a kept folder checked again reuses earlier checksums only after a fresh sample matches, and labels them as reused');
+    await save();
+    r = await run(sourceOf(1), { key: 'continuity-drive-B', continuity: 'different' }, 'full');
+    check(!r.notes.reused && row(r, 'prose.epub').state === 'mismatch' && row(r, 'prose.epub').checksum?.result === 'mismatch' && matched(r).length === 0,
+      'drive B chosen under the same location: nothing reused, different contents found: ' + JSON.stringify([r.notes, row(r, 'prose.epub')]));
+    checks.push('drive B under the same location name (same paths, sizes, times; other contents): no earlier checksum reused, the differences are found');
+    r = await run(sourceOf(1), A, 'full');
+    check(r.notes.reuseRefused && !r.notes.reused && row(r, 'prose.epub').checksum?.result === 'mismatch' && matched(r).length === 0,
+      'drive B where the browser reports the kept folder (same mount point): the sample differs, nothing reused: ' + JSON.stringify(r.notes));
+    checks.push('a different drive at the place of the kept folder: the fresh sample differs, so no earlier result is reused');
+    r = await run(sourceOf(0), { key: 'continuity-input-C', continuity: 'unknown' }, 'quick');
+    check(matched(r).length === 0 && row(r, 'prose.epub').state === 'located', 'a quick check through a folder input calculates and reuses nothing');
+    await save();
+    const s = await request('backup-summary', { locationId: location.id, expectedAccount: ACCOUNT });
+    check(s.evidence.checksumVerified === 0 && s.evidence.checksumEarlierOnly >= 2 && s.evidence.sizeMatched >= 2, 'earlier checksums stay earlier evidence, not results of the latest check: ' + JSON.stringify(s.evidence));
+    checks.push('after a quick check of a folder not confirmed as the same, earlier checksum matches are reported as earlier evidence only');
+    // The background refuses a reuse claim that does not continue an earlier match of the same selection.
+    const expected = (await request('backup-expected', { locationId: location.id, page: 0, expectedAccount: ACCOUNT })).files.find(f => f.fileName === 'prose.epub');
+    const claim = { fileKey: expected.fileKey, state: 'located', reason: 'expected-path', match: 'expected-path', relativePath: expected.previous.relativePath, localSize: expected.previous.localSize, localModified: expected.previous.localModified, size: 'match',
+      checksum: { algorithm: 'md5', result: 'match', expected: expected.checksums.md5 }, method: 'reused' };
+    await request('backup-apply', { locationId: location.id, selection: { key: 'continuity-drive-D', continuity: 'same-handle' }, results: [claim], expectedAccount: ACCOUNT });
+    const after = (await request('backup-expected', { locationId: location.id, page: 0, expectedAccount: ACCOUNT })).files.find(f => f.fileName === 'prose.epub').previous;
+    check(after.checksum === null && after.earlier?.expected === expected.checksums.md5, 'a reuse claim without continuity is not recorded as a checksum: ' + JSON.stringify(after));
+    await request('backup-apply', { locationId: location.id, selection: { key: 'continuity-drive-D', continuity: 'unknown' }, results: [{ ...claim, method: 'fresh', checksum: { ...claim.checksum, expected: 'f'.repeat(32) } }], expectedAccount: ACCOUNT });
+    check((await request('backup-expected', { locationId: location.id, page: 0, expectedAccount: ACCOUNT })).files.find(f => f.fileName === 'prose.epub').previous.checksum === null, 'a result against a checksum Humble no longer lists is not recorded');
+    checks.push('the background records no reused checksum without continuity and no match against a provider checksum that changed');
+    // The folder comparison with real directory handles (origin-private file system, both browsers).
+    const root = await navigator.storage.getDirectory(), dir = async (...names) => { let d = root; for (const n of names) d = await d.getDirectoryHandle(n, { create: true }); return d; };
+    const dA = await dir('continuity-A', 'Backup'), dB = await dir('continuity-B', 'Backup'), dA2 = await dir('continuity-A', 'Backup');
+    const kept = { handle: dA, key: 'continuity-kept-A' };
+    const same = await view.selectionFor(kept, dA2), other = await view.selectionFor(kept, dB), legacy = await view.selectionFor({ handle: dA, key: null }, dA2), first = await view.selectionFor(null, dA);
+    check(same.continuity === 'same-entry' && same.key === kept.key, 'the same folder chosen again keeps its selection: ' + JSON.stringify(same));
+    check(other.continuity === 'different' && other.key !== kept.key && dB.name === dA.name, 'another folder with the same name is a new selection: ' + JSON.stringify(other));
+    check(legacy.continuity === 'different' && first.continuity === 'new', 'a kept folder without a selection key, and a first folder, start new selections');
+    await root.removeEntry('continuity-A', { recursive: true }); await root.removeEntry('continuity-B', { recursive: true });
+    checks.push('real directory handles: the same folder keeps its selection; another folder with the same name does not');
+    await request('backup-location-remove', { id: location.id, expectedAccount: ACCOUNT });
+    return { checks };
+  }
   if (phase === 'backup-export') return { checks: [], manifest: (await request('history-export', { expectedAccount: ACCOUNT })).manifest };
   // A history exported by the other browser, for the same (synthetic) account.
   if (phase === 'backup-cross') {
@@ -485,7 +545,7 @@ async function installedDownloadChecks(phase, config) {
     return { checks: ['a history exported by the other browser imports as the same account from another installation, once'] };
   }
   if (phase === 'backup-throughput') {
-    const A = globalThis.LibraryBackupAccess, source = backupView().source;
+    const A = globalThis.LibraryBackupAccess, source = globalThis.backupSourceForLaterPhases ?? backupView().source;
     const big = config.firefox ? new File(Array.from({ length: 64 }, () => new Uint8Array(4 * 1024 * 1024).fill(7)), 'large.bin') : await source.file(source.entries.find(e => e.path.endsWith('large.bin')).path);
     const pool = A.verifier({ workers: 1 }), lags = []; let ticking = true, lastTick = performance.now();
     const tick = () => { const now = performance.now(); lags.push(now - lastTick); lastTick = now; if (ticking) setTimeout(tick, 16); }; setTimeout(tick, 16);
@@ -503,7 +563,7 @@ async function installedDownloadChecks(phase, config) {
       cancelMs: Math.round(cancelMs), mainThreadLagMedianMs: +sorted[Math.floor(sorted.length / 2)].toFixed(1), mainThreadLagMaxMs: +sorted.at(-1).toFixed(1), heapGrowthMiB: heap0 === null ? null : +((heapMax - heap0) / 1048576).toFixed(1) } };
   }
   if (phase === 'backup-modify-start') {
-    const source = backupView().source, pool = globalThis.LibraryBackupAccess.verifier({ workers: 1 });
+    const source = globalThis.backupSourceForLaterPhases ?? backupView().source, pool = globalThis.LibraryBackupAccess.verifier({ workers: 1 });
     const file = await source.file(source.entries.find(e => e.path.endsWith('large.bin')).path);
     globalThis.hclModified = pool.verify(file, ['md5']).then(r => { pool.close(); return r; });
     return { checks: [] };

@@ -92,17 +92,53 @@ test('importing history never queues, never releases held work, and adds no file
   assert(!after.entries.some(e => e.fileName === 'unlisted.epub'), 'an imported record is never a file to download');
   assert.deepEqual(copy(after.entries.map(e => [e.fileName, e.status])), [['prose.epub', 'queued'], ['comic.cbz', 'needs-verification'], ['later.epub', 'needs-verification']]);
 });
-test('history from another account is refused; a manifest’s browser IDs are never kept', async () => {
+test('history from another account is refused, even with exactly this account’s files; browser IDs are never kept', async () => {
   const b = await background(), m = await exported(b);
   const foreign = {...m, account: {digest: 'f'.repeat(64)}, records: [{fileKey: 'humble:x:1', fileName: 'x.epub', expectedSize: 1, checksums: {}, completion: {evidence: 'browser-reported-complete', completedAt: '2026-01-01T00:00:00.000Z'}, downloadId: 1, verifications: []}]};
-  await assert.rejects(b.request('history-import', {text: JSON.stringify(foreign), apply: true, confirmAssociation: true, expectedAccount: ACCOUNT}), /does not match/u);
-  // The same files as this account's, from another installation: offered only with confirmation.
-  const other = {...m, account: {digest: 'e'.repeat(64)}, source: {id: '88888888-0000-4000-8000-000000000000'}, records: b.files.map(f => ({fileKey: f.fileKey, fileName: f.fileName, expectedSize: f.expectedSize, checksums: f.checksums, completion: null, downloadId: 7, verifications: []}))};
-  assert.equal((await b.request('history-import', {text: JSON.stringify(other), expectedAccount: ACCOUNT})).association, 'needs-confirmation');
-  await assert.rejects(b.request('history-import', {text: JSON.stringify(other), apply: true, expectedAccount: ACCOUNT}), /Confirm/u);
-  await b.request('history-import', {text: JSON.stringify(other), apply: true, confirmAssociation: true, expectedAccount: ACCOUNT});
+  await assert.rejects(b.request('history-import', {text: JSON.stringify(foreign), apply: true, expectedAccount: ACCOUNT}), /another Humble account/u);
+  // Another account that owns the same bundle: identical files, sizes and checksums, with completions.
+  const twin = {...m, account: {digest: 'e'.repeat(64)}, source: {id: '88888888-0000-4000-8000-000000000000'},
+    records: b.files.map(f => ({fileKey: f.fileKey, fileName: f.fileName, expectedSize: f.expectedSize, checksums: f.checksums, completion: {evidence: 'browser-reported-complete', completedAt: '2026-01-01T00:00:00.000Z'}, downloadId: 7, verifications: [{location: 'Elsewhere', state: 'located', relativePath: 'x/' + f.fileName, size: 'match', checksum: {algorithm: 'md5', result: 'match'}, observedAt: '2026-01-01T00:00:00.000Z'}]}))};
+  const preview = await b.request('history-import', {text: JSON.stringify(twin), expectedAccount: ACCOUNT});
+  assert.equal(preview.association, 'other-account'); assert.equal(preview.overlap.agree, b.files.length);
+  await assert.rejects(b.request('history-import', {text: JSON.stringify(twin), apply: true, confirmAssociation: true, expectedAccount: ACCOUNT}), /another Humble account/u);
+  assert.equal(b.db.snapshot().imports?.length ?? 0, 0, 'nothing was imported');
+  const plan = await b.request('plan', {purchaseIds: IDS, policy: {}, incremental: {include: ['new', 'repair'], trustImported: true}, expectedAccount: ACCOUNT});
+  assert(plan.entries.every(e => e.status === 'not-recorded'), 'no file counts as downloaded: ' + JSON.stringify(copy(plan.entries.map(e => e.status))));
+  assert.equal(b.downloads.calls.filter(c => c.op === 'download').length, 0, 'nothing was started');
+  // Same account from another installation: imported, and its browser IDs are not kept.
+  const own = {...twin, account: m.account};
+  await b.request('history-import', {text: JSON.stringify(own), apply: true, expectedAccount: ACCOUNT});
   const stored = JSON.stringify(b.db.snapshot().imports);
-  assert(!stored.includes('downloadId'), 'no browser download ID was stored');
+  assert(stored.length > 2 && !stored.includes('downloadId'), 'no browser download ID was stored');
+});
+test('checksum results are recorded only against the current provider checksum and only reused within one selection', async () => {
+  const b = await background(), [f] = b.files, location = await b.request('backup-location-save', {label: 'Primary Backup', rootName: 'B'});
+  const row = (extra = {}) => ({fileKey: f.fileKey, state: 'located', reason: 'expected-path', match: 'expected-path', relativePath: 'B/x/' + f.fileName, localSize: f.expectedSize, localModified: 1700000000000, size: 'match',
+    checksum: {algorithm: 'md5', result: 'match', expected: f.checksums.md5}, method: 'fresh', ...extra});
+  const apply = (selection, extra) => b.request('backup-apply', {locationId: location.id, selection, results: [row(extra)], expectedAccount: ACCOUNT});
+  const stored = async () => (await b.request('backup-expected', {locationId: location.id, page: 0, expectedAccount: ACCOUNT})).files.find(x => x.fileKey === f.fileKey).previous;
+  const A = {key: 'selection-A-0001', continuity: 'same-handle'};
+  // A stale provider checksum (the file changed at the provider after the comparison).
+  await apply(A, {checksum: {algorithm: 'md5', result: 'match', expected: 'f'.repeat(32)}});
+  assert.equal(await stored(), null, 'a result against a checksum Humble no longer lists is not recorded');
+  await apply(A);
+  let v = await stored();
+  assert.equal(v.checksum.result, 'match'); assert.equal(v.method, 'fresh'); assert.equal(v.selectionKey, A.key); assert.equal(v.continuity, 'same-handle');
+  // Reuse continues an earlier match of the same selection, same path, size and time only.
+  await apply(A, {method: 'reused'}); assert.equal((await stored()).method, 'reused');
+  for (const [selection, extra, why] of [[{key: 'selection-B-0001', continuity: 'same-handle'}, {}, 'another selection'], [{key: A.key, continuity: 'unknown'}, {}, 'continuity not established'],
+    [A, {localModified: 1700000001000}, 'another modification time'], [A, {localSize: f.expectedSize + 1}, 'another size'], [null, {}, 'no selection']]) {
+    await apply(A);
+    await apply(selection, {method: 'reused', ...extra});
+    v = await stored();
+    assert.equal(v.checksum, null, why); assert.equal(v.earlier?.expected, f.checksums.md5, why + ': the earlier match stays earlier evidence');
+  }
+  // Earlier evidence is reported apart from results of the latest check.
+  const s = await b.request('backup-summary', {locationId: location.id, expectedAccount: ACCOUNT});
+  assert.equal(s.evidence.checksumVerified, 0); assert.equal(s.evidence.checksumEarlierOnly, 1);
+  await apply(A); const s2 = await b.request('backup-summary', {locationId: location.id, expectedAccount: ACCOUNT});
+  assert.deepEqual([s2.evidence.checksumVerified, s2.evidence.checksumFresh, s2.evidence.checksumReused, s2.evidence.checksumEarlierOnly], [1, 1, 0, 0]);
 });
 test('negative control: without corroboration, a foreign account’s history would be admitted', async () => {
   const source = fs.readFileSync(new URL('../download-history.js', import.meta.url), 'utf8'), from = "if (manifest.accountDigest === accountDigest) return";
@@ -115,7 +151,8 @@ test('verification results are accepted only for this account’s files, with sa
   const b = await background(), [prose] = b.files;
   const loc = await b.request('backup-location-save', {label: 'Drive', rootName: 'Backup'});
   const r = await b.request('backup-apply', {locationId: loc.id, expectedAccount: ACCOUNT, results: [
-    {fileKey: prose.fileKey, state: 'located', relativePath: 'Backup/prose.epub', size: 'match', checksum: {algorithm: 'md5', result: 'match'}},
+    {fileKey: prose.fileKey, state: 'located', relativePath: 'Backup/prose.epub', size: 'match', checksum: {algorithm: 'md5', result: 'match', expected: prose.checksums.md5}},
+    {fileKey: b.files[1].fileKey, state: 'located', relativePath: 'Backup/comic.cbz', checksum: {algorithm: 'md5', result: 'match'}},
     {fileKey: 'humble:other-account:f1', state: 'located', relativePath: 'Backup/x.epub'},
     {fileKey: b.files[1].fileKey, state: 'located', relativePath: '../outside/comic.cbz'},
     {fileKey: b.files[2].fileKey, state: 'located', relativePath: 'Backup/later.epub', checksum: {algorithm: 'sha1', result: 'match'}},
@@ -131,4 +168,44 @@ test('a check of a location never counts for another location', async () => {
   await b.request('backup-apply', {locationId: c.id, expectedAccount: ACCOUNT, results: [{fileKey: prose.fileKey, state: 'missing'}], check: {id: 'check-b', complete: true}});
   const cat = async id => (await b.request('plan', {purchaseIds: IDS, policy: {}, incremental: {locationId: id, include: ['new', 'repair']}, expectedAccount: ACCOUNT})).entries.find(e => e.fileName === 'prose.epub').status;
   assert.equal(await cat(a.id), 'satisfied'); assert.equal(await cat(c.id), 'not-recorded', 'never downloaded here, so not a repair, and not present on drive B');
+});
+
+// Negative controls for the verification and history safeguards: each is removed from a copy of
+// the background, and the scenario it protects must then go wrong.
+function withoutSafeguard(from, to) {
+  const source = fs.readFileSync(new URL('../download-background.js', import.meta.url), 'utf8');
+  assert.equal(source.split(from).length, 2, 'the safeguard exists once: ' + from.slice(0, 60));
+  return background({sources: {'download-background.js': source.replace(from, () => to)}});
+}
+const verifiedRow = (f, extra = {}) => ({fileKey: f.fileKey, state: 'located', reason: 'expected-path', match: 'expected-path', relativePath: 'B/x/' + f.fileName, localSize: f.expectedSize, localModified: 1700000000000, size: 'match',
+  checksum: {algorithm: 'md5', result: 'match', expected: f.checksums.md5}, method: 'fresh', ...extra});
+test('negative control: without the continuity check, a reuse claim from another folder selection would be recorded as verified', async () => {
+  const b = await withoutSafeguard("if (method === 'reused' && !(continuous && prior?.selectionKey === selection.key", "if (method === 'reused' && false && !(continuous && prior?.selectionKey === selection.key"), [f] = b.files;
+  const loc = await b.request('backup-location-save', {label: 'Primary Backup', rootName: 'B'});
+  await b.request('backup-apply', {locationId: loc.id, selection: {key: 'drive-A-0001', continuity: 'same-handle'}, results: [verifiedRow(f)], expectedAccount: ACCOUNT});
+  await b.request('backup-apply', {locationId: loc.id, selection: {key: 'drive-B-0001', continuity: 'different'}, results: [verifiedRow(f, {method: 'reused'})], expectedAccount: ACCOUNT});
+  const v = (await b.request('backup-expected', {locationId: loc.id, page: 0, expectedAccount: ACCOUNT})).files.find(x => x.fileKey === f.fileKey).previous;
+  assert.equal(v.checksum?.result, 'match', 'the continuity check is what refuses it');
+});
+test('negative control: without the provider checksum comparison, a result for an older file version would be recorded', async () => {
+  const b = await withoutSafeguard("if (r.checksum != null && !(current && ['match', 'mismatch'].includes(r.checksum.result) && typeof r.checksum.expected === 'string' && r.checksum.expected.toLowerCase() === current)) continue;", ''), [f] = b.files;
+  const loc = await b.request('backup-location-save', {label: 'Primary Backup', rootName: 'B'});
+  await b.request('backup-apply', {locationId: loc.id, selection: {key: 'drive-A-0001', continuity: 'same-handle'}, results: [verifiedRow(f, {checksum: {algorithm: 'md5', result: 'match', expected: 'f'.repeat(32)}})], expectedAccount: ACCOUNT});
+  const v = (await b.request('backup-expected', {locationId: loc.id, page: 0, expectedAccount: ACCOUNT})).files.find(x => x.fileKey === f.fileKey).previous;
+  assert.equal(v?.checksum?.result, 'match', 'the comparison is what refuses it');
+});
+test('negative control: without the account check, another account’s history would suppress downloads', async () => {
+  const b = await withoutSafeguard("if (association.status !== 'same-account') throw Error('This history belongs to another Humble account. It was not imported.');", ''), m = await exported(b);
+  const twin = {...m, account: {digest: 'e'.repeat(64)}, source: {id: '88888888-0000-4000-8000-000000000000'},
+    records: b.files.map(f => ({fileKey: f.fileKey, fileName: f.fileName, expectedSize: f.expectedSize, checksums: f.checksums, completion: {evidence: 'browser-reported-complete', completedAt: '2026-01-01T00:00:00.000Z'}, verifications: []}))};
+  await b.request('history-import', {text: JSON.stringify(twin), apply: true, expectedAccount: ACCOUNT});
+  // Stored as another account's history: the categories ignore it even without the import check.
+  const plan = await b.request('plan', {purchaseIds: IDS, policy: {}, incremental: {include: ['new'], trustImported: true}, expectedAccount: ACCOUNT});
+  assert(plan.entries.every(e => e.status === 'not-recorded'), 'only same-account history counts: ' + JSON.stringify(copy(plan.entries.map(e => e.status))));
+  // With the category filter removed as well, it would count as this account's downloads.
+  const source = fs.readFileSync(new URL('../download-background.js', import.meta.url), 'utf8');
+  const both = await background({sources: {'download-background.js': source.replace("if (association.status !== 'same-account') throw Error('This history belongs to another Humble account. It was not imported.');", '').replace(".filter(i => i.association === 'same-account')", '')}});
+  await both.request('history-import', {text: JSON.stringify({...twin, account: {digest: 'e'.repeat(64)}}), apply: true, expectedAccount: ACCOUNT});
+  const suppressed = await both.request('plan', {purchaseIds: IDS, policy: {}, incremental: {include: ['new'], trustImported: true}, expectedAccount: ACCOUNT});
+  assert(suppressed.entries.some(e => e.status === 'satisfied-imported'), 'both checks are what keep it out');
 });

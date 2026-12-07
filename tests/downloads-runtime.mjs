@@ -180,6 +180,7 @@ try {
       for (const c of (await phaseRunner('backup-show')).checks) log(c);
       await shot('backup-firefox-summary.png');
       await crossBrowser('firefox', 'chrome');
+      for (const c of (await phaseRunner('backup-continuity')).checks) log(c);
       const t = await phaseRunner('backup-throughput'); for (const c of t.checks) log(c);
       console.log('METRICS ' + JSON.stringify(t.metrics)); await backupEvidence('checksum-firefox.json', t.metrics);
       log('a file changing on disk during reading cannot be produced for an in-page selection in Firefox; covered in Chrome');
@@ -237,6 +238,7 @@ try {
       for (const c of (await phaseRunner('backup-show')).checks) log(c);
       await shot('backup-chrome-summary.png');
       await crossBrowser('chrome', 'firefox');
+      for (const c of (await phaseRunner('backup-continuity')).checks) log(c);
       const t = await phaseRunner('backup-throughput'); for (const c of t.checks) log(c);
       console.log('METRICS ' + JSON.stringify(t.metrics)); await backupEvidence('checksum-chrome.json', t.metrics);
       // The file changes on disk while it is being read.

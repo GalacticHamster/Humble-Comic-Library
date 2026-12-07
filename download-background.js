@@ -157,6 +157,8 @@
       return out;
     });
   }
+  // How a checked folder relates to the folder checked before (see downloads-backup.js).
+  const SELECTION_CONTINUITY = ['same-handle', 'same-entry', 'different', 'new', 'unknown'];
   // A random identifier of this installation, so repeated imports of one export are recognized.
   async function installationId(db) {
     return db.tx(['control'], 'readwrite', async t => { const c = await t.get('control', 'installation'); if (c?.id) return c.id; const id = crypto.randomUUID(); await t.put('control', { key: 'installation', id }); return id; });
@@ -175,7 +177,8 @@
     const { imports, verifications, failed, lastCheck } = await db.tx(['imports', 'verifications', 'queue', 'checks'], 'readonly', async t => {
       const imports = new Map(), verifications = new Map(), failed = new Set();
       for (const k of keys) {
-        const all = (await t.query('imports', { prefix: [inv.accountId, k] })).filter(i => i.association !== 'not-corroborated');
+        // Only history of this same account counts (see LibraryDownloadHistory.association).
+        const all = (await t.query('imports', { prefix: [inv.accountId, k] })).filter(i => i.association === 'same-account');
         if (all.length) imports.set(k, all.find(i => !i.conflict) ?? all[0]);
         if (locationId) { const v = await t.get('verifications', [inv.accountId, locationId, k]); if (v) verifications.set(k, v); }
         const q = await t.query('queue', { index: 'file', prefix: [inv.accountId, k] });
@@ -476,11 +479,19 @@
     },
     // Records what a check found. Results were reviewed on the page; every file must belong to the
     // active account, and every path must be relative to the selected folder.
-    async 'backup-apply'({ db }, { locationId, check, results, expectedAccount }) {
+    // selection: { key, continuity } of the folder selection that was checked (see downloads-backup.js).
+    // A checksum result is kept only against the provider checksum it was compared with, if that is
+    // still the provider's checksum. A reused result is kept only if it continues an earlier match of
+    // the same file in the same, established folder selection. An earlier match this check did not
+    // repeat stays as earlier evidence, never as a result of this check.
+    async 'backup-apply'({ db }, { locationId, check, results, selection: rawSelection = null, expectedAccount }) {
       const accountId = await account();
       if (!accountId || accountId !== expectedAccount) throw Error('The saved account changed. Check the folder again.');
       if (typeof locationId !== 'string' || !Array.isArray(results) || results.length > 20000) throw Error('Invalid verification results.');
       const STATES = new Set(['located', 'mismatch', 'missing', 'ambiguous', 'probable', 'needs-checksum', 'unknown']);
+      const selection = rawSelection && typeof rawSelection.key === 'string' && /^[A-Za-z0-9-]{8,64}$/u.test(rawSelection.key) && SELECTION_CONTINUITY.includes(rawSelection.continuity)
+        ? { key: rawSelection.key, continuity: rawSelection.continuity } : null;
+      const continuous = Boolean(selection) && ['same-handle', 'same-entry'].includes(selection.continuity);
       return db.tx(['verifications', 'files', 'locations', 'checks'], 'readwrite', async t => {
         if (locationId !== BROWSER_LOCATION && !await t.get('locations', locationId)) throw Error('This backup location was removed.');
         let written = 0;
@@ -489,17 +500,27 @@
           if (!r || typeof r.fileKey !== 'string' || !STATES.has(r.state)) continue;
           const f = await t.get('files', [accountId, r.fileKey]); if (!f) continue;
           const path = r.relativePath == null ? null : Hy.relativePath(r.relativePath); if (r.relativePath != null && !path) continue;
-          const checksum = r.checksum && ['md5', 'sha1'].includes(r.checksum.algorithm) && ['match', 'mismatch'].includes(r.checksum.result) ? { algorithm: r.checksum.algorithm, result: r.checksum.result, expected: f.checksums?.[r.checksum.algorithm] ?? null } : null;
-          // A verified checksum must be one the provider published for this file.
-          if (checksum && !checksum.expected) continue;
+          const localSize = Number.isSafeInteger(r.localSize) ? r.localSize : null, localModified = Number.isFinite(r.localModified) ? r.localModified : null;
+          const current = r.checksum && ['md5', 'sha1'].includes(r.checksum.algorithm) ? f.checksums?.[r.checksum.algorithm]?.toLowerCase() ?? null : null;
+          // A checksum result must be one the provider published for this file, compared with the
+          // checksum the provider lists now: a result against an earlier provider version describes
+          // another file version and is not recorded.
+          if (r.checksum != null && !(current && ['match', 'mismatch'].includes(r.checksum.result) && typeof r.checksum.expected === 'string' && r.checksum.expected.toLowerCase() === current)) continue;
+          let checksum = r.checksum ? { algorithm: r.checksum.algorithm, result: r.checksum.result, expected: current } : null;
+          const prior = await t.get('verifications', [accountId, locationId, r.fileKey]);
+          let method = checksum ? (r.method === 'reused' ? 'reused' : 'fresh') : null;
+          if (method === 'reused' && !(continuous && prior?.selectionKey === selection.key && prior.checksum?.result === 'match' && prior.checksum.expected === checksum.expected &&
+            prior.relativePath === path && prior.localSize === localSize && prior.localModified === localModified)) { checksum = null; method = null; }
+          const earlier = checksum ? null : prior?.checksum?.result === 'match' ? { algorithm: prior.checksum.algorithm, expected: prior.checksum.expected, relativePath: prior.relativePath ?? null, observedAt: prior.observedAt ?? null, method: prior.method ?? 'fresh' } : prior?.earlier ?? null;
           await t.put('verifications', { accountId, locationId, fileKey: r.fileKey, state: r.state, reason: typeof r.reason === 'string' ? r.reason.slice(0, 40) : null, match: typeof r.match === 'string' ? r.match.slice(0, 40) : null,
-            relativePath: path, localSize: Number.isSafeInteger(r.localSize) ? r.localSize : null, localModified: Number.isFinite(r.localModified) ? r.localModified : null,
-            size: ['match', 'mismatch', 'unknown'].includes(r.size) ? r.size : 'unknown', expectedSize: f.expectedSize ?? null, checksum, method: r.method === 'reused' ? 'reused' : 'fresh',
+            relativePath: path, localSize, localModified,
+            size: ['match', 'mismatch', 'unknown'].includes(r.size) ? r.size : 'unknown', expectedSize: f.expectedSize ?? null, checksum, method, earlier,
+            selectionKey: selection?.key ?? null, continuity: selection?.continuity ?? 'unknown',
             providerSignature: D.signature(D.normalizeFile(f)), observedAt: at, checkId: typeof check?.id === 'string' ? check.id : null });
           written++;
         }
         if (check && typeof check.id === 'string') await t.put('checks', { id: check.id, accountId, locationId, startedAt: typeof check.startedAt === 'string' ? check.startedAt : at, finishedAt: at,
-          complete: check.complete === true, scope: typeof check.scope === 'string' ? check.scope.slice(0, 300) : null, level: ['quick', 'full', 'uncertain', 'selected'].includes(check.level) ? check.level : 'quick',
+          complete: check.complete === true, scope: typeof check.scope === 'string' ? check.scope.slice(0, 300) : null, level: ['quick', 'full', 'uncertain', 'selected'].includes(check.level) ? check.level : 'quick', continuity: selection?.continuity ?? 'unknown',
           counts: check.counts && typeof check.counts === 'object' ? Object.fromEntries(Object.entries(check.counts).filter(([k, v]) => /^[a-z-]{1,30}$/u.test(k) && Number.isSafeInteger(v)).slice(0, 20)) : {} });
         return { written };
       });
@@ -531,7 +552,7 @@
         organization: { ...saved.organization }, history, verifications, files, locations: [{ id: BROWSER_LOCATION, label: 'Browser download folder' }, ...locations] });
       return { manifest, fileName: 'humble-library-download-history-' + new Date().toISOString().slice(0, 10) + '.json', records: manifest.records.length };
     },
-    async 'history-import'({ db }, { text: raw, apply = false, confirmAssociation = false, expectedAccount }) {
+    async 'history-import'({ db }, { text: raw, apply = false, expectedAccount }) {
       const inv = H.inventory(await state());
       if (!inv.scope || inv.accountId !== expectedAccount) throw Error('The saved account changed. Open the backup view again.');
       if (typeof raw !== 'string') throw Error('Choose a download history file.');
@@ -549,11 +570,10 @@
       });
       const association = Hy.association(m, { accountDigest: await accountDigest(inv.scope), localFiles });
       const plan = Hy.plan(m, { existing, localFiles, localHistory });
-      const review = { ok: true, source: m.sourceId === own ? 'this-installation' : 'other-installation', exportedAt: m.exportedAt, generator: m.generator, association: association.status, corroborated: association.corroborated,
+      const review = { ok: true, source: m.sourceId === own ? 'this-installation' : 'other-installation', exportedAt: m.exportedAt, generator: m.generator, association: association.status, overlap: association.overlap,
         counts: { ...plan.counts, rejected: v.rejected.length, duplicates: v.duplicates, records: m.records.length }, rejectedReasons: v.rejected.slice(0, 50).reduce((o, r) => { o[r.reason] = (o[r.reason] ?? 0) + 1; return o; }, {}), ignoredFields: v.ignoredFields };
       if (!apply) return review;
-      if (association.status === 'not-corroborated') throw Error('This history does not match the files of the saved Humble account.');
-      if (association.status === 'needs-confirmation' && confirmAssociation !== true) throw Error('Confirm that this history belongs to the saved account.');
+      if (association.status !== 'same-account') throw Error('This history belongs to another Humble account. It was not imported.');
       // One transaction: an interrupted import keeps nothing, and existing records are never deleted.
       await db.tx(['imports'], 'readwrite', async t => {
         for (const op of plan.ops) await t.put('imports', { accountId: inv.accountId, fileKey: op.fileKey, sourceId: op.sourceId, exportedAt: op.exportedAt, importedAt: new Date().toISOString(),
@@ -572,13 +592,18 @@
       const plan = D.plan({ files: files.map(f => D.normalizeFile(f)), policy: saved.formats, paths: new Map(files.map(f => [f.fileKey, 'x/' + D.fileName(f.fileName)])) });
       const chosen = plan.entries.map(e => e.file.fileKey), byKey = new Map(files.map(f => [f.fileKey, f]));
       const cats = await categorize(db, engine, inv, chosen.map(k => byKey.get(k)), { mode: locationId ? 'location' : 'record', locationId, trustImported });
-      const out = { scope: purchaseIds ? 'selected-purchases' : 'whole-library', purchases: native.length, files: chosen.length, excludedByFormat: plan.excluded.length, categories: {}, bytes: {}, unknownSize: 0, evidence: { checksumVerified: 0, sizeMatched: 0, recordedCompletion: 0, imported: 0 } };
+      // Checksum evidence: verified by the latest check (calculated then, or reused within the same
+      // folder selection), or only by an earlier check that the latest one did not repeat.
+      const out = { scope: purchaseIds ? 'selected-purchases' : 'whole-library', purchases: native.length, files: chosen.length, excludedByFormat: plan.excluded.length, categories: {}, bytes: {}, unknownSize: 0,
+        evidence: { checksumVerified: 0, checksumFresh: 0, checksumReused: 0, checksumEarlierOnly: 0, sizeMatched: 0, recordedCompletion: 0, imported: 0 } };
       for (const k of chosen) {
         const c = cats.get(k), f = byKey.get(k);
         out.categories[c.category] = (out.categories[c.category] ?? 0) + 1;
         out.bytes[c.category] = (out.bytes[c.category] ?? 0) + (f.expectedSize ?? 0);
         if (f.expectedSize == null) out.unknownSize++;
-        if (c.verification?.checksum?.result === 'match') out.evidence.checksumVerified++;
+        const v = c.verification;
+        if (v?.checksum?.result === 'match') { out.evidence.checksumVerified++; if (v.method === 'reused') out.evidence.checksumReused++; else out.evidence.checksumFresh++; }
+        else if (v?.earlier?.expected && v.earlier.expected === f.checksums?.[v.earlier.algorithm]?.toLowerCase()) out.evidence.checksumEarlierOnly++;
         if (c.verification?.size === 'match') out.evidence.sizeMatched++;
         if (c.history) out.evidence.recordedCompletion++;
         if (c.imported) out.evidence.imported++;

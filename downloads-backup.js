@@ -38,24 +38,45 @@
       : l ? 'Folder “' + (l.rootName ?? l.label) + '”. ' + (l.lastCheck ? 'Last checked ' + new Date(l.lastCheck.finishedAt).toLocaleString() + '. Results describe the folder at that time.' : 'Not checked yet.') : '');
   }
   // ---------------------------------------------------------------- choosing a folder
+  // A folder selection: key names it, continuity says whether it is the folder checked before.
+  // 'same-handle': the folder kept for this location, opened again; 'same-entry': a newly chosen
+  // folder the browser reports is the same entry as the kept one; 'different', 'new' and 'unknown'
+  // (a folder input, which browsers cannot compare): a new selection, so no earlier checksum and no
+  // interrupted check is reused for it. A kept folder stays in this browser only.
+  const CONTINUOUS = new Set(['same-handle', 'same-entry']);
+  const newSelection = continuity => ({ key: crypto.randomUUID(), continuity });
+  async function keptFolder(locationId) {
+    const v = await A.handleStore.get(locationId).catch(() => null);
+    // Folders kept before selections had keys have none: nothing checked through them is reused.
+    return !v ? null : v.handle ? { handle: v.handle, key: typeof v.key === 'string' ? v.key : null } : { handle: v, key: null };
+  }
+  // A newly chosen folder: the kept folder's selection when the browser reports the same entry.
+  async function selectionFor(prior, handle) {
+    const same = prior?.key && typeof prior.handle?.isSameEntry === 'function' ? await prior.handle.isSameEntry(handle).catch(() => false) : false;
+    return same ? { key: prior.key, continuity: 'same-entry' } : newSelection(prior ? 'different' : 'new');
+  }
   async function choose(again = false) {
     if (!M.account()) { say('dl-backup-progress', 'Sync your Humble Library first.'); return; }
     let locationId = $('dl-backup-location').value;
     if (A.pickerAvailable()) {
-      let handle = again ? await A.handleStore.get(locationId).catch(() => null) : null;
-      if (handle && await A.permission(handle, true) !== 'granted') { say('dl-backup-progress', 'Permission to read the folder was not given. Choose the folder again.'); return; }
-      if (!handle) {
+      const prior = locationId === NEW ? null : await keptFolder(locationId);
+      let handle = again ? prior?.handle ?? null : null, selection = null;
+      if (handle) {
+        if (await A.permission(handle, true) !== 'granted') { say('dl-backup-progress', 'Permission to read the folder was not given. Choose the folder again.'); return; }
+        selection = prior.key ? { key: prior.key, continuity: 'same-handle' } : newSelection('new');
+      } else {
         try { handle = await showDirectoryPicker({ id: 'hb-backup', mode: 'read' }); }
         catch (e) { if (e?.name === 'AbortError') { say('dl-backup-progress', 'No folder chosen. Nothing was read.'); return; } $('dl-backup-input').click(); return; }
+        selection = await selectionFor(prior, handle);
       }
       lastHandle = handle;
       locationId = await ensureLocation(locationId, handle.name);
-      await A.handleStore.put(locationId, handle).catch(() => {});
+      await A.handleStore.put(locationId, { handle, key: selection.key }).catch(() => {});
       controller = new AbortController();
       running(true); say('dl-backup-progress', 'Listing files in “' + handle.name + '”…');
       try { source = await A.fromHandle(handle, { signal: controller.signal, onProgress: p => say('dl-backup-progress', 'Listing: ' + plural(p.files, 'file') + ' in ' + plural(p.folders, 'folder') + '…') }); }
       catch (e) { running(false); say('dl-backup-progress', e?.name === 'AbortError' ? 'Check cancelled. Nothing was saved.' : 'The folder could not be read.'); return; }
-      return check(locationId);
+      return check(locationId, selection);
     }
     $('dl-backup-input').dataset.location = locationId;
     $('dl-backup-input').click();
@@ -74,19 +95,29 @@
     const locationId = await ensureLocation(input.dataset.location || $('dl-backup-location').value, source.root);
     input.value = '';
     controller = new AbortController(); running(true);
-    await check(locationId).catch(e => { running(false); say('dl-backup-progress', e.message); });
+    await check(locationId, newSelection('unknown')).catch(e => { running(false); say('dl-backup-progress', e.message); });
   });
   function running(on) { $('dl-backup-cancel').hidden = !on; $('dl-backup-pick').disabled = on; $('dl-backup-bar').hidden = !on; }
 
   // ---------------------------------------------------------------- the check
-  // Completed checksums of the current check, kept so an interrupted check can continue.
+  // Completed checksums of the current check, kept so an interrupted check of the same folder
+  // selection can continue. A checkpoint of another selection is never used.
   const checkpoint = {
-    async load(id) { try { return new Map(((await A.handleStore.get('checkpoint:' + id)) ?? []).map(x => [x.path, x])); } catch { return new Map(); } },
-    async save(id, map) { await A.handleStore.put('checkpoint:' + id, [...map.values()].slice(-50000)).catch(() => {}); },
+    async load(id, key) { try { const v = await A.handleStore.get('checkpoint:' + id); return v?.key && v.key === key && Array.isArray(v.entries) ? new Map(v.entries.map(x => [x.path, x])) : new Map(); } catch { return new Map(); } },
+    async save(id, key, map) { await A.handleStore.put('checkpoint:' + id, { key, entries: [...map.values()].slice(-50000) }).catch(() => {}); },
     clear(id) { return A.handleStore.remove('checkpoint:' + id).catch(() => {}); }
   };
-  async function check(locationId) {
+  // A few files whose earlier results would be reused, read again first: about one in ten, one to
+  // four files of at most 256 MiB each (or the smallest one), chosen at random.
+  function sampleOf(list) {
+    if (!list.length) return [];
+    const order = list.map(x => [crypto.getRandomValues(new Uint32Array(1))[0], x]).sort((a, b) => a[0] - b[0]).map(p => p[1]);
+    const small = order.filter(x => x.entry.size <= 256 * 1024 * 1024).slice(0, Math.min(4, Math.max(1, Math.ceil(list.length / 10))));
+    return small.length ? small : [order.reduce((a, b) => b.entry.size < a.entry.size ? b : a)];
+  }
+  async function check(locationId, selection = newSelection('unknown')) {
     const level = $('dl-backup-level').value, scope = M.account(), startedAt = new Date().toISOString(), signal = controller.signal;
+    const continuous = CONTINUOUS.has(selection.continuity);
     const index = B.buildIndex(source.entries);
     say('dl-backup-progress', 'Comparing ' + plural(index.files.length, 'file') + ' with your Humble Library…');
     // Expected files, one page of purchases at a time.
@@ -99,25 +130,29 @@
     }
     if (M.account() !== scope) { running(false); say('dl-backup-progress', 'The saved account changed. Check again.'); return; }
     const result = B.match(index, files, { complete: source.complete });
-    const byId = new Map(index.files.map(e => [e.id, e])), computed = new Map(), notes = { changed: 0, unreadable: 0, reused: 0, epub: 0 };
+    const byId = new Map(index.files.map(e => [e.id, e])), computed = new Map(), notes = { changed: 0, unreadable: 0, reused: 0, epub: 0, reuseRefused: false };
     // Which files to read, by level. A requested full check never reuses earlier results.
     const force = level === 'force', wantHash = r => level === 'full' || level === 'force' ? ['located', 'probable', 'needs-checksum', 'ambiguous'].includes(r.state) : level === 'uncertain' ? ['probable', 'needs-checksum', 'ambiguous'].includes(r.state) : false;
-    const saved = force ? new Map() : await checkpoint.load(locationId), jobs = [];
+    const saved = force || !continuous ? new Map() : await checkpoint.load(locationId, selection.key), jobs = [], reuse = [];
     for (const r of result.results.values()) {
       if (!wantHash(r) || !(r.file.checksums.md5 || r.file.checksums.sha1)) continue;
       for (const c of (r.state === 'ambiguous' ? r.candidates.slice(0, 5) : [r.chosen])) {
         const prev = r.file.previous;
-        if (!force && prev && B.reusable(prev, c.entry, r.file)) { computed.set(c.entry.id, { [prev.checksum.algorithm]: r.file.checksums[prev.checksum.algorithm], reused: true }); notes.reused++; continue; }
+        if (!force && continuous && prev && B.reusable(prev, c.entry, r.file, { selectionKey: selection.key })) { if (!reuse.some(x => x.entry.id === c.entry.id)) reuse.push({ entry: c.entry, file: r.file, algorithm: prev.checksum.algorithm }); continue; }
         const cp = saved.get(c.entry.path);
         if (cp && cp.size === c.entry.size && cp.lastModified === c.entry.lastModified) { computed.set(c.entry.id, cp.digests); continue; }
         if (!jobs.some(j => j.entry.id === c.entry.id)) jobs.push({ entry: c.entry, algorithms: r.file.checksums.md5 ? ['md5'] : ['sha1'] });
       }
     }
-    const total = jobs.reduce((s, j) => s + j.entry.size, 0); let done = 0, finished = 0;
+    // Earlier results are reused only if a fresh sample of those files still matches: the browser
+    // cannot tell a different drive or replaced folder at the same place apart.
+    const sample = sampleOf(reuse), sampled = new Set(sample.map(x => x.entry.id));
+    const sampleJobs = sample.map(x => ({ entry: x.entry, algorithms: [x.algorithm], file: x.file }));
+    let total = [...sampleJobs, ...jobs].reduce((s, j) => s + j.entry.size, 0), done = 0, finished = 0;
     $('dl-backup-bar').max = Math.max(1, total); $('dl-backup-bar').value = 0;
     pool = A.verifier({ workers: 2 });
     const t0 = performance.now();
-    await Promise.all(jobs.map(async job => {
+    const run = async job => {
       if (signal.aborted) return;
       const file = await source.file(job.entry.path).catch(() => null);
       if (!file) { notes.unreadable++; return; }
@@ -131,34 +166,44 @@
         computed.set(job.entry.id, r.digests);
         if (B.looksLikeEpub(r.head)) notes.epub++;
         saved.set(job.entry.path, { path: job.entry.path, size: job.entry.size, lastModified: job.entry.lastModified, digests: r.digests });
-        if (finished % 25 === 0) checkpoint.save(locationId, saved);
+        if (continuous && finished % 25 === 0) checkpoint.save(locationId, selection.key, saved);
       } else if (r.status === 'changed') notes.changed++; else if (r.status !== 'cancelled') notes.unreadable++;
       $('dl-backup-bar').value = done;
       const seconds = (performance.now() - t0) / 1000;
-      say('dl-backup-progress', 'Checksums: ' + plural(finished, 'file') + ' of ' + n(jobs.length) + ' · ' + bytes(done) + ' of ' + bytes(total) + (seconds > 2 && done ? ' · about ' + bytes(done / seconds) + '/s' : ''));
-    }));
+      say('dl-backup-progress', 'Checksums: ' + plural(finished, 'file') + ' of ' + n(jobs.length + sampleJobs.length) + ' · ' + bytes(done) + ' of ' + bytes(total) + (seconds > 2 && done ? ' · about ' + bytes(done / seconds) + '/s' : ''));
+    };
+    await Promise.all(sampleJobs.map(run));
+    const sampleMatches = sampleJobs.every(j => computed.has(j.entry.id) && B.checksumResult(j.file, computed.get(j.entry.id)).result === 'match');
+    for (const x of reuse) {
+      if (sampled.has(x.entry.id)) continue;
+      if (sampleMatches) { computed.set(x.entry.id, { [x.algorithm]: x.file.checksums[x.algorithm], reused: true }); notes.reused++; }
+      else { jobs.push({ entry: x.entry, algorithms: [x.algorithm] }); total += x.entry.size; }
+    }
+    if (reuse.length && !sampleMatches && !signal.aborted) notes.reuseRefused = true;
+    $('dl-backup-bar').max = Math.max(1, total);
+    await Promise.all(jobs.map(run));
     pool.close(); pool = null;
-    if (signal.aborted) { await checkpoint.save(locationId, saved); return cancelled(); }
-    await checkpoint.save(locationId, saved);
+    if (signal.aborted) { if (continuous) await checkpoint.save(locationId, selection.key, saved); return cancelled(continuous); }
+    if (continuous) await checkpoint.save(locationId, selection.key, saved);
     // Resolve with checksums, then keep everything for review.
     const rows = [];
     for (const r of result.results.values()) {
       const resolved = B.resolve(r, computed), c = resolved.chosen, digests = c ? computed.get(c.entry.id) : null;
       rows.push({ fileKey: r.file.fileKey, title: r.file.itemTitle, purchase: r.file.purchaseTitle, fileName: r.file.fileName, wanted: r.file.wanted, expectedSize: r.file.expectedSize, history: r.file.history,
         state: resolved.state, reason: resolved.reason, candidates: r.state === 'ambiguous' ? r.candidates.slice(0, 5).map(x => ({ path: x.entry.path, size: x.entry.size, lastModified: x.entry.lastModified,
-          checksum: computed.has(x.entry.id) ? B.checksumResult(r.file, computed.get(x.entry.id)).result : null })) : [],
+          checksum: computed.has(x.entry.id) ? B.checksumResult(r.file, computed.get(x.entry.id)) : null, method: computed.get(x.entry.id)?.reused ? 'reused' : 'fresh' })) : [],
         relativePath: c?.entry.path ?? null, localSize: c?.entry.size ?? null, localModified: c?.entry.lastModified ?? null, size: c?.size ?? 'unknown', nameKind: c?.nameKind ?? null,
-        checksum: resolved.checksum ? { algorithm: resolved.checksum.algorithm, result: resolved.checksum.result } : digests ? B.checksumResult(r.file, digests) : null,
+        checksum: resolved.checksum ? { algorithm: resolved.checksum.algorithm, result: resolved.checksum.result, expected: resolved.checksum.expected } : digests ? B.checksumResult(r.file, digests) : null,
         method: digests?.reused ? 'reused' : 'fresh', match: c ? (c.rank === 'path' ? 'expected-path' : c.nameKind === 'extension-changed' ? 'extension-differs' : 'name-and-size') : null,
         equivalent: r.equivalentContent ?? null });
     }
-    review = { locationId, rows, scope: result.scope, complete: source.complete, partial: result.partial, ignored: result.ignoredFolders, rejected: result.rejected, truncated: result.truncated, level, startedAt, notes, root: source.root, id: crypto.randomUUID() };
+    review = { locationId, selection, rows, scope: result.scope, coverage: result.coverage, complete: source.complete, partial: result.partial, ignored: result.ignoredFolders, rejected: result.rejected, truncated: result.truncated, level, startedAt, notes, root: source.root, id: crypto.randomUUID() };
     running(false);
     say('dl-backup-progress', 'Check finished. Review the results below; nothing is saved until you select Save these results.');
     reviewPage = 0;
     await renderReview();
   }
-  function cancelled() { running(false); pool?.close(); pool = null; say('dl-backup-progress', 'Check cancelled. Nothing was saved. Completed checksums are kept so the next check can continue.'); }
+  function cancelled(kept = false) { running(false); pool?.close(); pool = null; say('dl-backup-progress', 'Check cancelled. Nothing was saved.' + (kept ? ' Completed checksums are kept so the next check of this folder can continue.' : '')); }
   async function renderReview() {
     const r = review, wanted = r.rows.filter(x => x.wanted), s = B.summarize(wanted.map(x => ({ state: x.state, expectedSize: x.expectedSize, size: x.size, checksum: x.checksum })));
     const where = r.scope ? (r.scope.prefix ? 'the folder “' + r.scope.prefix + '” of your library' : 'your whole library') : 'a folder whose place in your library could not be determined (nothing is marked missing)';
@@ -167,7 +212,11 @@
       n(s.checksumVerified) + ' confirmed by checksum, ' + n(s.states.missing ?? 0) + ' not in the folder, ' + n((s.states.ambiguous ?? 0) + (s.states.probable ?? 0) + (s.states['needs-checksum'] ?? 0)) + ' uncertain, ' +
       n(s.states.mismatch ?? 0) + ' different, ' + n(s.states.unknown ?? 0) + ' not checked.' +
       (r.partial.length ? ' ' + plural(r.partial.length, 'incomplete download') + ' (such as .part files) were not counted.' : '') + (r.ignored.length ? ' Tool folders were skipped: ' + r.ignored.join(', ') + '.' : '') +
-      (r.notes.reused ? ' ' + plural(r.notes.reused, 'earlier checksum result') + ' reused for unchanged files.' : '') + (r.notes.changed ? ' ' + plural(r.notes.changed, 'file') + ' changed while being read and were not counted.' : '') +
+      (r.scope && r.coverage.expected && r.coverage.found * 2 < r.coverage.expected ? ' Fewer than half of the files expected in this place were found here. If you keep them in several folders, check each one: “not in the checked folder” means only that.' : '') +
+      (r.notes.reused ? ' ' + plural(r.notes.reused, 'earlier checksum result') + ' reused: same folder, same size and time, not read again.' : '') +
+      (r.notes.reuseRefused ? ' A few files read again differed from the earlier check, so no earlier result was reused and every file was read.' : '') +
+      (!CONTINUOUS.has(r.selection.continuity) && r.level !== 'quick' ? ' This folder could not be confirmed as the one checked before, so every checksum was calculated now.' : '') +
+      (r.notes.changed ? ' ' + plural(r.notes.changed, 'file') + ' changed while being read and were not counted.' : '') +
       (r.notes.unreadable ? ' ' + plural(r.notes.unreadable, 'file') + ' could not be read.' : ''));
     // Whether repairs would land in this folder.
     const located = r.rows.filter(x => x.state === 'located' && x.relativePath).slice(0, 200).map(x => x.relativePath);
@@ -179,13 +228,13 @@
     const host = $('dl-backup-review-list'), start = reviewPage * 25;
     host.replaceChildren(...list.slice(start, start + 25).map(row => {
       const node = make('article', { className: 'dl-row' }, make('strong', { textContent: row.title + ' · ' + row.fileName }), make('p', { textContent: row.purchase ?? '' }),
-        make('p', { textContent: STATE[row.state] + (REASON[row.reason] ? ' — ' + REASON[row.reason] : '') + (row.checksum?.result === 'match' ? ' · checksum ' + row.checksum.algorithm.toUpperCase() + ' matches' + (row.method === 'reused' ? ' (earlier result, file unchanged)' : '') : row.checksum?.result === 'mismatch' ? ' · checksum differs' : '') }),
+        make('p', { textContent: STATE[row.state] + (REASON[row.reason] ? ' — ' + REASON[row.reason] : '') + (row.checksum?.result === 'match' ? ' · checksum ' + row.checksum.algorithm.toUpperCase() + ' matches' + (row.method === 'reused' ? ' (earlier result reused: same folder, size and time; not read again)' : '') : row.checksum?.result === 'mismatch' ? ' · checksum differs' : '') }),
         row.relativePath ? make('p', { className: 'dl-path', textContent: row.relativePath }) : '',
         row.nameKind === 'extension-changed' ? make('p', { className: 'dl-warning', textContent: 'Saved with a different extension than Humble’s name. ' + (row.checksum?.result === 'match' ? 'The checksum shows it is the same file; you may rename it yourself.' : 'A checksum is needed before it counts.') }) : '',
         row.equivalent ? make('p', { textContent: 'The same contents are at another purchase’s place in this folder (' + row.equivalent.path + '); this purchase’s own copy is not there.' }) : '');
       if (row.state === 'ambiguous') for (const c of row.candidates) {
-        const b = make('button', { type: 'button', className: 'secondary', textContent: 'This one: ' + c.path + ' (' + bytes(c.size) + (c.checksum === 'match' ? ', checksum matches' : c.checksum === 'mismatch' ? ', checksum differs' : '') + ')' });
-        b.addEventListener('click', () => { Object.assign(row, { state: 'located', reason: 'user-associated', match: 'user-associated', relativePath: c.path, localSize: c.size, localModified: c.lastModified, size: row.expectedSize == null ? 'unknown' : c.size === row.expectedSize ? 'match' : 'mismatch', checksum: c.checksum ? { algorithm: row.checksum?.algorithm ?? 'md5', result: c.checksum } : null }); renderReview(); });
+        const b = make('button', { type: 'button', className: 'secondary', textContent: 'This one: ' + c.path + ' (' + bytes(c.size) + (c.checksum?.result === 'match' ? ', checksum matches' : c.checksum?.result === 'mismatch' ? ', checksum differs' : '') + ')' });
+        b.addEventListener('click', () => { Object.assign(row, { state: 'located', reason: 'user-associated', match: 'user-associated', relativePath: c.path, localSize: c.size, localModified: c.lastModified, size: row.expectedSize == null ? 'unknown' : c.size === row.expectedSize ? 'match' : 'mismatch', checksum: c.checksum?.algorithm ? c.checksum : null, method: c.method }); renderReview(); });
         node.append(b);
       }
       return node;
@@ -198,12 +247,12 @@
   async function apply() {
     const r = review; if (!r) return;
     const results = r.rows.filter(x => x.state !== 'unknown').map(x => ({ fileKey: x.fileKey, state: x.state, reason: x.reason, match: x.match, relativePath: x.relativePath, localSize: x.localSize, localModified: x.localModified, size: x.size,
-      checksum: x.checksum?.algorithm ? { algorithm: x.checksum.algorithm, result: x.checksum.result } : null, method: x.method }));
+      checksum: x.checksum?.algorithm ? { algorithm: x.checksum.algorithm, result: x.checksum.result, expected: x.checksum.expected } : null, method: x.method }));
     const counts = results.reduce((o, x) => { o[x.state] = (o[x.state] ?? 0) + 1; return o; }, {});
     let written = 0;
     for (let i = 0; i < results.length || i === 0; i += 5000) {
       const last = i + 5000 >= results.length;
-      written += (await M.request('backup-apply', { locationId: r.locationId, results: results.slice(i, i + 5000), expectedAccount: M.account(),
+      written += (await M.request('backup-apply', { locationId: r.locationId, results: results.slice(i, i + 5000), selection: r.selection, expectedAccount: M.account(),
         check: last ? { id: r.id, startedAt: r.startedAt, complete: r.complete, scope: r.scope ? (r.scope.prefix || 'whole library') : 'undetermined', level: r.level === 'force' ? 'full' : r.level, counts } : null })).written;
       if (last) break;
     }
@@ -251,16 +300,15 @@
     pendingImport = text;
     const c = r.counts;
     $('dl-history-import-list').replaceChildren(...[
-      [r.association === 'same-account' ? 'From the same Humble account' + (r.source === 'this-installation' ? ' (this browser)' : '') : r.association === 'needs-confirmation' ? 'From another installation; its files match your library. Confirm it is yours.' : 'Its files do not match your library. It cannot be imported.'],
+      [r.association === 'same-account' ? 'From the same Humble account' + (r.source === 'this-installation' ? ' (this browser)' : ' (another browser or installation)') : 'This history belongs to another Humble account, so it cannot be imported. Files shared with your library do not show it is yours: customers of the same bundle receive the same files.'],
       [plural(c.records, 'file') + ' in the history: ' + n(c.accepted) + ' new, ' + n(c.updated) + ' updated, ' + n(c.present) + ' already imported, ' + n(c.rejected) + ' rejected.'],
       [n(c.conflicting) + ' describe a different version than Humble lists now (kept apart), ' + n(c.unmatched) + ' are not in your checked file information yet.'],
       [n(c.needsVerification) + ' are not recorded in this browser: importing records them as downloaded elsewhere, not as present on this computer.']].map(([t]) => make('li', { textContent: t })));
-    $('dl-history-confirm-label').hidden = r.association !== 'needs-confirmation';
-    $('dl-history-import-apply').disabled = r.association === 'not-corroborated';
+    $('dl-history-import-apply').disabled = r.association !== 'same-account';
     $('dl-history-import-review').hidden = false;
   }
   async function applyImport() {
-    const r = await M.request('history-import', { text: pendingImport, apply: true, confirmAssociation: $('dl-history-confirm').checked, expectedAccount: M.account() });
+    const r = await M.request('history-import', { text: pendingImport, apply: true, expectedAccount: M.account() });
     pendingImport = null; $('dl-history-import-review').hidden = true;
     say('dl-history-port-status', 'Imported ' + plural(r.applied, 'record') + ' as history from elsewhere. Check a backup folder to confirm which files are present.');
     await summary();
@@ -281,6 +329,6 @@
   $('dl-history-import-cancel').addEventListener('click', () => { pendingImport = null; $('dl-history-import-review').hidden = true; say('dl-history-port-status', 'Nothing was imported.'); });
   document.querySelector('[data-view="backup"]').addEventListener('click', () => { loadLocations().then(summary).catch(e => say('dl-backup-progress', e.message)); });
   // For installed-browser tests: run a check over a source with the same shape as a selection.
-  globalThis.HumbleBackupView = Object.freeze({ get review() { return review; }, get source() { return source; }, loadLocations, summary,
-    runWith(s, locationId) { source = s; controller = new AbortController(); running(true); return check(locationId).catch(e => { running(false); say('dl-backup-progress', e.message); }); } });
+  globalThis.HumbleBackupView = Object.freeze({ get review() { return review; }, get source() { return source; }, loadLocations, summary, selectionFor,
+    runWith(s, locationId, selection) { source = s; controller = new AbortController(); running(true); return check(locationId, selection ?? newSelection('unknown')).catch(e => { running(false); say('dl-backup-progress', e.message); }); } });
 })();

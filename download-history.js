@@ -121,18 +121,19 @@
   }
 
   // ---------------------------------------------------------------- account association
-  // same: the manifest's account digest equals this account's. Otherwise association needs explicit
-  // review, and is offered only when this account's own verified file records corroborate the
-  // manifest: most of its files exist here with the same size or checksum.
+  // Which account a history belongs to. The account digest is derived from the provider's own
+  // account identifiers, so every installation of one account (another browser, a reinstall) shares
+  // it. A history with another digest belongs to another account: it is refused. Matching files
+  // never show that two accounts belong to the same person (customers of the same bundle receive
+  // identical files), so the overlap is only reported.
   function association(manifest, { accountDigest, localFiles }) {
-    if (manifest.accountDigest === accountDigest) return { status: 'same-account', corroborated: null };
+    if (manifest.accountDigest === accountDigest) return { status: 'same-account', overlap: null };
     let known = 0, agree = 0;
     for (const r of manifest.records) {
       const f = localFiles.get(r.fileKey); if (!f) continue; known++;
       if ((r.checksums.md5 && r.checksums.md5 === f.checksums?.md5) || (r.checksums.sha1 && r.checksums.sha1 === f.checksums?.sha1) || (r.expectedSize != null && r.expectedSize === f.expectedSize)) agree++;
     }
-    const enough = manifest.records.length ? agree >= Math.min(10, manifest.records.length) && agree / manifest.records.length >= 0.5 : false;
-    return { status: enough ? 'needs-confirmation' : 'not-corroborated', corroborated: { records: manifest.records.length, known, agree } };
+    return { status: 'other-account', overlap: { records: manifest.records.length, known, agree } };
   }
 
   // ---------------------------------------------------------------- merge planning
