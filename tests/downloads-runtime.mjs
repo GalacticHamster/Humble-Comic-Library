@@ -324,6 +324,18 @@ try {
   assert(!shelf.includes('prose.pdf'), 'the unselected format was not downloaded');
   assert(requests.every(r => r.token === 'SYNTHETIC_SECRET'), 'every transfer used a provider-issued link');
   log(`files on disk match their served sizes (${new Set(final.targets).size} distinct targets; the browser kept existing files)`);
+  for (const c of (await phaseRunner('tabs')).checks) log(c);
+  // Browser download history removed, and completed files changed on disk outside the browser.
+  const cleared = await phaseRunner('native-history-prepare'); for (const c of cleared.checks) log(c);
+  // Each first copy, found by name in the disposable download directory (and only there).
+  const fsp = await import('node:fs/promises'), saved = (await fsp.readdir(downloads, {recursive: true, withFileTypes: true})).filter(e => e.isFile()).map(e => join(e.parentPath ?? e.path, e.name));
+  const find = name => { const p = saved.find(x => x.split(/[\\/]/u).at(-1) === name); assert(p && p.startsWith(downloads), name + ' in the download directory'); return p; };
+  await fsp.rm(find('comic vol 1.cbz'));
+  const c2 = find('comic vol 2.cbz'); await fsp.rename(c2, join(c2, '..', 'renamed.cbz'));
+  await fsp.mkdir(join(downloads, 'moved'), {recursive: true}); await fsp.rename(find('expiring.epub'), join(downloads, 'moved', 'expiring.epub'));
+  const prose = find('prose.epub'); await fsp.writeFile(prose, Buffer.alloc((await stat(prose)).size, 0x5a));
+  log('completed files removed, renamed, moved and replaced on disk outside the browser');
+  const after = await phaseRunner('native-history-check'); for (const c of after.checks) log(c); console.log('PRESENCE ' + JSON.stringify(after.presence));
   console.log(`Installed ${firefox ? 'Firefox' : 'Chrome'} download checks passed.`);
   }
 } finally {

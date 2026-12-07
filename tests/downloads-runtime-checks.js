@@ -378,6 +378,141 @@ async function installedDownloadChecks(phase, config) {
     const s = await request('state');
     return { checks, targets: s.items.filter(i => i.state === 'completed').map(i => i.target), counts: s.counts };
   }
+  // ---------------------------------------------------------------- two manager pages at once
+  // A second Download Manager document (an iframe: its own document and script realm, the same
+  // background). The background stays authoritative for every conflicting action.
+  if (phase === 'tabs') {
+    const frame = document.createElement('iframe'); frame.src = location.href; frame.style.cssText = 'width:900px;height:700px'; document.body.append(frame);
+    await until('second manager page loaded', async () => frame.contentDocument?.readyState === 'complete' && frame.contentWindow.HumbleDownloadManager?.request, 30000);
+    const other = (op, data = {}) => frame.contentWindow.HumbleDownloadManager.request(op, data);
+    const native = async name => (await chrome.downloads.search({})).filter(d => d.byExtensionId === chrome.runtime.id && d.filename.replace(/\\/gu, '/').split('/').at(-1).startsWith(name.replace(/\.[^.]+$/u, ''))).length;
+    await request('command', { action: 'resume-all' });
+    // Plans computed at the same time by both pages are the same plan.
+    const ask = { purchaseIds: ['purchase-1'], policy: { redownload: true }, expectedAccount: ACCOUNT };
+    const [p1, p2] = await Promise.all([request('plan', ask), other('plan', ask)]);
+    check(p1.stamp === p2.stamp, 'simultaneous plans agree'); checks.push('two pages planning at once get the same reviewed plan');
+    // Both pages start the same file at the same moment: one transfer.
+    const key = p1.entries.find(e => e.fileName === 'comic vol 1.cbz').fileKey, before = await native('comic vol 1.cbz');
+    const both = await Promise.allSettled([request('enqueue', { ...ask, fileKeys: [key], stamp: p1.stamp }), other('enqueue', { ...ask, fileKeys: [key], stamp: p2.stamp })]);
+    const added = both.filter(r => r.status === 'fulfilled').reduce((n, r) => n + r.value.added, 0);
+    check(added === 1, 'one of the two submissions queued the file: ' + JSON.stringify(both.map(r => r.status === 'fulfilled' ? r.value.added : r.reason.message)));
+    await until('the file downloaded once', async () => (await item('comic vol 1.cbz'))?.state === 'completed' && (await native('comic vol 1.cbz')) === before + 1, 60000);
+    await sleep(1500); check(await native('comic vol 1.cbz') === before + 1, 'exactly one native transfer started');
+    checks.push('two pages starting the same file at once start one transfer');
+    // A plan reviewed in one page, preferences changed in the other: the first page's plan is refused.
+    const saved = await request('policy'), plan = await request('plan', { purchaseIds: ['purchase-1'], policy: {}, expectedAccount: ACCOUNT });
+    await other('policy-set', { formats: { mode: 'selected', selectedFormats: ['pdf'] }, expectedAccount: ACCOUNT });
+    const stalePolicy = await request('enqueue', { purchaseIds: ['purchase-1'], policy: {}, fileKeys: plan.entries.filter(e => e.selectable).map(e => e.fileKey), stamp: plan.stamp, expectedAccount: ACCOUNT }).catch(e => e);
+    await other('policy-set', { organization: saved.organization, formats: saved.formats, expectedAccount: ACCOUNT });
+    check(stalePolicy instanceof Error && /Review a new plan/u.test(stalePolicy.message), 'a plan reviewed before the other page changed preferences is refused: ' + stalePolicy?.message);
+    checks.push('a plan reviewed in one page is refused after the other page changes preferences');
+    // Pause in one page and resume in the other at once, then cancel from the other page.
+    await planAndQueue('purchase-2', ['slow.epub'], { redownload: true });
+    const slow = await until('slow download running', async () => { const i = await item('slow.epub'); return i?.state === 'downloading' && i.progress?.received > 0 && i; });
+    const slowBefore = await native('slow.epub');
+    await Promise.allSettled([request('command', { action: 'pause', ids: [slow.id] }), other('command', { action: 'resume', ids: [slow.id] })]);
+    await sleep(1000);
+    const mid = await item('slow.epub');
+    check(['paused', 'downloading', 'completed'].includes(mid.state), 'a consistent state after simultaneous pause and resume: ' + mid.state);
+    await until('the simultaneous pause and resume settle', async () => ['paused', 'downloading', 'completed'].includes((await item('slow.epub'))?.state) && (await item('slow.epub')).state !== 'starting', 15000);
+    if ((await item('slow.epub')).state !== 'completed') { await request('command', { action: 'resume', ids: [slow.id] }); await until('slow transfer finished', async () => (await item('slow.epub'))?.state === 'completed', 60000); }
+    check(await native('slow.epub') === slowBefore, 'the slow file used one transfer');
+    // Paused in one page, cancelled from the other: stays cancelled and is not started again.
+    await planAndQueue('purchase-2', ['cancel.epub'], { redownload: true });
+    const victim = await until('cancellable transfer running', async () => { const i = await item('cancel.epub'); return i?.state === 'downloading' && i; });
+    await request('command', { action: 'pause', ids: [victim.id] });
+    await until('paused', async () => (await item('cancel.epub'))?.state === 'paused', 15000);
+    const cancelBefore = await native('cancel.epub');
+    await other('command', { action: 'cancel', ids: [victim.id] });
+    await until('cancelled from the other page', async () => (await item('cancel.epub'))?.state === 'cancelled', 15000)
+      .catch(async e => { const i = await item('cancel.epub'); throw Error(e.message + ' ' + JSON.stringify({ state: i?.state, error: i?.error, progress: i?.progress })); });
+    await request('command', { action: 'resume-all' }); await sleep(1500);
+    check((await item('cancel.epub')).state === 'cancelled' && await native('cancel.epub') === cancelBefore, 'stays cancelled; no transfer was started again');
+    checks.push('simultaneous pause and resume leave one consistent transfer; a cancel from the other page holds');
+    // A session held after an account switch, released from one page; the second release changes nothing.
+    await request('command', { action: 'pause-all' });
+    await planAndQueue('purchase-1', ['comic vol 2.cbz'], { redownload: true });
+    // As in the main checks: the queue runs while another saved account is active, so the session is held.
+    await chrome.storage.local.set({ humbleAccountId: OTHER }); await request('command', { action: 'resume-all' }); await sleep(1500);
+    await chrome.storage.local.set({ humbleAccountId: ACCOUNT }); await request('command', { action: 'resume-all' }); await sleep(1000);
+    const held = await until('held session listed', async () => (await request('sessions')).find(x => x.status === 'held' && x.open));
+    const c2 = await native('comic vol 2.cbz');
+    await Promise.allSettled([request('session-command', { action: 'release', sessionId: held.id }), other('session-command', { action: 'release', sessionId: held.id })]);
+    await until('released work completed', async () => (await item('comic vol 2.cbz'))?.state === 'completed', 60000);
+    await sleep(1500); check(await native('comic vol 2.cbz') === c2 + 1, 'released once, transferred once');
+    checks.push('a held session released from both pages at once runs once');
+    // A reviewed plan in one page while the account changes: refused.
+    const planA = await request('plan', { purchaseIds: ['purchase-1'], policy: { redownload: true }, expectedAccount: ACCOUNT });
+    await chrome.storage.local.set({ humbleAccountId: OTHER });
+    const wrong = await other('enqueue', { purchaseIds: ['purchase-1'], policy: { redownload: true }, fileKeys: [planA.entries[0].fileKey], stamp: planA.stamp, expectedAccount: ACCOUNT }).then(() => null, e => String(e.message));
+    await chrome.storage.local.set({ humbleAccountId: ACCOUNT });
+    check(typeof wrong === 'string', 'a plan reviewed for one account is refused after an account switch'); checks.push('(refused with: ' + wrong + ')'); checks.push('a plan reviewed before an account switch is refused in the other page');
+    // The same history imported by both pages at once: imported once.
+    const m = (await request('history-export', { expectedAccount: ACCOUNT })).manifest; m.source = { id: '66666666-0000-4000-8000-000000000000' };
+    const text = JSON.stringify(m), imports = await Promise.allSettled([request('history-import', { text, apply: true, expectedAccount: ACCOUNT }), other('history-import', { text, apply: true, expectedAccount: ACCOUNT })]);
+    const again = await request('history-import', { text, expectedAccount: ACCOUNT });
+    check(imports.every(r => r.status === 'fulfilled') && again.counts.accepted === 0 && again.counts.updated === 0 && again.counts.present === m.records.length, 'simultaneous imports keep one record per file: ' + JSON.stringify([imports.map(r => r.status), again.counts]));
+    checks.push('the same history imported by both pages at once is recorded once per file');
+    // Backup locations: two folders saved for one location at once, and a location removed during a check.
+    const loc = await request('backup-location-save', { label: 'Shared drive', rootName: 'Backup' }), file = p1.entries[0];
+    const row = (selection, path) => ({ locationId: loc.id, selection, results: [{ fileKey: file.fileKey, state: 'located', relativePath: path, localSize: 1, localModified: 1, size: 'mismatch' }], expectedAccount: ACCOUNT });
+    await Promise.all([request('backup-apply', row({ key: 'tab-one-0001', continuity: 'new' }, 'Backup/one/x')), other('backup-apply', row({ key: 'tab-two-0001', continuity: 'new' }, 'Backup/two/x'))]);
+    const stored = (await request('backup-expected', { locationId: loc.id, page: 0, expectedAccount: ACCOUNT })).files.find(f => f.fileKey === file.fileKey).previous;
+    check(stored.selectionKey === 'tab-one-0001' && stored.relativePath === 'Backup/one/x' || stored.selectionKey === 'tab-two-0001' && stored.relativePath === 'Backup/two/x', 'one whole result, never a mix of two folders: ' + JSON.stringify(stored));
+    await other('backup-location-remove', { id: loc.id, expectedAccount: ACCOUNT });
+    const late = await request('backup-apply', row({ key: 'tab-one-0001', continuity: 'new' }, 'Backup/one/x')).catch(e => e);
+    check(late instanceof Error && /removed/u.test(late.message), 'results for a location removed in the other page are refused');
+    checks.push('results from two pages for one location stay whole; a location removed in one page refuses the other page’s results');
+    // A stale action after the background restarted: refused, not replayed.
+    const stale = await other('enqueue', { ...ask, fileKeys: [key], stamp: p1.stamp }).then(() => null, e => String(e.message));
+    check(typeof stale === 'string', 'an old plan submitted again is refused'); checks.push('an outdated plan submitted from the other page is refused');
+    frame.remove();
+    return { checks };
+  }
+  // ---------------------------------------------------------------- browser download history removed
+  if (phase === 'native-history-prepare') {
+    // Clear this browser's download list for some completed files while the manager is open, and
+    // one transfer while it runs.
+    await request('command', { action: 'resume-all' });
+    const all = (await chrome.downloads.search({})).filter(d => d.byExtensionId === chrome.runtime.id);
+    const erase = all.filter(d => d.state === 'complete' && /prose|expiring/u.test(d.filename));
+    for (const d of erase) await chrome.downloads.erase({ id: d.id });
+    await planAndQueue('purchase-2', ['slow.epub'], { redownload: true });
+    const running = await until('slow download running', async () => { const i = await item('slow.epub'); return i?.state === 'downloading' && i.progress?.received > 0 && i; });
+    const active = (await chrome.downloads.search({ state: 'in_progress' })).filter(d => d.byExtensionId === chrome.runtime.id);
+    for (const d of active) await chrome.downloads.erase({ id: d.id });
+    const counted = (await chrome.downloads.search({})).filter(d => d.byExtensionId === chrome.runtime.id).length;
+    return { checks: ['browser download history cleared for completed files and for a running transfer'], erased: erase.length + active.length, slowId: running.id, counted };
+  }
+  if (phase === 'native-history-check') {
+    // Files were also removed, renamed, moved and replaced on disk by the test (outside the browser).
+    const ours = async () => (await chrome.downloads.search({})).filter(d => d.byExtensionId === chrome.runtime.id);
+    const startedBefore = (await ours()).length, history = await request('history');
+    const key = name => history.find(h => h.intendedPath.endsWith('/' + name))?.fileKey;
+    const presence = await request('presence', { fileKeys: ['prose.epub', 'comic vol 1.cbz', 'comic vol 2.cbz', 'expiring.epub'].map(key).filter(Boolean), expectedAccount: ACCOUNT });
+    check(presence[key('prose.epub')] === 'unknown', 'a file whose browser record was cleared: presence unknown, not missing: ' + JSON.stringify(presence));
+    const showErased = await request('show-completed', { fileKey: key('prose.epub'), expectedAccount: ACCOUNT }).catch(e => e);
+    check(showErased instanceof Error, 'show is unavailable without the browser record');
+    checks.push('after the browser list was cleared: presence is unknown and the browser cannot be asked to show the file');
+    check(history.some(h => h.intendedPath.endsWith('/prose.epub')) && history.some(h => h.intendedPath.endsWith('/expiring.epub')), 'completion records are kept');
+    const plan = await request('plan', { purchaseIds: ['purchase-1', 'purchase-2'], policy: {}, expectedAccount: ACCOUNT });
+    check(plan.entries.filter(e => ['prose.epub', 'expiring.epub', 'comic vol 1.cbz', 'comic vol 2.cbz'].includes(e.fileName)).every(e => !e.include), 'nothing is planned again because the browser forgot it or the file changed on disk');
+    // The transfer whose record was cleared while running: never restarted on its own.
+    await request('command', { action: 'resume-all' }); await sleep(3000);
+    const slow = (await request('state')).items.filter(i => i.target.endsWith('/slow.epub')).at(-1);
+    check((await ours()).length === startedBefore, 'no transfer was started: ' + JSON.stringify({ before: startedBefore, after: (await ours()).length, slow: slow?.state }));
+    checks.push('clearing the browser list (completed and running) and changing files on disk start nothing and erase no completion record: running transfer ended as ' + slow?.state);
+    // The completed-files view: the browser's status check makes its own actions unavailable.
+    await globalThis.HumbleDownloadManager.showView('completed');
+    const rowFor = name => [...document.querySelectorAll('#dl-history .dl-row')].find(r => r.querySelector('.dl-path')?.textContent.endsWith('/' + name));
+    const row = await until('completed view lists prose.epub', async () => rowFor('prose.epub'), 20000);
+    [...row.querySelectorAll('button')].find(b => /Check browser file status/u.test(b.textContent)).click();
+    await until('status shown', async () => row.querySelector('[role=status]').textContent.length > 0, 10000);
+    const showButton = [...row.querySelectorAll('button')].find(b => /Show in browser download folder/u.test(b.textContent));
+    check(showButton.disabled && /no longer lists this download/u.test(row.querySelector('[role=status]').textContent) && /record is kept/u.test(row.querySelector('[role=status]').textContent), 'the view explains and disables the browser action: ' + row.querySelector('[role=status]').textContent);
+    checks.push('the completed-files view disables Show in folder when the browser no longer lists the download, and says the record is kept');
+    return { checks, presence };
+  }
   // ---------------------------------------------------------------- existing-backup checks
   const backupView = () => globalThis.HumbleBackupView;
   if (phase === 'backup-prepare') {

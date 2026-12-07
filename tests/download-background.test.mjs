@@ -209,3 +209,67 @@ test('negative control: without the account check, another account’s history w
   const suppressed = await both.request('plan', {purchaseIds: IDS, policy: {}, incremental: {include: ['new'], trustImported: true}, expectedAccount: ACCOUNT});
   assert(suppressed.entries.some(e => e.status === 'satisfied-imported'), 'both checks are what keep it out');
 });
+
+// A reviewed plan stays valid only while everything that shaped it is unchanged: evidence of the
+// checked location, the location chosen, provider file facts, format and folder preferences, the
+// account and imported history. A stale plan is refused, never widened.
+test('a reviewed incremental plan is refused after any input that shaped it changes', async () => {
+  const cases = {
+    'verification evidence changed (another tab saved a check)': async (b, loc) => { await b.request('backup-apply', {locationId: loc, results: [{fileKey: b.files[0].fileKey, state: 'located', relativePath: 'B/prose.epub', size: 'match'}], expectedAccount: ACCOUNT}); },
+    'another folder checked under the location (reassociation)': async (b, loc) => { await b.request('backup-apply', {locationId: loc, selection: {key: 'drive-B-0001', continuity: 'different'}, results: [{fileKey: b.files[1].fileKey, state: 'mismatch', relativePath: 'B/comic.cbz', size: 'mismatch'}], expectedAccount: ACCOUNT}); },
+    'provider file facts changed': async b => { await b.db.tx(['files'], 'readwrite', async t => { const r = await t.get('files', [ACCOUNT, b.files[2].fileKey]); await t.put('files', {...r, expectedSize: 999, checksums: {md5: 'c'.repeat(32)}}); }); },
+    // A preference change that leaves the plan identical keeps it valid; one that changes it does not.
+    'format preferences changed': async b => { await b.request('policy-set', {formats: {mode: 'selected', selectedFormats: ['cbz']}, expectedAccount: ACCOUNT}); },
+    'folder organization changed': async b => { await b.request('policy-set', {organization: {preset: 'reference-compatible'}, expectedAccount: ACCOUNT}); },
+    'history imported': async b => { const m = await exported(b); m.source = {id: '77777777-0000-4000-8000-000000000000'}; m.records = [{fileKey: b.files[2].fileKey, fileName: b.files[2].fileName, expectedSize: b.files[2].expectedSize, checksums: b.files[2].checksums, completion: {evidence: 'browser-reported-complete', completedAt: '2026-01-01T00:00:00.000Z'}, verifications: []}]; await b.request('history-import', {text: JSON.stringify(m), apply: true, expectedAccount: ACCOUNT}); }
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const b = await background(), loc = (await b.request('backup-location-save', {label: 'Primary Backup', rootName: 'B'})).id;
+    await b.request('backup-apply', {locationId: loc, results: [{fileKey: b.files[0].fileKey, state: 'missing'}], expectedAccount: ACCOUNT});
+    const incremental = {locationId: loc, include: ['new', 'repair']};
+    const plan = await b.request('plan', {purchaseIds: IDS, policy: {}, incremental, expectedAccount: ACCOUNT});
+    const keys = plan.entries.filter(e => e.include).map(e => e.fileKey);
+    assert(keys.length > 0, name);
+    await change(b, loc);
+    await assert.rejects(b.request('enqueue', {purchaseIds: IDS, policy: {}, incremental, fileKeys: keys, stamp: plan.stamp, expectedAccount: ACCOUNT}), /Review a new plan/u, name);
+    assert.equal(b.downloads.calls.filter(c => c.op === 'download').length, 0, name + ': nothing started');
+  }
+  // Another location, and another account.
+  const b = await background(), loc = (await b.request('backup-location-save', {label: 'Primary Backup', rootName: 'B'})).id, other = (await b.request('backup-location-save', {label: 'Second', rootName: 'C'})).id;
+  const plan = await b.request('plan', {purchaseIds: IDS, policy: {}, incremental: {locationId: loc, include: ['new']}, expectedAccount: ACCOUNT}), keys = plan.entries.filter(e => e.include).map(e => e.fileKey);
+  await assert.rejects(b.request('enqueue', {purchaseIds: IDS, policy: {}, incremental: {locationId: other, include: ['new']}, fileKeys: keys, stamp: plan.stamp, expectedAccount: ACCOUNT}), /Review a new plan/u, 'another location');
+  b.setAccount('22222222-2222-4222-8222-222222222222');
+  await assert.rejects(b.request('enqueue', {purchaseIds: IDS, policy: {}, incremental: {locationId: loc, include: ['new']}, fileKeys: keys, stamp: plan.stamp, expectedAccount: ACCOUNT}), /account|Sync/u, 'another account');
+});
+test('a valid reviewed plan never queues files it did not offer', async () => {
+  const b = await background(), loc = (await b.request('backup-location-save', {label: 'Primary Backup', rootName: 'B'})).id;
+  await b.request('backup-apply', {locationId: loc, results: [{fileKey: b.files[0].fileKey, state: 'located', relativePath: 'B/prose.epub', size: 'match'}], expectedAccount: ACCOUNT});
+  const incremental = {locationId: loc, include: ['new']}, plan = await b.request('plan', {purchaseIds: IDS, policy: {}, incremental, expectedAccount: ACCOUNT});
+  const satisfied = plan.entries.find(e => e.fileKey === b.files[0].fileKey);
+  assert.equal(satisfied.status, 'satisfied'); assert.equal(satisfied.selectable, false);
+  await assert.rejects(b.request('enqueue', {purchaseIds: IDS, policy: {}, incremental, fileKeys: [satisfied.fileKey], stamp: plan.stamp, expectedAccount: ACCOUNT}), /no longer available/u, 'a file in the backup is not offered');
+  await assert.rejects(b.request('enqueue', {purchaseIds: IDS, policy: {}, incremental, fileKeys: ['humble:not-in-plan:f1'], stamp: plan.stamp, expectedAccount: ACCOUNT}), /no longer available/u, 'a file outside the plan');
+  const ok = await b.request('enqueue', {purchaseIds: IDS, policy: {}, incremental, fileKeys: plan.entries.filter(e => e.selectable).map(e => e.fileKey), stamp: plan.stamp, expectedAccount: ACCOUNT});
+  assert.equal(ok.added, 2);
+  // A second submission of the same plan adds nothing: the files are queued now, so it is stale.
+  await assert.rejects(b.request('enqueue', {purchaseIds: IDS, policy: {}, incremental, fileKeys: plan.entries.filter(e => e.selectable).map(e => e.fileKey), stamp: plan.stamp, expectedAccount: ACCOUNT}), /Review a new plan/u);
+});
+
+// An explicit new copy is reviewed against the history it was planned from: once that copy has
+// finished, the same reviewed plan (submitted again, for example from another page) is stale.
+async function replayAfterCompletion(b) {
+  const [f] = b.files, done = at => b.db.tx(['history'], 'readwrite', t => t.put('history', {accountId: ACCOUNT, fileKey: f.fileKey, purchaseId: f.purchaseId, intendedPath: 'Humble Library/x/' + f.fileName, intendedName: f.fileName, actualName: f.fileName, completedAt: at, evidence: 'browser-reported-complete', sizeCheck: 'matches-expected'}));
+  await done('2026-11-02T00:00:00.000Z');
+  const ask = {purchaseIds: IDS, policy: {redownload: true}, expectedAccount: ACCOUNT}, plan = await b.request('plan', ask);
+  assert.equal(plan.entries.find(e => e.fileKey === f.fileKey).selectable, true);
+  await done('2026-11-03T00:00:00.000Z');
+  return b.request('enqueue', {...ask, fileKeys: [f.fileKey], stamp: plan.stamp}).then(r => r.added, e => e.message);
+}
+test('a reviewed new-copy plan is stale once another copy of the file has finished', async () => {
+  assert.match(String(await replayAfterCompletion(await background())), /Review a new plan/u);
+});
+test('negative control: without the latest completion in the review stamp, a finished new-copy plan would run again', async () => {
+  const source = fs.readFileSync(new URL('../download-background.js', import.meta.url), 'utf8'), from = 'e.newCopy ?? null, history.get(e.file.fileKey)?.completedAt ?? null];';
+  assert.equal(source.split(from).length, 2);
+  assert.equal(await replayAfterCompletion(await background({sources: {'download-background.js': source.replace(from, 'e.newCopy ?? null];')}})), 1);
+});

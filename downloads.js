@@ -507,11 +507,19 @@
     if (gen !== historyRequest || scope !== account()) return;
     if (page.discrepancies !== null) text('dl-history-status', plural(page.discrepancies, 'filename difference') + (page.countedAll ? ' in saved history.' : ' in the history checked so far.'));
     $('dl-history').replaceChildren(...page.entries.map(r => {
-      const presence = make('span', { role: 'status' });
+      // The browser's own download list: what it last knew about the file, never a check on disk. When
+      // it no longer lists a matching download (history cleared, file moved, another download under
+      // the same number), its actions are unavailable; this record is kept either way.
+      const presence = make('span', { role: 'status' }), gone = 'The browser no longer lists this download, so it cannot show the file. This record is kept; check a backup folder to confirm the file.';
+      const show = button('Show in browser download folder', async () => {
+        try { await request('show-completed', { fileKey: r.fileKey, expectedAccount: scope }); }
+        catch { show.disabled = true; presence.textContent = gone; }
+      });
       const actions = make('div', { className: 'dl-item-actions' }, button('Check browser file status', async () => {
-        const value = await request('presence', { fileKeys: [r.fileKey], expectedAccount: scope });
-        presence.textContent = { 'browser-reports-present': 'Browser reports present', 'browser-reports-missing': 'Browser reports missing' }[value[r.fileKey]] ?? 'Current file presence unknown';
-      }), button('Show in browser download folder', () => request('show-completed', { fileKey: r.fileKey, expectedAccount: scope })), presence);
+        const state = (await request('presence', { fileKeys: [r.fileKey], expectedAccount: scope }))[r.fileKey];
+        presence.textContent = { 'browser-reports-present': 'The browser lists this file as present (its last known state, not a check on disk).', 'browser-reports-missing': 'The browser lists this file as moved or deleted. This record is kept.' }[state] ?? gone;
+        show.disabled = state !== 'browser-reports-present';
+      }), show, presence);
       return make('article', { className: 'dl-row' }, make('strong', { textContent: r.itemTitle }), make('p', { textContent: (r.purchaseTitle ?? '') + ' · ' + locale(r.completedAt) }),
         make('p', { className: 'dl-path', textContent: r.intendedPath ?? r.intendedName ?? '' }),
         r.nameDiffers ? make('p', { className: 'dl-warning', textContent: 'Expected ' + (r.format ?? 'unknown').toUpperCase() +

@@ -250,7 +250,9 @@
       : all.entries.map(e => ({ ...e, selectable: e.include, include: selected.has(e.file.fileKey) }));
     const digestValue = [inv.accountId, inv.scope, preference.redownload, incremental ? JSON.stringify(incremental) : null, rows.map(e => {
       const { observedAt, ...facts } = e.file;
-      return [facts, e.target, e.status, e.include, e.selectable, e.newCopy ?? null];
+      // The latest completion recorded for the file: a plan reviewed before a copy finished (an
+      // explicit new copy, submitted again from another page) is stale once it has.
+      return [facts, e.target, e.status, e.include, e.selectable, e.newCopy ?? null, history.get(e.file.fileKey)?.completedAt ?? null];
     })];
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(digestValue))));
     const stamp = Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
