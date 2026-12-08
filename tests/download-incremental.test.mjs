@@ -28,7 +28,10 @@ test('incremental categories come from evidence; imported history never establis
   // Location workflow: only location evidence satisfies.
   assert.equal(cat({mode: 'location', history: done}), 'needs-verification', 'a recorded download is not proof the file is in this backup');
   assert.equal(cat({mode: 'location', verification: {state: 'located', providerSignature: sig(x)}}), 'satisfied');
-  assert.equal(cat({mode: 'location', verification: {state: 'missing'}, history: done}), 'missing');
+  assert.equal(cat({mode: 'location', verification: {state: 'missing', coverage: 'confirmed'}, history: done}), 'missing');
+  // A missing result without confirmed coverage (an older check, or a place only inferred) is no
+  // evidence of absence: the file is only recorded as downloaded, never a repair.
+  assert.equal(cat({mode: 'location', verification: {state: 'missing'}, history: done}), 'needs-verification');
   assert.equal(cat({mode: 'location', verification: {state: 'missing'}}), 'not-recorded', 'never downloaded: not in the backup yet, not a repair');
   assert.equal(cat({mode: 'location', verification: {state: 'mismatch'}}), 'missing', 'a different copy needs replacing');
   assert.equal(cat({mode: 'location', verification: {state: 'ambiguous'}}), 'uncertain');

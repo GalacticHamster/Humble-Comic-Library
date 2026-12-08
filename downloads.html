@@ -148,6 +148,21 @@
       <h3 id="dl-backup-review-heading">Review the results</h3>
       <p id="dl-backup-review-summary" role="status"></p>
       <p id="dl-backup-destination" class="dl-warning" hidden></p>
+      <fieldset id="dl-backup-coverage">
+        <legend>What should this folder contain?</legend>
+        <p class="dl-muted">A file counts as missing only if this folder is meant to hold it. Until you say so, files not found are “not known to be here”.</p>
+        <label><input type="radio" name="dl-backup-coverage" value="partial" checked> Some of my library; I don’t know exactly what (nothing is marked missing)</label>
+        <label><input type="radio" name="dl-backup-coverage" value="purchases"> Complete copies of the purchases found here</label>
+        <label><input type="radio" name="dl-backup-coverage" value="categories"> Everything of these types in the recognized place:</label>
+        <div id="dl-backup-coverage-types" class="dl-inline"></div>
+        <label><input type="radio" name="dl-backup-coverage" value="complete"> Everything expected in the recognized place</label>
+        <label><input type="checkbox" id="dl-backup-coverage-all-formats"> Every format, not only my preferred formats</label>
+      </fieldset>
+      <div id="dl-backup-folders" hidden>
+        <p id="dl-backup-folders-summary"></p>
+        <label><input type="checkbox" id="dl-backup-keep-folders"> Use these folder names for future downloads of these purchases</label>
+        <label><input type="checkbox" id="dl-backup-keep-layout"> Also organize future downloads in this layout</label>
+      </div>
       <div id="dl-backup-review-list"></div><div id="dl-backup-review-pages" class="actions dl-pages"></div>
       <div class="actions"><button id="dl-backup-apply" type="button">Save these results</button><button id="dl-backup-discard" class="secondary" type="button">Discard</button></div>
     </section>

@@ -146,7 +146,8 @@
       if (v?.state === 'located') return 'satisfied';
       // Missing means downloaded before (here or elsewhere) and not in the folder now; a file never
       // downloaded is simply not in the backup yet. A different copy needs replacing either way.
-      if (v?.state === 'mismatch' || v?.state === 'missing' && (history || imported)) return 'missing';
+      // A missing result counts only inside coverage the person confirmed; an older result without it is no evidence.
+      if (v?.state === 'mismatch' || v?.state === 'missing' && v.coverage === 'confirmed' && (history || imported)) return 'missing';
       if (v && ['ambiguous', 'probable', 'needs-checksum'].includes(v.state)) return 'uncertain';
       if (history || imported) return 'needs-verification';
     } else {
@@ -181,6 +182,8 @@
       // Same content offered twice under one item (identical checksum and size) is downloaded once.
       const unique = [], sigs = new Map();
       for (const f of list) {
+        // A file the provider lists as empty (0 bytes) is an anomaly of its listing: shown, never planned.
+        if (f.expectedSize === 0) { excluded.push({ file: f, reason: 'provider-empty-file' }); continue; }
         const s = f.checksums.md5 && f.expectedSize !== null ? f.format + ':' + f.checksums.md5 + ':' + f.expectedSize : null;
         if (s && sigs.has(s)) { excluded.push({ file: f, reason: 'duplicate-content' }); continue; }
         if (s) sigs.set(s, f); unique.push(f);

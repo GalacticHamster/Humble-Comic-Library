@@ -27,14 +27,51 @@
   // Downloadable purchases come from HB's existing Library observations for the active saved account,
   // never from a second inventory. Download availability never changes ownership records.
   const CONTENT = new Set(['book', 'comic', 'audiobook', 'video', 'software', 'game']);
-  function inventory(state) {
+  // Purchase dates for native purchases, from the same historical/native reconciliation the Titles and
+  // Bundles & Orders views use (HumbleLibraryBrowser.reconcile): a historical order's own transaction
+  // date when that order is confidently associated with the native purchase, else Humble's Order
+  // History date matched by name (orderDates). Sources:
+  //   historical-order               same purchase name and most titles shared
+  //   historical-order-similar-name  similar name, every title of the smaller record shared
+  //   historical-order-repeat        repeat purchases of one bundle with identical contents: paired in
+  //                                  a fixed order, so the date is one of those orders' dates. Used to
+  //                                  name folders, never as the purchase's own date.
+  //   order-history                  Humble's Order History, matched by name
+  // Nothing else (first seen, release dates, sync times) stands in for a purchase date.
+  const VERIFIED_DATE = new Set(['historical-order', 'historical-order-similar-name', 'order-history']);
+  let dateMemo = null;
+  function dateFingerprint(state, scope) {
+    // Cheap to compute; changes whenever records that can change the association change.
+    let h = 0; const add = s => { s = String(s ?? ''); for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; };
+    for (const p of state.purchaseSummaries ?? []) { add(p?.purchaseKey); add(p?.purchasedAt); add(p?.sourceBundle); }
+    let titles = 0; for (const i of state.libraryItems ?? []) titles += String(i?.title ?? '').length + (i?.provenance?.length ?? 0);
+    add(Object.keys(scope.orders?.lines ?? {}).length);
+    return [state.humbleAccountId, (state.libraryItems ?? []).length, titles, scope.observations.length, scope.sync?.updatedAt ?? '', Object.keys(state.mediaTypeOverrides ?? {}).length, h].join('|');
+  }
+  function purchaseDates(state, scope) {
+    const B = global.HumbleLibraryBrowser, ent = E(), out = new Map();
+    const iso = ms => Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+    for (const [id, d] of ent.orderDates(scope)) out.set(id, { at: d.purchasedAt, source: 'order-history' });
+    if (!B?.buildGroups || !B.reconcile || !(state.purchaseSummaries?.length || state.libraryItems?.length)) return out;
+    const key = dateFingerprint(state, scope);
+    if (dateMemo?.key === key) return dateMemo.dates;
+    const { groups } = B.reconcile(B.buildGroups({ items: state.libraryItems ?? [], purchaseSummaries: state.purchaseSummaries ?? [], libraryEntitlements: state.libraryEntitlements, humbleAccountId: state.humbleAccountId, mediaTypeOverrides: state.mediaTypeOverrides ?? null, entitlements: ent }).groups);
+    for (const g of groups) {
+      if (g.source !== 'unified' || !g.native?.parentId || g.historical?.purchasedAt == null) continue;
+      out.set(g.native.parentId, { at: iso(g.historical.purchasedAt), source: g.evidence?.interchangeable ? 'historical-order-repeat' : g.evidence?.sameName ? 'historical-order' : 'historical-order-similar-name', historicalTitle: g.historicalName ?? null });
+    }
+    dateMemo = { key, dates: out };
+    return out;
+  }
+  // options.dates: false skips the date association (link signing and metadata reads need no date).
+  function inventory(state, { dates: withDates = true } = {}) {
     const ent = E(), accountId = state.humbleAccountId ?? null;
     const scope = accountId ? ent.collection(state.libraryEntitlements ?? undefined).scopes.find(s => s.localAccountId !== null && s.localAccountId === accountId) : null;
     if (!scope) return { accountId, scope: null, purchases: [] };
-    const kinds = ent.historicalKinds([...(state.libraryItems ?? []), ...(state.historicalLibraryItems ?? [])]), dates = ent.orderDates(scope), purchases = new Map();
+    const kinds = ent.historicalKinds([...(state.libraryItems ?? []), ...(state.historicalLibraryItems ?? [])]), dates = withDates ? purchaseDates(state, scope) : new Map(), purchases = new Map();
     for (const r of scope.observations) {
       let p = purchases.get(r.parentId);
-      if (!p) purchases.set(r.parentId, p = { purchaseId: r.parentId, title: r.parentTitle ?? null, purchasedAt: dates.get(r.parentId)?.purchasedAt ?? null, firstSeenAt: null, items: [], otherEntitlements: 0 });
+      if (!p) { const d = dates.get(r.parentId) ?? null; purchases.set(r.parentId, p = { purchaseId: r.parentId, title: r.parentTitle ?? null, purchasedAt: d && VERIFIED_DATE.has(d.source) ? d.at : null, folderDate: d?.at ?? null, dateSource: d?.source ?? null, historicalTitle: d?.historicalTitle ?? null, firstSeenAt: null, items: [], otherEntitlements: 0 }); }
       if (!p.title && r.parentTitle) p.title = r.parentTitle;
       if (r.firstObservedAt && (!p.firstSeenAt || r.firstObservedAt < p.firstSeenAt)) p.firstSeenAt = r.firstObservedAt;
       if (r.namespace !== 'download_drm_free') { p.otherEntitlements++; continue; }
@@ -508,7 +545,7 @@
       }
     };
   }
-  const STATE_KEYS = { libraryEntitlements: { version: 1, scopes: [] }, humbleAccountId: null, libraryItems: [], historicalLibraryItems: [], mediaTypeOverrides: {} };
+  const STATE_KEYS = { libraryEntitlements: { version: 1, scopes: [] }, humbleAccountId: null, libraryItems: [], historicalLibraryItems: [], purchaseSummaries: [], mediaTypeOverrides: {} };
   // The engine's provider: re-checks that the item still belongs to the active saved account's
   // Library before a Humble tab is asked to sign it.
   // actions: { get(), set(id) } remembers the last signing action identifier a tab reported, so a
@@ -518,7 +555,7 @@
     return {
       id: PROVIDER, allowUrl,
       async acquire(item) {
-        const inv = inventory(await area.get(STATE_KEYS)), ref = item.file.providerRef;
+        const inv = inventory(await area.get(STATE_KEYS), { dates: false }), ref = item.file.providerRef;
         if (inv.accountId !== item.accountId || !sameScope(inv.scope, ref)) return { ok: false, code: 'account' };
         const p = inv.purchases.find(x => x.purchaseId === ref.purchaseId), i = p?.items.find(x => x.itemId === ref.itemId);
         if (!i?.admitted) return { ok: false, code: 'not-entitled' };
@@ -530,6 +567,6 @@
     };
   }
 
-  global.HumbleDownloads = Object.freeze({ PROVIDER, ROOT, MESSAGE, READY, STATE_KEYS, allowUrl, inventory, parseDetail, admit, formatOf, supplemental, encodeLink, relativeLink,
+  global.HumbleDownloads = Object.freeze({ PROVIDER, ROOT, VERIFIED_DATE, purchaseDates, MESSAGE, READY, STATE_KEYS, allowUrl, inventory, parseDetail, admit, formatOf, supplemental, encodeLink, relativeLink,
     actionIn, chunkPaths, htmlChunkPaths, signedLink, detailShape, signShape, createSource, installBridge, createRemote, backgroundProvider, errorCode, sameScope });
 })(globalThis);

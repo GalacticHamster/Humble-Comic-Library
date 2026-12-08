@@ -7,6 +7,7 @@
       "purchase-adapters.js",
       "theme.js",
       "library-entitlements.js",
+      "library-browser.js",
       "shared.js",
       "collection-mappings.js",
       "entitlement-share.js",
@@ -16,6 +17,7 @@
       "download-migrate.js",
       "download-discovery.js",
       "download-history.js",
+      "download-backup.js",
       "download-humble.js",
       "background.js",
       "download-background.js"

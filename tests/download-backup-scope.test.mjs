@@ -91,7 +91,7 @@ function altered(file, from, to) {
   return load(['download-paths.js'], {}, {[file]: source.replace(from, () => to)}).LibraryDownloadBackup;
 }
 test('negative control: without the minimum support, one stray file would make the library missing', () => {
-  const broken = altered('download-backup.js', 'votes[0][1] >= Math.min(3, Math.max(1, Math.ceil(files.filter(under(top)).length / 10))) ? top : null', 'true ? top : null');
+  const broken = altered('download-backup.js', 'votes[0].n >= Math.min(3, Math.max(1, Math.ceil(files.filter(under(top)).length / 10))) ? top : null', 'true ? top : null');
   const r = broken.match(broken.buildIndex([at(library[0], 'Downloads/Humble Library/Books')]), library);
   assert.equal([...r.results.values()].filter(x => x.state === 'missing').length, library.length - 1);
 });

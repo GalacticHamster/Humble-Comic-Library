@@ -140,8 +140,9 @@
     // The organization used before Phase 3 (and the default).
     'hb-default': DEFAULT_ORGANIZATION,
     // The reference backup tool: 261028_KurtBusieksAstroCityThe30thAnniversaryByImageComics under its
-    // Audio Books, Books/Comics or Books/Books folders. Undated purchases get 000000, as there.
-    'reference-compatible': Object.freeze({ ...DEFAULT_ORGANIZATION, categories: 'reference', date: 'YYMMDD', undated: 'zeros', bundleName: 'compact', stripPrefix: true, bundleMax: 64 }),
+    // Audio Books, Books/Comics or Books/Books folders. A purchase without a known date gets no date
+    // prefix (that tool's 000000_ folders are still recognized when checking a backup).
+    'reference-compatible': Object.freeze({ ...DEFAULT_ORGANIZATION, categories: 'reference', date: 'YYMMDD', undated: 'omit', bundleName: 'compact', stripPrefix: true, bundleMax: 64 }),
     // The same dated compact folders under this extension's content-type folders.
     'compact-dated': Object.freeze({ ...DEFAULT_ORGANIZATION, date: 'YYMMDD', undated: 'omit', bundleName: 'compact', stripPrefix: true })
   });

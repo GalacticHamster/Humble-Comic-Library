@@ -358,7 +358,9 @@
       plural(response.entries.filter(r => r.status === 'completed-before' && !picked.has(r.fileKey)).length, 'completed file') + ' skipped, ' +
       n(response.entries.filter(r => r.status === 'already-queued').length) + ' already queued, ' +
       n(rows.filter(r => r.status === 'changed-since-download').length) + ' chosen files changed at Humble, ' +
-      n(response.unresolved.length) + ' need a file check. Folder: ' + currentOrganization() + '.');
+      n(response.unresolved.length) + ' need a file check. Folder: ' + currentOrganization() + '.' +
+      // Humble lists some files with no content; they are shown here and never downloaded.
+      (response.excluded.some(x => x.reason === 'provider-empty-file') ? ' ' + plural(response.excluded.filter(x => x.reason === 'provider-empty-file').length, 'file') + ' that Humble lists as empty (0 bytes) ' + (response.excluded.filter(x => x.reason === 'provider-empty-file').length === 1 ? 'is' : 'are') + ' not included.' : ''));
     $('dl-start').disabled = starting || !rows.length || !enabled();
   }
   function currentOrganization() {

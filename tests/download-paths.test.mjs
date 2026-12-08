@@ -47,7 +47,9 @@ test('date formats, the literal calendar date, and unknown dates', () => {
   assert.equal(P.formatDate(P.calendarDate('2024-02-29'), 'YYMMDD'), '240229');
   for (const bad of [null, '', 'yesterday', '2023-02-29T00:00:00Z', '2026-13-01', '1969-12-31']) assert.equal(P.calendarDate(bad), null, String(bad));
   const undated = {...ASTRO, purchasedAt: null};
-  assert.equal(P.bundleFolder(undated, P.normalizeOrganization({preset: 'reference-compatible'})), '000000_KurtBusieksAstroCityThe30thAnniversaryByImageComics');
+  // Without a known date the folder has no date prefix; the older tool's zero date is still available explicitly.
+  assert.equal(P.bundleFolder(undated, P.normalizeOrganization({preset: 'reference-compatible'})), 'KurtBusieksAstroCityThe30thAnniversaryByImageComics');
+  assert.equal(P.bundleFolder(undated, P.normalizeOrganization({preset: 'reference-compatible', undated: 'zeros'})), '000000_KurtBusieksAstroCityThe30thAnniversaryByImageComics');
   assert.equal(P.bundleFolder(undated, P.normalizeOrganization({preset: 'compact-dated'})), 'KurtBusieksAstroCityThe30thAnniversaryByImageComics');
   assert.equal(P.bundleFolder(undated, P.normalizeOrganization({preset: 'compact-dated', date: 'YYYY-MM-DD', undated: 'zeros'})), '0000-00-00_KurtBusieksAstroCityThe30thAnniversaryByImageComics');
   const year = P.purchasePaths({files: [file(1)], purchase: undated, policy: P.normalizeOrganization({layout: 'year-type-bundle'}), folder: 'X'}).paths.get('humble:i1:f1');

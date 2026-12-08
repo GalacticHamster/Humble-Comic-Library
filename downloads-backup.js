@@ -19,7 +19,7 @@
   const REASON = { 'expected-path': 'at its expected place', 'several-copies': 'several copies found', 'name-and-size-elsewhere': 'same name and size in another folder', 'extension-differs': 'saved with a different extension',
     'several-candidates': 'more than one file could be this one', 'weak-evidence': 'not enough evidence', 'size-differs': 'the size differs from Humble’s', 'checksum-differs': 'the checksum differs from Humble’s',
     'not-in-selected-folder': 'not in the selected folder', 'outside-selected-scope': 'outside the selected folder', 'listing-incomplete': 'the folder could not be read completely', 'scope-undetermined': 'the folder’s place in your backup could not be determined',
-    'user-associated': 'chosen by you' };
+    'user-associated': 'chosen by you', 'outside-confirmed-coverage': 'not found; this folder is not confirmed to hold it', 'provider-empty-file': 'Humble lists this file as empty (0 bytes)' };
   let locations = [], source = null, review = null, controller = null, pool = null, reviewPage = 0, lastHandle = null;
 
   async function loadLocations(select = null) {
@@ -189,7 +189,8 @@
     const rows = [];
     for (const r of result.results.values()) {
       const resolved = B.resolve(r, computed), c = resolved.chosen, digests = c ? computed.get(c.entry.id) : null;
-      rows.push({ fileKey: r.file.fileKey, title: r.file.itemTitle, purchase: r.file.purchaseTitle, fileName: r.file.fileName, wanted: r.file.wanted, expectedSize: r.file.expectedSize, history: r.file.history,
+      rows.push({ fileKey: r.file.fileKey, purchaseId: r.file.purchaseId, contentType: r.file.contentType, title: r.file.itemTitle, purchase: r.file.purchaseTitle, fileName: r.file.fileName, wanted: r.file.wanted, expectedSize: r.file.expectedSize, history: r.file.history,
+        folder: c?.rank === 'path' ? c.folder : null, folderExact: c?.exact ?? null, layout: c?.layout ?? null,
         state: resolved.state, reason: resolved.reason, candidates: r.state === 'ambiguous' ? r.candidates.slice(0, 5).map(x => ({ path: x.entry.path, size: x.entry.size, lastModified: x.entry.lastModified,
           checksum: computed.has(x.entry.id) ? B.checksumResult(r.file, computed.get(x.entry.id)) : null, method: computed.get(x.entry.id)?.reused ? 'reused' : 'fresh' })) : [],
         relativePath: c?.entry.path ?? null, localSize: c?.entry.size ?? null, localModified: c?.entry.lastModified ?? null, size: c?.size ?? 'unknown', nameKind: c?.nameKind ?? null,
@@ -197,20 +198,44 @@
         method: digests?.reused ? 'reused' : 'fresh', match: c ? (c.rank === 'path' ? 'expected-path' : c.nameKind === 'extension-changed' ? 'extension-differs' : 'name-and-size') : null,
         equivalent: r.equivalentContent ?? null });
     }
-    review = { locationId, selection, rows, scope: result.scope, coverage: result.coverage, complete: source.complete, partial: result.partial, ignored: result.ignoredFolders, rejected: result.rejected, truncated: result.truncated, level, startedAt, notes, root: source.root, id: crypto.randomUUID() };
+    review = { locationId, selection, found: rows, rows: B.applyCoverage(rows, { mode: 'partial' }), scope: result.scope, coverage: result.coverage, complete: source.complete, partial: result.partial, ignored: result.ignoredFolders, rejected: result.rejected, truncated: result.truncated, level, startedAt, notes, root: source.root, id: crypto.randomUUID() };
     running(false);
     say('dl-backup-progress', 'Check finished. Review the results below; nothing is saved until you select Save these results.');
     reviewPage = 0;
+    setupCoverage();
     await renderReview();
   }
+  // ---------------------------------------------------------------- coverage and folder names
+  const TYPE_NAMES = { comic: 'Comics', book: 'Books', audiobook: 'Audiobooks', game: 'Games', software: 'Software', video: 'Video', unknown: 'Other' };
+  function coverageChoice() {
+    const mode = document.querySelector('input[name="dl-backup-coverage"]:checked')?.value ?? 'partial';
+    return B.normalizeCoverage({ mode, categories: [...document.querySelectorAll('#dl-backup-coverage-types input:checked')].map(x => x.value), formats: $('dl-backup-coverage-all-formats').checked ? 'all' : 'preferred' });
+  }
+  function setupCoverage() {
+    // Each check starts from the cautious choice: nothing is missing until the person says what belongs here.
+    for (const x of document.querySelectorAll('input[name="dl-backup-coverage"]')) x.checked = x.value === 'partial';
+    $('dl-backup-coverage-all-formats').checked = false;
+    const types = [...new Set(review.found.filter(x => x.state === 'missing' || x.state === 'located').map(x => x.contentType ?? 'unknown'))].sort();
+    $('dl-backup-coverage-types').replaceChildren(...types.map(t => make('label', {}, make('input', { type: 'checkbox', value: t }), ' ' + (TYPE_NAMES[t] ?? t))));
+    $('dl-backup-coverage').hidden = !review.scope;
+    const folders = B.recognizedFolders(review.found), differ = new Set(review.found.filter(x => x.state === 'located' && x.folderExact === false).map(x => x.purchaseId));
+    review.folders = folders;
+    $('dl-backup-folders').hidden = !folders.length;
+    const renamed = folders.filter(f => differ.has(f.purchaseId)).length;
+    say('dl-backup-folders-summary', plural(folders.length, 'purchase') + ' found in a folder of its own' + (renamed ? ', ' + n(renamed) + ' of them named differently from this extension’s choice (for example another date or no date)' : '') + '. Keeping these names means new files of these purchases go into folders with the same names; nothing is renamed or moved.');
+    $('dl-backup-keep-folders').checked = folders.length > 0; $('dl-backup-keep-layout').checked = false;
+  }
+  function recompute() { review.rows = B.applyCoverage(review.found, coverageChoice()); reviewPage = 0; renderReview().catch(e => say('dl-backup-progress', e.message)); }
   function cancelled(kept = false) { running(false); pool?.close(); pool = null; say('dl-backup-progress', 'Check cancelled. Nothing was saved.' + (kept ? ' Completed checksums are kept so the next check of this folder can continue.' : '')); }
   async function renderReview() {
     const r = review, wanted = r.rows.filter(x => x.wanted), s = B.summarize(wanted.map(x => ({ state: x.state, expectedSize: x.expectedSize, size: x.size, checksum: x.checksum })));
     const where = r.scope ? (r.scope.prefix ? 'the folder “' + r.scope.prefix + '” of your library' : 'your whole library') : 'a folder whose place in your library could not be determined (nothing is marked missing)';
+    const notFound = r.rows.filter(x => x.wanted && x.reason === 'outside-confirmed-coverage').length;
     say('dl-backup-review-summary', 'Checked “' + r.root + '” as ' + where + (r.complete ? '.' : ', but some files or folders could not be read: nothing is marked missing.') +
       ' Of ' + plural(s.files, 'file') + ' in your preferred formats: ' + n(s.states.located ?? 0) + ' found (' + s.percentFiles + '% of files, ' + s.percentBytes + '% of known size), ' +
       n(s.checksumVerified) + ' confirmed by checksum, ' + n(s.states.missing ?? 0) + ' not in the folder, ' + n((s.states.ambiguous ?? 0) + (s.states.probable ?? 0) + (s.states['needs-checksum'] ?? 0)) + ' uncertain, ' +
-      n(s.states.mismatch ?? 0) + ' different, ' + n(s.states.unknown ?? 0) + ' not checked.' +
+      n(s.states.mismatch ?? 0) + ' different, ' + n(s.states.unknown ?? 0) + ' not checked or not known to be here.' +
+      (notFound ? ' ' + plural(notFound, 'file') + ' expected in this place ' + (notFound === 1 ? 'was' : 'were') + ' not found; they are not counted as missing because this folder is not confirmed to hold them (see “What should this folder contain?”).' : '') +
       (r.partial.length ? ' ' + plural(r.partial.length, 'incomplete download') + ' (such as .part files) were not counted.' : '') + (r.ignored.length ? ' Tool folders were skipped: ' + r.ignored.join(', ') + '.' : '') +
       (r.scope && r.coverage.expected && r.coverage.found * 2 < r.coverage.expected ? ' Fewer than half of the files expected in this place were found here. If you keep them in several folders, check each one: “not in the checked folder” means only that.' : '') +
       (r.notes.reused ? ' ' + plural(r.notes.reused, 'earlier checksum result') + ' reused: same folder, same size and time, not read again.' : '') +
@@ -246,19 +271,31 @@
   }
   async function apply() {
     const r = review; if (!r) return;
-    const results = r.rows.filter(x => x.state !== 'unknown').map(x => ({ fileKey: x.fileKey, state: x.state, reason: x.reason, match: x.match, relativePath: x.relativePath, localSize: x.localSize, localModified: x.localModified, size: x.size,
+    const coverage = coverageChoice();
+    const results = r.rows.filter(x => x.state !== 'unknown').map(x => ({ fileKey: x.fileKey, state: x.state, reason: x.reason, match: x.match, coverage: x.coverage, relativePath: x.relativePath, localSize: x.localSize, localModified: x.localModified, size: x.size,
       checksum: x.checksum?.algorithm ? { algorithm: x.checksum.algorithm, result: x.checksum.result, expected: x.checksum.expected } : null, method: x.method }));
     const counts = results.reduce((o, x) => { o[x.state] = (o[x.state] ?? 0) + 1; return o; }, {});
     let written = 0;
     for (let i = 0; i < results.length || i === 0; i += 5000) {
       const last = i + 5000 >= results.length;
       written += (await M.request('backup-apply', { locationId: r.locationId, results: results.slice(i, i + 5000), selection: r.selection, expectedAccount: M.account(),
-        check: last ? { id: r.id, startedAt: r.startedAt, complete: r.complete, scope: r.scope ? (r.scope.prefix || 'whole library') : 'undetermined', level: r.level === 'force' ? 'full' : r.level, counts } : null })).written;
+        check: last ? { id: r.id, startedAt: r.startedAt, complete: r.complete, scope: r.scope ? (r.scope.prefix || 'whole library') : 'undetermined', level: r.level === 'force' ? 'full' : r.level, counts, coverage } : null })).written;
       if (last) break;
     }
     await checkpoint.clear(r.locationId);
+    // Folder names recognized in this check, kept for future downloads under the layout they matched.
+    let kept = null;
+    if ($('dl-backup-keep-folders').checked && r.folders?.length) {
+      const byLayout = new Map(); for (const f of r.folders) { if (!byLayout.has(f.layout)) byLayout.set(f.layout, []); byLayout.get(f.layout).push({ purchaseId: f.purchaseId, folder: f.folder }); }
+      const main = [...byLayout.entries()].sort((a, b) => b[1].length - a[1].length)[0][0];
+      kept = { assigned: 0, kept: 0, conflicts: 0, organized: false };
+      for (const [layout, folders] of byLayout) {
+        const x = await M.request('backup-folders', { layout, folders, organize: layout === main && $('dl-backup-keep-layout').checked, expectedAccount: M.account() }).catch(() => null);
+        if (x) { kept.assigned += x.assigned; kept.kept += x.kept; kept.conflicts += x.conflicts; kept.organized ||= x.organized; }
+      }
+    }
     review = null; $('dl-backup-review').hidden = true;
-    say('dl-backup-progress', 'Saved ' + plural(written, 'result') + ' for this location.');
+    say('dl-backup-progress', 'Saved ' + plural(written, 'result') + ' for this location.' + (kept ? ' Folder names kept for ' + plural(kept.assigned + kept.kept, 'purchase') + (kept.conflicts ? '; ' + plural(kept.conflicts, 'purchase') + ' already had another folder, or the name was in use, and kept the earlier one' : '') + '.' + (kept.organized ? ' Future downloads use this layout.' : '') : ''));
     await loadLocations(r.locationId); await summary();
   }
   // ---------------------------------------------------------------- summary and plans
@@ -320,6 +357,7 @@
   $('dl-backup-again').addEventListener('click', guard(() => choose(true)));
   $('dl-backup-cancel').addEventListener('click', () => { controller?.abort(); pool?.cancel(); });
   $('dl-backup-apply').addEventListener('click', guard(apply));
+  $('dl-backup-coverage').addEventListener('change', () => { if (review) recompute(); });
   $('dl-backup-discard').addEventListener('click', () => { review = null; $('dl-backup-review').hidden = true; say('dl-backup-progress', 'Results discarded. Nothing was saved.'); });
   $('dl-backup-summary-refresh').addEventListener('click', guard(summary));
   $('dl-backup-plan').addEventListener('click', guard(plan));

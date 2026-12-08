@@ -20,6 +20,11 @@
   // Names of incomplete or temporary transfers.
   const PARTIAL = /\.(?:part|crdownload|partial|download|tmp|temp|opdownload|!ut|bc!|aria2)$/iu;
   const norm = s => String(s ?? '').normalize('NFC').toLowerCase();
+  // A folder compared without a leading date: 261028_Name, 20261028_Name, 2026-10-28_Name, the
+  // undated 000000_Name of older tools and Name all compare as name. File names keep their digits.
+  const DATED = /^(?:\d{6}|\d{8}|\d{4}-\d{2}-\d{2})[_ -](?=.)/u;
+  const folderKey = s => norm(s).replace(DATED, '');
+  const comparable = lower => lower.map((s, i) => i < lower.length - 1 ? folderKey(s) : s);
   const stemOf = name => { const i = name.lastIndexOf('.'); return i > 0 ? name.slice(0, i) : name; };
   const extOf = name => { const i = name.lastIndexOf('.'); return i > 0 ? name.slice(i + 1).toLowerCase() : ''; };
 
@@ -51,7 +56,7 @@
       index.root ??= parts[0];
       const ignored = parts.slice(0, -1).find(p => IGNORED_FOLDERS.has(p.toLowerCase()));
       if (ignored) { index.ignored++; index.ignoredFolders.add(ignored); continue; }
-      const name = parts.at(-1), entry = { id: index.files.length, path: parts.join('/'), segments: parts, lower: parts.map(norm), name, size: raw.size, lastModified: Number.isFinite(raw.lastModified) ? raw.lastModified : null };
+      const name = parts.at(-1), lower = parts.map(norm), entry = { id: index.files.length, path: parts.join('/'), segments: parts, lower, cmp: comparable(lower), name, size: raw.size, lastModified: Number.isFinite(raw.lastModified) ? raw.lastModified : null };
       const why = incomplete(name, raw.size);
       if (why && why !== 'empty-file') { index.partial.push({ path: entry.path, reason: why, size: raw.size }); continue; }
       index.files.push(entry);
@@ -68,22 +73,28 @@
   //           names: []                   other names the file is known to have (a browser-assigned name),
   //           history: bool               a completion was recorded for this file }]
   function prepare(files) {
-    return files.map(f => ({ ...f, paths: (f.paths ?? []).map(p => ({ layout: p.layout, segments: segments(p.path), lower: (segments(p.path) ?? []).map(norm) })).filter(p => p.segments),
+    return files.map(f => ({ ...f, paths: (f.paths ?? []).map(p => { const s = segments(p.path), lower = (s ?? []).map(norm); return { layout: p.layout, segments: s, lower, cmp: comparable(lower), folderAt: Number.isInteger(p.folderAt) && p.folderAt > 0 && p.folderAt < lower.length - 1 ? p.folderAt : null }; }).filter(p => p.segments),
       lowerName: norm(f.fileName), names: [...new Set([f.fileName, ...(f.names ?? [])].filter(Boolean).map(norm))] }));
   }
   // Longest common suffix of a local path and an expected path, the expected root folder excluded
   // (the selected folder may carry any name: a copy, a drive folder, the reference tool's folder).
+  // Folders compare without a leading date (folderKey): a missing, unknown or different purchase date
+  // does not hide a purchase's folder. exact: the aligned folders are also equal with their dates.
+  // folder: the local folder aligned with the purchase's own folder, when the expected path names one.
   function alignment(entry, expected) {
-    const e = expected.lower.slice(1), l = entry.lower;
-    let k = 0;
-    while (k < e.length && k < l.length && e[e.length - 1 - k] === l[l.length - 1 - k]) k++;
-    return { k, below: e.slice(0, e.length - k), above: l.slice(0, l.length - k), e };
+    const e = expected.cmp.slice(1), l = entry.cmp, el = expected.lower.slice(1);
+    let k = 0, exact = true;
+    while (k < e.length && k < l.length && e[e.length - 1 - k] === l[l.length - 1 - k]) { if (el[el.length - 1 - k] !== entry.lower[entry.lower.length - 1 - k]) exact = false; k++; }
+    const at = expected.folderAt == null ? -1 : expected.folderAt - 1, depth = e.length - at;
+    const folder = at >= 0 && at >= e.length - k && entry.segments.length >= depth ? { name: entry.segments[entry.segments.length - depth], parent: entry.segments.slice(0, entry.segments.length - depth).join('/') } : null;
+    return { k, exact, folder, below: e.slice(0, e.length - k), above: l.slice(0, l.length - k), e, el };
   }
   // Where the selected folder sits in an expected layout, from one aligned path: the whole tree
-  // (prefix []), or one folder of it (prefix: the folder's expected path, root excluded).
+  // (prefix []), or one folder of it (prefix: the folder's expected path, root excluded). key: the same
+  // place compared without folder dates (folders of one place may carry different dates).
   function scopeOf(a, layout) {
-    if (a.below.length === 0) return { layout, prefix: '', offset: a.above.slice(1).join('/') };
-    if (a.above.length === 0) return { layout, prefix: a.e.slice(0, a.e.length - a.k + 1).join('/'), offset: '' };
+    if (a.below.length === 0) return { layout, prefix: '', key: '', offset: a.above.slice(1).join('/') };
+    if (a.above.length === 0) return { layout, prefix: a.el.slice(0, a.e.length - a.k + 1).join('/'), key: a.e.slice(0, a.e.length - a.k + 1).join('/'), offset: '' };
     return null;
   }
 
@@ -102,12 +113,13 @@
         // whose size cannot match.
         const why = incomplete(entry.name, entry.size, f.expectedSize); if (why && why !== 'empty-file') return;
         let best = null;
-        for (const p of f.paths) { const a = alignment(entry, p); const need = Math.min(2, a.e.length); if (a.k >= need && (!best || a.k > best.a.k)) best = { a, layout: p.layout }; }
+        const better = a => !best || a.k > best.a.k || a.k === best.a.k && a.exact && !best.a.exact;
+        for (const p of f.paths) { const a = alignment(entry, p); const need = Math.min(2, a.e.length); if (a.k >= need && better(a)) best = { a, layout: p.layout }; }
         // A recorded browser name or a renamed extension aligns on the expected folders, with the
         // local name in place of the planned one.
         if (!best && nameKind !== 'provider') for (const p of f.paths) {
-          const swapped = { lower: [...p.lower.slice(0, -1), norm(entry.name)] }, a = alignment(entry, swapped), need = Math.min(2, a.e.length);
-          if (a.k >= need && (!best || a.k > best.a.k)) best = { a, layout: p.layout };
+          const swapped = { lower: [...p.lower.slice(0, -1), norm(entry.name)], cmp: [...p.cmp.slice(0, -1), norm(entry.name)], folderAt: p.folderAt }, a = alignment(entry, swapped), need = Math.min(2, a.e.length);
+          if (a.k >= need && better(a)) best = { a, layout: p.layout };
         }
         const size = f.expectedSize == null ? 'unknown' : entry.size === f.expectedSize ? 'match' : 'mismatch';
         // A file with the same stem but another extension is a candidate only when its size agrees: a
@@ -116,30 +128,33 @@
         const prev = candidates.get(entry.id);
         const rank = best && size !== 'mismatch' ? (nameKind === 'extension-changed' ? 'path-renamed' : 'path') : !best && size === 'match' && nameKind !== 'extension-changed' ? 'name-size' : !best && size === 'match' ? 'name-size-renamed' : best ? 'path-size-mismatch' : null;
         if (!rank || prev && RANK[prev.rank] <= RANK[rank]) return;
-        candidates.set(entry.id, { entry, rank, size, nameKind, alignment: best ? best.a.k : 0, scope: best ? scopeOf(best.a, best.layout) : null });
+        candidates.set(entry.id, { entry, rank, size, nameKind, alignment: best ? best.a.k : 0, exact: best ? best.a.exact : false, folder: best?.a.folder ?? null, layout: best?.layout ?? null, scope: best ? scopeOf(best.a, best.layout) : null });
       };
       for (const n of f.names) for (const entry of index.byName.get(n) ?? []) consider(entry, n === f.lowerName ? 'provider' : 'recorded');
       for (const entry of index.byStem.get(norm(stemOf(f.fileName))) ?? []) if (extOf(entry.name) !== extOf(f.fileName) && !f.names.includes(norm(entry.name))) consider(entry, 'extension-changed');
-      const list = [...candidates.values()].sort((a, b) => RANK[a.rank] - RANK[b.rank] || b.alignment - a.alignment);
+      const list = [...candidates.values()].sort((a, b) => score(a) - score(b) || b.alignment - a.alignment);
       results.set(f.fileKey, { file: f, candidates: list });
-      for (const c of list) { if (!claims.has(c.entry.id)) claims.set(c.entry.id, []); claims.get(c.entry.id).push({ fileKey: f.fileKey, rank: c.rank }); }
+      for (const c of list) { if (!claims.has(c.entry.id)) claims.set(c.entry.id, []); claims.get(c.entry.id).push({ fileKey: f.fileKey, rank: c.rank, score: score(c) }); }
       // Any aligned path shows where the selected folder sits, whatever the size says.
       const aligned = list.find(c => c.scope);
-      if (aligned) { const k = JSON.stringify(aligned.scope); scopeVotes.set(k, (scopeVotes.get(k) ?? 0) + 1); }
+      if (aligned) { const k = JSON.stringify([aligned.scope.layout, aligned.scope.key, aligned.scope.offset]), v = scopeVotes.get(k); scopeVotes.set(k, { scope: v?.scope ?? aligned.scope, n: (v?.n ?? 0) + 1 }); }
     }
     // The scope: the place most aligned paths agree on (at least 90% of them), shown by enough files:
     // a tenth of the files expected there, up to three. One stray file at its expected place never
     // makes the rest of a large library missing.
-    const votes = [...scopeVotes.entries()].sort((a, b) => b[1] - a[1]), total = votes.reduce((n, [, c]) => n + c, 0);
-    const under = s => f => f.paths.some(p => p.layout === s.layout && (s.prefix === '' || p.lower.slice(1).join('/').startsWith(norm(s.prefix) + '/')));
-    const top = votes.length && votes[0][1] / total >= 0.9 ? JSON.parse(votes[0][0]) : null;
-    const scope = top && votes[0][1] >= Math.min(3, Math.max(1, Math.ceil(files.filter(under(top)).length / 10))) ? top : null;
+    const votes = [...scopeVotes.values()].sort((a, b) => b.n - a.n), total = votes.reduce((n, v) => n + v.n, 0);
+    const under = s => f => f.paths.some(p => p.layout === s.layout && (s.key === '' || p.cmp.slice(1).join('/').startsWith(s.key + '/')));
+    const top = votes.length && votes[0].n / total >= 0.9 ? votes[0].scope : null;
+    const scope = top && votes[0].n >= Math.min(3, Math.max(1, Math.ceil(files.filter(under(top)).length / 10))) ? top : null;
     // How much of the scope was found, so a mostly empty place can be pointed out.
     const coverage = { expected: 0, found: 0 };
     const inScope = f => scope !== null && under(scope)(f);
     for (const [fileKey, r] of results) {
       const f = r.file, list = r.candidates;
-      const owned = c => (claims.get(c.entry.id) ?? []).every(o => o.fileKey === fileKey || RANK[o.rank] > RANK[c.rank]) ;
+      // A local file belongs to this provider file only if no other provider file has an equal or
+      // stronger claim on it: repeated purchases and identical contents stay ambiguous, unless only one of
+      // them aligns with its date as well (the dated folder of exactly that purchase).
+      const owned = c => (claims.get(c.entry.id) ?? []).every(o => o.fileKey === fileKey || o.score > score(c));
       const paths = list.filter(c => c.rank === 'path' && owned(c)), renamed = list.filter(c => c.rank === 'path-renamed' && owned(c));
       const names = list.filter(c => c.rank === 'name-size' && owned(c)), mismatched = list.filter(c => c.rank === 'path-size-mismatch');
       const shared = f.names.some(n => (pairCount.get(n + '\u0000' + f.expectedSize) ?? 0) > 1);
@@ -147,7 +162,9 @@
       if (paths.length) { state = 'located'; chosen = paths[0]; reason = paths.length > 1 ? 'several-copies' : 'expected-path'; }
       else if (renamed.length === 1) { state = 'needs-checksum'; chosen = renamed[0]; reason = 'extension-differs'; }
       else if (names.length === 1 && !shared && (claims.get(names[0].entry.id) ?? []).length === 1 && f.expectedSize != null) { state = 'probable'; chosen = names[0]; reason = 'name-and-size-elsewhere'; }
-      else if (list.some(c => ['path-renamed', 'name-size', 'name-size-renamed'].includes(c.rank))) { state = 'ambiguous'; reason = shared || names.length > 1 || list.some(c => !owned(c)) ? 'several-candidates' : 'weak-evidence'; }
+      // A file at an expected place that another purchase claims as strongly (repeated purchases whose
+      // folders differ only by date) is ambiguous, never missing.
+      else if (list.some(c => ['path-renamed', 'name-size', 'name-size-renamed'].includes(c.rank) || c.rank === 'path' && !owned(c))) { state = 'ambiguous'; reason = shared || names.length > 1 || list.some(c => !owned(c)) ? 'several-candidates' : 'weak-evidence'; }
       else if (mismatched.length) { state = 'mismatch'; chosen = mismatched[0]; reason = 'size-differs'; }
       else if (complete && inScope(f)) { state = 'missing'; reason = 'not-in-selected-folder'; }
       else { state = 'unknown'; reason = scope === null ? 'scope-undetermined' : complete ? 'outside-selected-scope' : 'listing-incomplete'; }
@@ -163,6 +180,8 @@
     return { results, scope, coverage, complete, partial: index.partial, ignored: index.ignored, ignoredFolders: index.ignoredFolders, rejected: index.rejected, truncated: index.truncated };
   }
   const RANK = { path: 0, 'path-renamed': 1, 'name-size': 2, 'name-size-renamed': 3, 'path-size-mismatch': 4 };
+  // An aligned folder whose date differs (or is absent on one side) is weaker than one that agrees.
+  const score = c => RANK[c.rank] + (['path', 'path-renamed'].includes(c.rank) && !c.exact ? 0.5 : 0);
 
   // ---------------------------------------------------------------- checksums
   // Applies computed digests for one local file to a result. digests: { md5?, sha1? } from a
@@ -211,6 +230,55 @@
     return Boolean(now) && now.toLowerCase() === previous.checksum.expected?.toLowerCase();
   }
 
+  // ---------------------------------------------------------------- intended coverage
+  // What the person says the checked folder should contain. A recognized layout and place show where
+  // the folder fits in the library, not that every file expected there was meant to be kept in it; a
+  // file not found is missing only inside the confirmed coverage. Everything else not found is unknown.
+  //   mode     partial     (default) some of the library, extent unknown: nothing is missing
+  //            complete    every file expected in the recognized place
+  //            categories  the listed content types within the place
+  //            purchases   purchases with at least one file found in the folder
+  //   formats  preferred   only files the format preferences select (default) | all
+  // A provider file published as empty (0 bytes) is an anomaly of the provider's listing and never missing.
+  const COVERAGE_MODES = ['partial', 'complete', 'categories', 'purchases'];
+  const FOUND = new Set(['located', 'probable', 'needs-checksum', 'ambiguous', 'mismatch']);
+  function normalizeCoverage(raw) {
+    const mode = COVERAGE_MODES.includes(raw?.mode) ? raw.mode : 'partial';
+    const categories = mode === 'categories' && Array.isArray(raw.categories) ? [...new Set(raw.categories.filter(c => typeof c === 'string' && /^[a-z]{1,20}$/u.test(c)))].sort() : [];
+    return { mode: mode === 'categories' && !categories.length ? 'partial' : mode, categories, formats: raw?.formats === 'all' ? 'all' : 'preferred' };
+  }
+  // rows: [{ purchaseId, contentType, wanted, expectedSize, state, reason }]. Returns new rows: a covered
+  // missing file carries coverage: 'confirmed'; an uncovered one becomes unknown.
+  function applyCoverage(rows, raw) {
+    const c = normalizeCoverage(raw), represented = new Set(rows.filter(r => FOUND.has(r.state)).map(r => r.purchaseId));
+    return rows.map(r => {
+      if (r.state !== 'missing') return { ...r, coverage: null };
+      if (r.expectedSize === 0) return { ...r, state: 'unknown', reason: 'provider-empty-file', coverage: null };
+      const covered = c.mode === 'complete' || c.mode === 'categories' && c.categories.includes(r.contentType) || c.mode === 'purchases' && represented.has(r.purchaseId);
+      return covered && (c.formats === 'all' || r.wanted === true) ? { ...r, coverage: 'confirmed' } : { ...r, state: 'unknown', reason: 'outside-confirmed-coverage', coverage: null };
+    });
+  }
+
+  // ---------------------------------------------------------------- recognized purchase folders
+  // Folders a check recognized as purchases' own folders, so future downloads can keep using their
+  // names. rows: [{ purchaseId, state, match, folder: { name, parent }, layout }]. A purchase qualifies
+  // when every file of it found at its expected place lies in one local folder under one layout, and no
+  // other purchase's files lie in that folder. Returns [{ purchaseId, folder, parent, layout, files }].
+  function recognizedFolders(rows) {
+    const byPurchase = new Map(), owners = new Map(), mixed = new Set();
+    for (const r of rows) {
+      if (r.state !== 'located' || r.match !== 'expected-path') continue;
+      if (!r.folder?.name || !r.layout) { mixed.add(r.purchaseId); continue; }
+      const place = (r.folder.parent ? norm(r.folder.parent) + '/' : '') + norm(r.folder.name);
+      const p = byPurchase.get(r.purchaseId);
+      if (!p) byPurchase.set(r.purchaseId, { purchaseId: r.purchaseId, folder: r.folder.name, parent: r.folder.parent, layout: r.layout, place, files: 1 });
+      else if (p.place !== place || p.layout !== r.layout) mixed.add(r.purchaseId);
+      else p.files++;
+      if (!owners.has(place)) owners.set(place, new Set()); owners.get(place).add(r.purchaseId);
+    }
+    return [...byPurchase.values()].filter(p => !mixed.has(p.purchaseId) && owners.get(p.place).size === 1).map(({ place, ...p }) => p);
+  }
+
   // ---------------------------------------------------------------- summary
   // States partition the files; evidence counts overlap and are reported separately.
   function summarize(rows) {
@@ -230,5 +298,5 @@
     return s;
   }
 
-  global.LibraryDownloadBackup = Object.freeze({ IGNORED_FOLDERS, segments, incomplete, buildIndex, prepare, alignment, scopeOf, match, checksumResult, resolve, looksLikeEpub, reusable, summarize, RANK });
+  global.LibraryDownloadBackup = Object.freeze({ IGNORED_FOLDERS, COVERAGE_MODES, folderKey, normalizeCoverage, applyCoverage, recognizedFolders, segments, incomplete, buildIndex, prepare, alignment, scopeOf, match, checksumResult, resolve, looksLikeEpub, reusable, summarize, RANK });
 })(globalThis);

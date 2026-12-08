@@ -575,12 +575,19 @@ async function installedDownloadChecks(phase, config) {
     check(review.ignored.includes('_sync_state') && review.partial.some(p => p.path.endsWith('comic vol 2.cbz.part')), 'tool folder skipped and partial transfer excluded: ' + JSON.stringify([review.ignored, review.partial]));
     check(row('prose.epub').state === 'located' && row('prose.epub').reason === 'expected-path' && row('prose.epub').checksum?.result === 'match', 'prose.epub at its reference-compatible path, checksum matches: ' + JSON.stringify(row('prose.epub')));
     check(row('comic vol 1.cbz').state === 'located' && row('comic vol 1.cbz').checksum?.result === 'match', 'comic vol 1 found and verified');
-    check(row('comic vol 2.cbz').state === 'missing', 'a .part file is not a copy: ' + JSON.stringify(row('comic vol 2.cbz')));
+    // Nothing is missing until the person says what the folder should contain.
+    check(!document.getElementById('dl-backup-coverage').hidden && review.rows.every(r => r.state !== 'missing') && row('comic vol 2.cbz').reason === 'outside-confirmed-coverage', 'default coverage marks nothing missing: ' + JSON.stringify(row('comic vol 2.cbz')));
+    check(/not counted as missing/u.test(document.getElementById('dl-backup-review-summary').textContent), 'the review says why files not found are not missing');
+    document.querySelector('input[name="dl-backup-coverage"][value="complete"]').click();
+    await until('coverage applied', async () => backupView().review.rows.some(r => r.state === 'missing'), 10000);
+    checks.push('files not found count as missing only after the person confirms the folder holds the whole recognized place');
+    check(row('comic vol 2.cbz').state === 'missing' && row('comic vol 2.cbz').coverage === 'confirmed', 'a .part file is not a copy: ' + JSON.stringify(row('comic vol 2.cbz')));
     check(row('prose.pdf').state === 'located' && row('prose.pdf').reason === 'name-and-size-elsewhere' && row('prose.pdf').checksum?.result === 'match', 'a copy elsewhere is confirmed by its checksum: ' + JSON.stringify(row('prose.pdf')));
     check(row('slow.epub').state === 'missing', 'files of a purchase absent from the backup are missing in a whole-library check');
     checks.push('the check recognized expected paths, a copy elsewhere (by checksum), a partial transfer and missing files, and skipped the tool folder');
     document.getElementById('dl-backup-apply').click();
     await until('results saved', async () => /Saved \d/u.test(document.getElementById('dl-backup-progress').textContent), 30000);
+    check(/Folder names kept for \d/u.test(document.getElementById('dl-backup-progress').textContent), 'recognized purchase folders kept for future downloads: ' + document.getElementById('dl-backup-progress').textContent);
     const locationId = review.locationId, account = ACCOUNT;
     const summary = await request('backup-summary', { locationId, expectedAccount: account });
     const stored = (await request('backup-expected', { locationId, page: 0, expectedAccount: account })).files.map(f => [f.fileName, f.wanted, f.previous?.state, f.previous?.reason]);

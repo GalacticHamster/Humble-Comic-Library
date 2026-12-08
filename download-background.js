@@ -6,8 +6,8 @@
 (function (global) {
   'use strict';
   const chrome = global.chrome, D = global.LibraryDownloads, H = global.HumbleDownloads, S = global.LibraryDownloadStore, P = global.LibraryDownloadPaths;
-  const M = global.LibraryDownloadMigration, Dv = global.LibraryDownloadDiscovery, Hy = global.LibraryDownloadHistory;
-  if (!chrome?.runtime || !D || !H || !S || !P || !M || !Dv || !Hy) return;
+  const M = global.LibraryDownloadMigration, Dv = global.LibraryDownloadDiscovery, Hy = global.LibraryDownloadHistory, Bk = global.LibraryDownloadBackup;
+  if (!chrome?.runtime || !D || !H || !S || !P || !M || !Dv || !Hy || !Bk) return;
   const area = chrome.storage.local, ALARM = 'hcl-downloads';
   // Development test packages set this to true so an extension test page stands in for a Humble
   // tab; release packages always talk to Humble tabs.
@@ -43,6 +43,8 @@
     const discovery = Dv.createDiscovery({ db, account, read: readPurchase });
     const service = { db, engine, discovery };
     await migrate(service);
+    // Saved purchase records from before terminal outcomes were told apart (see LibraryDownloadDiscovery.TERMINAL).
+    await account().then(a => a ? discovery.normalize(a) : null).catch(() => {});
     return service;
   })();
   ready.catch(() => {});
@@ -60,13 +62,13 @@
   // Reads one purchase through a Humble tab and admits its files for the active account.
   async function readPurchase(accountId, purchaseId) {
     if (await syncBusy()) return { ok: false, code: 'library-sync' };
-    const inv = H.inventory(await state()), purchase = inv.purchases.find(p => p.purchaseId === purchaseId);
+    const inv = H.inventory(await state(), { dates: false }), purchase = inv.purchases.find(p => p.purchaseId === purchaseId);
     if (!inv.scope || inv.accountId !== accountId) return { ok: false, code: 'account' };
     if (!purchase) return { ok: false, code: 'not-in-library' };
     const reply = await remote.send({ type: H.MESSAGE, op: 'metadata', purchaseId, scope: inv.scope });
     if (!reply?.ok) return { ok: false, code: reply?.code ?? 'transient', retryAfterMs: reply?.retryAfterMs };
     // The account may have changed while the page was read.
-    const now = H.inventory(await state());
+    const now = H.inventory(await state(), { dates: false });
     if (now.accountId !== inv.accountId || !H.sameScope(now.scope, inv.scope)) return { ok: false, code: 'account' };
     return { ok: true, record: H.admit({ purchase, detail: reply.detail, accountId: inv.accountId, scope: inv.scope, observedAt: new Date().toISOString() }) };
   }
@@ -142,7 +144,9 @@
     });
     return { paths, assign, folders: view, policyKey: key };
   }
-  const purchaseContext = p => ({ purchaseId: p.purchaseId, title: p.title, purchasedAt: p.purchasedAt, itemKinds: p.items.reduce((o, i) => { o[i.contentType] = (o[i.contentType] ?? 0) + 1; return o; }, {}) });
+  // Folder names use the purchase's verified date, or the date of an identical repeat purchase (see
+  // HumbleDownloads.purchaseDates); never a first-seen or sync time.
+  const purchaseContext = p => ({ purchaseId: p.purchaseId, title: p.title, purchasedAt: p.folderDate ?? p.purchasedAt, itemKinds: p.items.reduce((o, i) => { o[i.contentType] = (o[i.contentType] ?? 0) + 1; return o; }, {}) });
 
   // ---------------------------------------------------------------- backup evidence
   const BROWSER_LOCATION = 'browser-downloads';
@@ -282,7 +286,7 @@
       const inv = H.inventory(await state());
       const records = await db.tx(['purchases'], 'readonly', async t => { const m = new Map(); for (const p of inv.purchases) { const r = await t.get('purchases', [inv.accountId, p.purchaseId]); if (r) m.set(p.purchaseId, r); } return m; });
       const label = (await area.get({ humbleProfileLabel: '' })).humbleProfileLabel;
-      return { bound: Boolean(inv.scope), accountId: inv.accountId, accountLabel: label, purchases: inv.purchases.map(p => { const r = records.get(p.purchaseId); return { purchaseId: p.purchaseId, title: p.title, purchasedAt: p.purchasedAt, firstSeenAt: p.firstSeenAt, items: p.items,
+      return { bound: Boolean(inv.scope), accountId: inv.accountId, accountLabel: label, purchases: inv.purchases.map(p => { const r = records.get(p.purchaseId); return { purchaseId: p.purchaseId, title: p.title, purchasedAt: p.purchasedAt, folderDate: p.folderDate, dateSource: p.dateSource, firstSeenAt: p.firstSeenAt, items: p.items,
         contentTypes: [...new Set(p.items.map(i => i.contentType))], detailsLoadedAt: r?.observedAt ?? null, detailsStatus: r?.status ?? null, verifiedFiles: r?.items?.reduce((count, item) => count + (item.files ?? item.keptFiles ?? 0), 0) ?? 0 }; }) };
     },
     async 'purchase-activity'({ db }, { kind, expectedAccount }) {
@@ -470,8 +474,22 @@
       const organizations = [saved.organization, ...Object.keys(P.PRESETS).map(k => P.normalizeOrganization({ preset: k, root: saved.organization.root }))];
       const layouts = new Map(); for (const o of organizations) layouts.set(P.policyKey(o), o);
       const contexts = slice.map(purchaseContext), byPurchase = new Map(slice.map(p => [p.purchaseId, files.filter(f => f.purchaseId === p.purchaseId)]));
-      const paths = new Map();
-      for (const [key, org] of layouts) for (const [fileKey, path] of (await pathsFor(db, inv.accountId, org, contexts, byPurchase)).paths) { if (!paths.has(fileKey)) paths.set(fileKey, []); paths.get(fileKey).push({ layout: key, path }); }
+      // The name an older tool may have used for the folder: the historical order's bundle name, when
+      // the reconciliation associated it and it differs from the Library's purchase name.
+      const historical = slice.filter(p => p.historicalTitle && p.historicalTitle !== p.title).map(p => ({ ...purchaseContext(p), title: p.historicalTitle }));
+      const paths = new Map(), filePurchase = new Map(files.map(f => [f.fileKey, f.purchaseId]));
+      const addPaths = (key, org, result) => {
+        for (const [fileKey, path] of result.paths) {
+          const list = paths.get(fileKey) ?? []; if (list.some(p => p.path === path)) continue;
+          // Where the purchase's own folder is in the path (null for layouts without one).
+          const folder = result.folders.find(f => f.purchaseId === filePurchase.get(fileKey))?.folder ?? null, at = folder && org.layout !== 'type' ? path.split('/').indexOf(folder) : -1;
+          list.push({ layout: key, path, folderAt: at > 0 ? at : null }); paths.set(fileKey, list);
+        }
+      };
+      for (const [key, org] of layouts) {
+        addPaths(key, org, await pathsFor(db, inv.accountId, org, contexts, byPurchase));
+        if (historical.length) addPaths(key, org, await pathsFor(db, inv.accountId, org, historical, byPurchase));
+      }
       const keys = files.map(f => f.fileKey), history = await engine.historyFor(inv.accountId, keys);
       const plan = D.plan({ files: files.map(f => D.normalizeFile(f)), policy: saved.formats, paths: new Map(files.map(f => [f.fileKey, paths.get(f.fileKey)?.[0]?.path])) });
       const chosen = new Set(plan.entries.map(e => e.file.fileKey));
@@ -506,6 +524,8 @@
         const at = new Date().toISOString();
         for (const r of results) {
           if (!r || typeof r.fileKey !== 'string' || !STATES.has(r.state)) continue;
+          // Missing is recorded only inside the coverage the person confirmed (LibraryDownloadBackup.applyCoverage).
+          if (r.state === 'missing' && r.coverage !== 'confirmed') continue;
           const f = await t.get('files', [accountId, r.fileKey]); if (!f) continue;
           const path = r.relativePath == null ? null : Hy.relativePath(r.relativePath); if (r.relativePath != null && !path) continue;
           const localSize = Number.isSafeInteger(r.localSize) ? r.localSize : null, localModified = Number.isFinite(r.localModified) ? r.localModified : null;
@@ -523,15 +543,44 @@
           await t.put('verifications', { accountId, locationId, fileKey: r.fileKey, state: r.state, reason: typeof r.reason === 'string' ? r.reason.slice(0, 40) : null, match: typeof r.match === 'string' ? r.match.slice(0, 40) : null,
             relativePath: path, localSize, localModified,
             size: ['match', 'mismatch', 'unknown'].includes(r.size) ? r.size : 'unknown', expectedSize: f.expectedSize ?? null, checksum, method, earlier,
-            selectionKey: selection?.key ?? null, continuity: selection?.continuity ?? 'unknown',
+            selectionKey: selection?.key ?? null, continuity: selection?.continuity ?? 'unknown', coverage: r.state === 'missing' ? 'confirmed' : null,
             providerSignature: D.signature(D.normalizeFile(f)), observedAt: at, checkId: typeof check?.id === 'string' ? check.id : null });
           written++;
         }
         if (check && typeof check.id === 'string') await t.put('checks', { id: check.id, accountId, locationId, startedAt: typeof check.startedAt === 'string' ? check.startedAt : at, finishedAt: at,
-          complete: check.complete === true, scope: typeof check.scope === 'string' ? check.scope.slice(0, 300) : null, level: ['quick', 'full', 'uncertain', 'selected'].includes(check.level) ? check.level : 'quick', continuity: selection?.continuity ?? 'unknown',
+          complete: check.complete === true, scope: typeof check.scope === 'string' ? check.scope.slice(0, 300) : null, level: ['quick', 'full', 'uncertain', 'selected'].includes(check.level) ? check.level : 'quick', continuity: selection?.continuity ?? 'unknown', coverage: Bk.normalizeCoverage(check.coverage),
           counts: check.counts && typeof check.counts === 'object' ? Object.fromEntries(Object.entries(check.counts).filter(([k, v]) => /^[a-z-]{1,30}$/u.test(k) && Number.isSafeInteger(v)).slice(0, 20)) : {} });
         return { written };
       });
+    },
+    // Keeps the names of purchase folders a check recognized (LibraryDownloadBackup.recognizedFolders)
+    // for future downloads under the layout they were recognized in. layout: that layout's policy key.
+    // An existing assignment is never replaced, and a name another purchase already has under the layout
+    // is not given out again. organize: also make that layout the saved organization. Names only; the
+    // checked folder is not assumed to be the browser's download directory.
+    async 'backup-folders'({ db }, { layout, folders, organize = false, expectedAccount }) {
+      const inv = H.inventory(await state(), { dates: false });
+      if (!inv.scope || inv.accountId !== expectedAccount) throw Error('The saved account changed. Check the folder again.');
+      if (!Array.isArray(folders) || folders.length > 5000) throw Error('Invalid folder list.');
+      const saved = await savedPolicy(db, inv.accountId);
+      const org = [saved.organization, ...Object.keys(P.PRESETS).map(k => P.normalizeOrganization({ preset: k, root: saved.organization.root }))].find(o => P.policyKey(o) === layout);
+      if (!org || org.layout === 'type') throw Error('This folder layout cannot keep purchase folders.');
+      const known = new Set(inv.purchases.map(p => p.purchaseId)), at = new Date().toISOString(), out = { assigned: 0, kept: 0, conflicts: 0, rejected: 0, organized: false };
+      await db.tx(['folders'], 'readwrite', async t => {
+        for (const x of folders) {
+          if (!x || !known.has(x.purchaseId) || typeof x.folder !== 'string' || !x.folder || P.segment(x.folder, { max: P.LIMITS.segment, fallback: '' }) !== x.folder) { out.rejected++; continue; }
+          const existing = await t.get('folders', [inv.accountId, layout, x.purchaseId]);
+          if (existing) { if (existing.folder === x.folder) out.kept++; else out.conflicts++; continue; }
+          if ((await t.query('folders', { index: 'folder', prefix: [inv.accountId, layout, P.pathKey(x.folder)] })).length) { out.conflicts++; continue; }
+          await t.put('folders', { accountId: inv.accountId, policyKey: layout, purchaseId: x.purchaseId, folder: x.folder, folderKey: P.pathKey(x.folder), assignedAt: at, source: 'backup-check' });
+          out.assigned++;
+        }
+      });
+      if (organize === true && P.policyKey(saved.organization) !== layout) {
+        await db.tx(['policies'], 'readwrite', async t => { const r = await t.get('policies', [inv.accountId, 'default']); await t.put('policies', { accountId: inv.accountId, name: 'default', formats: r?.formats ?? {}, ...(r ?? {}), organization: { ...org }, savedAt: at }); });
+        out.organized = true;
+      }
+      return out;
     },
     // Whether a selected folder appears to contain files this browser downloaded at the same
     // relative places (so repairs would land there). Counts only; no browser path leaves the worker.

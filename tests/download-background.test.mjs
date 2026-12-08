@@ -9,17 +9,18 @@ import {webcrypto} from 'node:crypto';
 import {copy, settle, fakeDownloads} from './download-fixture.mjs';
 
 const ACCOUNT = '11111111-1111-4111-8111-111111111111', SCOPE = {principalId: 'principal-A', userId: 'hub-A'};
-const FILES = ['library-entitlements.js', 'download-store.js', 'download-paths.js', 'download-core.js', 'download-migrate.js', 'download-discovery.js', 'download-history.js', 'download-humble.js', 'download-background.js'];
+const FILES = ['library-entitlements.js', 'library-browser.js', 'download-store.js', 'download-paths.js', 'download-core.js', 'download-migrate.js', 'download-discovery.js', 'download-history.js', 'download-backup.js', 'download-humble.js', 'download-background.js'];
 const obs = (nativeId, title, parentId, parentTitle, formats) => ({scope: SCOPE, namespace: 'download_drm_free', nativeId, title, parentId, parentTitle, source: 'authenticated-humble-library',
   observedAt: '2026-11-01T00:00:00.000Z', firstObservedAt: '2026-11-01T00:00:00.000Z', delivery: {platforms: ['ebook'], formats},
   eligibility: {expired: false, preOrdered: false, outOfStock: false, redeemable: true, directRedeem: false, parentPreOrder: false, revoked: null, temporaryAccess: null, giftStatus: 'unassigned', parentType: 'bundle', integration: 'none', redemptionGroups: 'none',
     unavailableBefore: {state: 'none', value: null}, unavailableAfter: {state: 'none', value: null}, redeemedAt: {state: 'none', value: null}}});
 
 // sources: file -> replacement text (negative controls run an altered copy of one module).
-export async function background({sources = {}} = {}) {
+// state: extra saved library state (historical orders, titles) merged into the default.
+export async function background({sources = {}, state = {}} = {}) {
   let stored = {humbleAccountId: ACCOUNT, humbleProfileLabel: '', hclDownloadsExperimental: true,
     libraryEntitlements: {version: 1, scopes: [{...SCOPE, localAccountId: ACCOUNT, profileLabel: '', lastScan: null, sync: null,
-      observations: [obs('item-1', 'Prose', 'purchase-1', 'Humble Book Bundle: Shelf', ['epub']), obs('item-2', 'Comic', 'purchase-1', 'Humble Book Bundle: Shelf', ['cbz']), obs('item-3', 'Later', 'purchase-2', 'Humble Book Bundle: Later', ['epub'])]}]}};
+      observations: [obs('item-1', 'Prose', 'purchase-1', 'Humble Book Bundle: Shelf', ['epub']), obs('item-2', 'Comic', 'purchase-1', 'Humble Book Bundle: Shelf', ['cbz']), obs('item-3', 'Later', 'purchase-2', 'Humble Book Bundle: Later', ['epub'])]}]}, ...state};
   const listeners = [], downloads = fakeDownloads({extensionId: 'ext'});
   const area = {get: async d => d === null ? copy(stored) : typeof d === 'string' ? {[d]: copy(stored[d])} : Array.isArray(d) ? Object.fromEntries(d.map(k => [k, copy(stored[k])])) : {...copy(d), ...Object.fromEntries(Object.keys(d).filter(k => k in stored).map(k => [k, copy(stored[k])]))},
     set: async patch => { stored = {...stored, ...copy(patch)}; }, remove: async keys => { for (const k of [].concat(keys)) delete stored[k]; }};
@@ -165,7 +166,7 @@ test('a check of a location never counts for another location', async () => {
   const b = await background(), [prose] = b.files;
   const a = await b.request('backup-location-save', {label: 'Drive A'}), c = await b.request('backup-location-save', {label: 'Drive B'});
   await b.request('backup-apply', {locationId: a.id, expectedAccount: ACCOUNT, results: [{fileKey: prose.fileKey, state: 'located', relativePath: 'A/prose.epub', size: 'match'}], check: {id: 'check-a', complete: true}});
-  await b.request('backup-apply', {locationId: c.id, expectedAccount: ACCOUNT, results: [{fileKey: prose.fileKey, state: 'missing'}], check: {id: 'check-b', complete: true}});
+  await b.request('backup-apply', {locationId: c.id, expectedAccount: ACCOUNT, results: [{fileKey: prose.fileKey, state: 'missing', coverage: 'confirmed'}], check: {id: 'check-b', complete: true}});
   const cat = async id => (await b.request('plan', {purchaseIds: IDS, policy: {}, incremental: {locationId: id, include: ['new', 'repair']}, expectedAccount: ACCOUNT})).entries.find(e => e.fileName === 'prose.epub').status;
   assert.equal(await cat(a.id), 'satisfied'); assert.equal(await cat(c.id), 'not-recorded', 'never downloaded here, so not a repair, and not present on drive B');
 });
@@ -225,7 +226,7 @@ test('a reviewed incremental plan is refused after any input that shaped it chan
   };
   for (const [name, change] of Object.entries(cases)) {
     const b = await background(), loc = (await b.request('backup-location-save', {label: 'Primary Backup', rootName: 'B'})).id;
-    await b.request('backup-apply', {locationId: loc, results: [{fileKey: b.files[0].fileKey, state: 'missing'}], expectedAccount: ACCOUNT});
+    await b.request('backup-apply', {locationId: loc, results: [{fileKey: b.files[0].fileKey, state: 'missing', coverage: 'confirmed'}], expectedAccount: ACCOUNT});
     const incremental = {locationId: loc, include: ['new', 'repair']};
     const plan = await b.request('plan', {purchaseIds: IDS, policy: {}, incremental, expectedAccount: ACCOUNT});
     const keys = plan.entries.filter(e => e.include).map(e => e.fileKey);
@@ -279,7 +280,7 @@ test('negative control: without the latest completion in the review stamp, a fin
 test('bulk evidence reads give the same plans and summaries as per-file reads', async () => {
   const outcome = async sources => {
     const b = await background({sources}), [a, c, d] = b.files, loc = (await b.request('backup-location-save', {label: 'Primary Backup', rootName: 'B'})).id;
-    await b.request('backup-apply', {locationId: loc, results: [{fileKey: a.fileKey, state: 'located', relativePath: 'B/x/' + a.fileName, size: 'match'}, {fileKey: c.fileKey, state: 'missing'}], expectedAccount: ACCOUNT});
+    await b.request('backup-apply', {locationId: loc, results: [{fileKey: a.fileKey, state: 'located', relativePath: 'B/x/' + a.fileName, size: 'match'}, {fileKey: c.fileKey, state: 'missing', coverage: 'confirmed'}], expectedAccount: ACCOUNT});
     await b.db.tx(['history', 'queue', 'imports'], 'readwrite', async t => {
       await t.put('history', {accountId: ACCOUNT, fileKey: c.fileKey, purchaseId: c.purchaseId, intendedPath: 'x/' + c.fileName, intendedName: c.fileName, actualName: c.fileName, completedAt: '2026-11-02T00:00:00.000Z', evidence: 'browser-reported-complete'});
       await t.put('queue', {id: 'q-failed', accountId: ACCOUNT, fileKey: d.fileKey, state: 'failed', seq: 1, sessionId: 's', file: d, downloadId: null});
@@ -301,4 +302,53 @@ test('bulk evidence reads give the same plans and summaries as per-file reads', 
   const perFile = await outcome({}), bulk = await outcome({'download-core.js': core.replace('const MANY = 200;', 'const MANY = 0;'), 'download-background.js': bg.replace('const bulk = keys.length > 200,', 'const bulk = keys.length > 0,')});
   assert.equal(bulk, perFile);
   assert(['satisfied', 'missing', 'needs-verification', 'not-recorded'].every(c => perFile.includes(c)), perFile);
+});
+
+// ------------------------------------------------------------ Phase 6B.1: coverage, kept folders, dates
+test('a missing result is saved only inside coverage the person confirmed', async () => {
+  const b = await background(), loc = (await b.request('backup-location-save', {label: 'Drive', rootName: 'Drive'})).id, [a, c] = b.files;
+  const r = await b.request('backup-apply', {locationId: loc, expectedAccount: ACCOUNT, results: [{fileKey: a.fileKey, state: 'missing'}, {fileKey: c.fileKey, state: 'missing', coverage: 'confirmed'}],
+    check: {id: 'check-1', complete: true, coverage: {mode: 'categories', categories: ['book', 'Bad Value'], formats: 'all'}}});
+  assert.equal(r.written, 1, 'the unconfirmed missing result is not recorded');
+  const v = await b.db.tx(['verifications', 'checks'], 'readonly', async t => ({a: await t.get('verifications', [ACCOUNT, loc, a.fileKey]), c: await t.get('verifications', [ACCOUNT, loc, c.fileKey]), check: await t.get('checks', 'check-1')}));
+  assert.equal(v.a, undefined); assert.equal(v.c.coverage, 'confirmed');
+  assert.deepEqual(copy(v.check.coverage), {mode: 'categories', categories: ['book'], formats: 'all'});
+  // Negative control: without the check, an inferred absence would be saved as missing.
+  const source = fs.readFileSync(new URL('../download-background.js', import.meta.url), 'utf8'), from = "if (r.state === 'missing' && r.coverage !== 'confirmed') continue;";
+  assert.equal(source.split(from).length, 2);
+  const broken = await background({sources: {'download-background.js': source.replace(from, '')}}), loc2 = (await broken.request('backup-location-save', {label: 'Drive', rootName: 'Drive'})).id;
+  assert.equal((await broken.request('backup-apply', {locationId: loc2, expectedAccount: ACCOUNT, results: [{fileKey: broken.files[0].fileKey, state: 'missing'}]})).written, 1);
+});
+test('an older missing result without confirmed coverage never makes a repair', async () => {
+  const b = await background(), loc = (await b.request('backup-location-save', {label: 'Drive', rootName: 'Drive'})).id, [a, c] = b.files;
+  await b.db.tx(['history', 'verifications'], 'readwrite', async t => {
+    for (const f of [a, c]) await t.put('history', {accountId: ACCOUNT, fileKey: f.fileKey, purchaseId: f.purchaseId, intendedPath: 'x/' + f.fileName, intendedName: f.fileName, actualName: f.fileName, completedAt: '2026-11-02T00:00:00.000Z', evidence: 'browser-reported-complete'});
+    await t.put('verifications', {accountId: ACCOUNT, locationId: loc, fileKey: a.fileKey, state: 'missing', observedAt: '2026-11-03T00:00:00.000Z'});
+    await t.put('verifications', {accountId: ACCOUNT, locationId: loc, fileKey: c.fileKey, state: 'missing', coverage: 'confirmed', observedAt: '2026-11-03T00:00:00.000Z'});
+  });
+  const plan = await b.request('plan', {purchaseIds: IDS, policy: {}, incremental: {locationId: loc, include: ['repair']}, expectedAccount: ACCOUNT});
+  const byName = Object.fromEntries(plan.entries.map(e => [e.fileName, [e.status, e.include]]));
+  assert.deepEqual(byName[a.fileName], ['needs-verification', false]); assert.deepEqual(byName[c.fileName], ['missing', true]);
+});
+test('recognized folder names are kept for future downloads without replacing an existing assignment', async () => {
+  const b = await background();
+  const policy = await b.request('policy'), P = b.context.LibraryDownloadPaths, ref = P.policyKey(policy.presets['reference-compatible']);
+  const r = await b.request('backup-folders', {layout: ref, organize: true, expectedAccount: ACCOUNT, folders: [{purchaseId: 'purchase-1', folder: '261028_Shelf'}, {purchaseId: 'purchase-2', folder: '261028_Shelf'}, {purchaseId: 'unknown', folder: 'X'}, {purchaseId: 'purchase-2', folder: '../up'}]});
+  assert.deepEqual(copy(r), {assigned: 1, kept: 0, conflicts: 1, rejected: 2, organized: true});
+  const plan = await b.request('plan', {purchaseIds: IDS, policy: {mode: 'all'}, expectedAccount: ACCOUNT});
+  assert(plan.entries.filter(e => e.purchaseId === 'purchase-1').every(e => e.target.split('/').includes('261028_Shelf')), 'future downloads use the kept name');
+  assert(plan.entries.filter(e => e.purchaseId === 'purchase-2').every(e => !e.target.includes('261028_Shelf')), 'a name in use is not given to another purchase');
+  // Again: the existing assignment is kept, never replaced by another name.
+  assert.deepEqual(copy(await b.request('backup-folders', {layout: ref, expectedAccount: ACCOUNT, folders: [{purchaseId: 'purchase-1', folder: '261028_Shelf'}, {purchaseId: 'purchase-1', folder: 'Other'}]})), {assigned: 0, kept: 1, conflicts: 1, rejected: 0, organized: false});
+  await assert.rejects(b.request('backup-folders', {layout: 'not-a-layout', expectedAccount: ACCOUNT, folders: []}), /cannot keep/u);
+  await assert.rejects(b.request('backup-folders', {layout: ref, expectedAccount: 'someone-else', folders: []}), /account changed/u);
+});
+test('planned folders carry the date of the associated historical order, and none without one', async () => {
+  const at = '2024-03-15T10:00:00.000Z', items = ['Prose', 'Comic'].map(title => ({title, kind: 'book', source: 'humble', purchaseKey: 'ORDER-1', sourceBundle: 'Humble Book Bundle: Shelf', purchasedAt: at}));
+  const b = await background({state: {libraryItems: items, purchaseSummaries: [{purchaseKey: 'ORDER-1', sourceBundle: 'Humble Book Bundle: Shelf', purchasedAt: at, itemCount: 2}]}});
+  const inv = await b.request('inventory'), shelf = inv.purchases.find(p => p.purchaseId === 'purchase-1');
+  assert.equal(shelf.purchasedAt, at); assert.equal(shelf.dateSource, 'historical-order');
+  const plan = await b.request('plan', {purchaseIds: IDS, policy: {mode: 'all'}, organization: {preset: 'reference-compatible'}, expectedAccount: ACCOUNT});
+  const folders = Object.fromEntries(plan.entries.map(e => [e.purchaseId, e.target.split('/').at(-2)]));
+  assert.deepEqual(copy(folders), {'purchase-1': '240315_Shelf', 'purchase-2': 'Later'});
 });
