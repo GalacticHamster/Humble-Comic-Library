@@ -71,7 +71,7 @@ function collect(value, out, depth = 0) {
 export function titleBundle(html) {
   const raw = (/<title[^>]*>([^<]{1,300})<\/title>/iu.exec(html) ?? [])[1];
   if (!raw) return null;
-  const name = clean(raw).replace(/\s*\((?:pay what you want|name your price)[^)]*\)\s*$/iu, '').replace(/\s*[|–-]\s*Humble Bundle\s*$/iu, '').trim();
+  const name = clean(raw).replace(/\s*\((?:pay what you want|name your price)[^)]*\)\s*$/iu, '').replace(/\s*[|–-]\s*Humble Bundle\s*$/iu, '').replace(/^the\s+(?=humble\b)/iu, '').trim();
   // The store's own title ("Humble Bundle | ...", "Humble Bundle - ...") names no bundle.
   if (/^humble bundle\s*(?:$|[|–:-])/iu.test(name)) return null;
   return /^humble\b/iu.test(name) && /\bbundle\b/iu.test(name) && name.length > 12 ? name : null;

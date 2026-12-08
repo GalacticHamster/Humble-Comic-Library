@@ -11,15 +11,18 @@
 //     --max <n>           stop after n capture requests (default unlimited)
 //     --refresh-lists     fetch new capture lists even if the cached ones are recent
 //     --emit-only         rebuild the output from the cache without any request
+//     --reextract         re-read kept unrecognized pages with the current extractor (no request)
 //
 // Resumable and incremental: capture lists and every capture's extracted facts are cached; a
-// later run requests only captures it has not processed (new slots and earlier failures). Raw
-// pages are never stored. Requests go to web.archive.org only, one at a time, paced, with long
-// pauses when the archive throttles.
+// later run requests only captures it has not processed (new slots and earlier failures). Pages
+// the extractor does not recognize are kept gzip-compressed in the cache (raw/), so an extractor
+// update can re-read them (--reextract) without new requests; they are never packaged. Requests go
+// to web.archive.org only, one at a time, paced, with long pauses when the archive throttles.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
+import zlib from 'node:zlib';
 import { extract, captureTime } from './extract.mjs';
 import { merge, render } from './merge.mjs';
 
@@ -53,13 +56,13 @@ const latest = new Map(); for (const r of results) latest.set(r.page + '@' + r.t
 const attempts = new Map(); for (const r of results) if (r.status !== 'ok') attempts.set(r.page + '@' + r.ts, (attempts.get(r.page + '@' + r.ts) ?? 0) + 1);
 const record = r => { fs.appendFileSync(LOG, JSON.stringify(r) + '\n'); latest.set(r.page + '@' + r.ts, r); if (r.status !== 'ok') attempts.set(r.page + '@' + r.ts, (attempts.get(r.page + '@' + r.ts) ?? 0) + 1); };
 
-let requests = 0, blocks = 0, lastRequest = 0;
+let requests = 0, blocks = 0, lastRequest = 0, pace = PACE, streak = 0;
 const BACKOFF = [60, 300, 900, 1800, 3600, 3600];
 // One paced request. Throttling (429, refused or reset connections) pauses for increasing periods
 // and retries; after six consecutive pauses the run stops (the cache keeps the progress).
 async function get(url) {
   for (;;) {
-    const wait = lastRequest + PACE - Date.now(); if (wait > 0) await sleep(wait);
+    const wait = lastRequest + pace - Date.now(); if (wait > 0) await sleep(wait);
     lastRequest = Date.now(); requests++;
     let status = 0, body = '', retryAfter = 0;
     try {
@@ -68,10 +71,14 @@ async function get(url) {
     } catch { status = 0; }
     if (status === 429 || status === 0 || status === 503) {
       if (blocks >= BACKOFF.length) throw Error('The archive keeps refusing requests; stopping. Run again later to resume.');
-      const pause = Math.max(BACKOFF[blocks++], retryAfter); console.log(`  archive throttling (${status || 'connection refused'}); pausing ${pause / 60} min`);
+      // Slow down for the rest of the run: double the gap between requests (at most 60 s).
+      pace = Math.min(60000, pace * 2); streak = 0;
+      const pause = Math.max(BACKOFF[blocks++], retryAfter); console.log(`  archive throttling (${status || 'connection refused'}); pausing ${pause / 60} min, then one request every ${pace / 1000} s`);
       await sleep(pause * 1000); continue;
     }
     blocks = 0;
+    // After 50 requests without throttling, ease back towards the configured pace.
+    if (++streak >= 50 && pace > PACE) { pace = Math.max(PACE, pace / 2); streak = 0; }
     return { status, body };
   }
 }
@@ -79,7 +86,7 @@ async function get(url) {
 async function captureList(page) {
   const file = path.join(CACHE, 'lists', page.id + '.json');
   const cached = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
-  if (flag('emit-only')) return cached?.rows ?? [];
+  if (flag('emit-only') || flag('reextract')) return cached?.rows ?? [];
   if (cached && ((!flag('refresh-lists') && Date.now() - Date.parse(cached.fetchedAt) < 7 * DAY))) return cached.rows;
   const from = cached?.rows.at(-1)?.[0] ?? null;
   // One capture per day, successful HTML responses only.
@@ -98,13 +105,28 @@ async function fetchCapture(page, ts) {
   const base = { page: page.id, ts, at: new Date().toISOString(), http: status, bytes: body.length };
   if (status !== 200 || !body) return { ...base, status: 'failed', mode: 'none', campaigns: [] };
   const r = extract(body, ts);
+  if (r.mode === 'none') keepRaw(page.id, ts, body);
   return { ...base, status: 'ok', mode: r.mode, campaigns: r.campaigns };
+}
+const rawFile = (id, ts) => path.join(CACHE, 'raw', `${id}-${ts}.html.gz`);
+function keepRaw(id, ts, body) { fs.mkdirSync(path.join(CACHE, 'raw'), { recursive: true }); fs.writeFileSync(rawFile(id, ts), zlib.gzipSync(body)); }
+// Re-reads kept pages with the current extractor; a page now recognized gets a new result line.
+function reextract() {
+  let n = 0;
+  for (const r of [...latest.values()]) {
+    if (r.status !== 'ok' || r.mode !== 'none' || !fs.existsSync(rawFile(r.page, r.ts))) continue;
+    const x = extract(zlib.gunzipSync(fs.readFileSync(rawFile(r.page, r.ts))).toString('utf8'), r.ts);
+    if (x.mode === 'none') continue;
+    record({ ...r, at: new Date().toISOString(), mode: x.mode, campaigns: x.campaigns, reextracted: true }); n++;
+  }
+  console.log(`re-extracted ${n} kept pages`);
 }
 
 async function main() {
   const lists = new Map();
   for (const p of PAGES) lists.set(p.id, await captureList(p));
-  if (!flag('emit-only')) {
+  if (flag('reextract')) reextract();
+  if (!flag('emit-only') && !flag('reextract')) {
     const now = Date.now(), slots = Math.ceil((now - SINCE) / (STEP * DAY));
     const byPage = new Map(PAGES.map(p => [p.id, p]));
     let fetched = 0;

@@ -106,6 +106,8 @@ test('the builder reads all-bundle JSON pages, 2015-2018 models and 2014 countdo
   assert.deepEqual(copy(extract(other, '20140607114934').campaigns.map(c => [c.precision, new Date(c.start).toISOString().slice(0, 10)])), [['sighting', '2014-06-07']]);
   assert.equal(extract('<title>Books</title><div>shell</div>', '20240601000000').mode, 'none');
   assert.equal(titleBundle('<title>Humble Bundle | Pay what you want</title>'), null);
+  // 2012-2013 titles: "The Humble eBook Bundle (pay what you want and help charity)".
+  assert.equal(titleBundle('<title>The Humble eBook Bundle (pay what you want and help charity)</title>'), 'Humble eBook Bundle');
   assert.equal(titleBundle('<title>Humble Weekly Bundle: Fun &amp; Games (pay what you want and help charity)</title>'), 'Humble Weekly Bundle: Fun & Games');
 });
 test('the builder merges captures into one campaign per window, keeps reruns apart, and renders a loadable index', () => {
