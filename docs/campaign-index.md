@@ -19,8 +19,8 @@ dates with the extension.
 
 It contains only Humble's bundle names, Humble's bundle identifiers (`machine_name`), categories and
 campaign dates. Page text, descriptions, images, prices and links are discarded during extraction
-and never stored, in the index or in the build cache. The index is built without any personal data:
-the builder reads only archive captures.
+and never enter the index. The index is built without any personal data: the builder reads only
+archive captures.
 
 The extension makes no network request for these dates. The background loads the file like any
 other script (about 0.1-0.3 MB).
@@ -53,7 +53,8 @@ The data comes from the Internet Archive's Wayback Machine (`web.archive.org`) c
 Bundle's public landing pages (`/books`, the home page, `/games`, `/software`, `/bundles`). These
 pages are first-party Humble content: since 2019 each lists every live bundle with its identifier
 and exact start and end time (`landingPage-json-data`); 2015-2018 pages carry the live bundle's
-model or countdown; 2014 pages name the live bundle in the title with a countdown.
+model or countdown; 2014 pages name the live bundle in the title with a countdown; 2012-2013 home
+pages name it in the title only ("The Humble ... Bundle"), so those campaigns are sightings.
 
 Licensing review:
 - Only factual metadata is redistributed (names, identifiers, dates). It is used to identify the
@@ -62,7 +63,7 @@ Licensing review:
   identify the bundles (see `NOTICE`).
 - The Internet Archive's terms of use (<https://archive.org/about/terms.php>) govern access to its
   collections. The builder accesses only public capture lists and captures, one request at a time,
-  paced well below the archive's published request limits, and stops when the archive throttles.
+  slows down when the archive throttles, and stops if throttling continues.
   A review of those terms is part of release validation before the index ships in a published
   version.
 - No request goes to Humble Bundle for this data.
@@ -72,19 +73,23 @@ Licensing review:
 ```
 node scripts/campaign-index/build.mjs            # build or update campaign-index.js
 node scripts/campaign-index/build.mjs --emit-only  # rewrite campaign-index.js from the cache
+node scripts/campaign-index/build.mjs --reextract  # re-read kept unrecognized pages, then rewrite
 ```
 
 - **Cache.** `.cache/campaign-index/` (ignored by Git) holds each page's capture list
   (`lists/<page>.json`) and one line per processed capture with its extracted facts
-  (`captures.jsonl`). Raw pages are never written.
+  (`captures.jsonl`). Pages the extractor does not recognize are kept gzip-compressed (`raw/`)
+  so that an extractor update can read them again (`--reextract`) without requests. Nothing in
+  the cache is packaged.
 - **Sampling.** The timeline is divided into 7-day slots. For each slot the builder takes the
   largest capture of the first page that has one (books first). A page listing every live bundle
   completes the slot for all categories. Before 2019 the pages show one live bundle of their own
   category, so game and software pages are also sampled every second slot. At most three requests
   are spent per slot and category; a failed capture is retried in later runs, up to three times.
 - **Pacing.** One request at a time, 8 s apart by default (`--pace`). On throttling (HTTP 429/503 or
-  refused connections) the builder pauses for 1, 5, 15, 30 and 60 minutes, then stops. A later run
-  resumes from the cache.
+  refused connections) the builder pauses for 1, 5, 15, 30 and 60 minutes and doubles the gap
+  between requests (at most 60 s, easing back after 50 unthrottled requests); after six
+  consecutive pauses it stops. A later run resumes from the cache.
 - **Incremental updates.** Capture lists older than 7 days are extended with captures newer than
   the last cached one (`--refresh-lists` forces this). Processed captures are never requested
   again, so an update requests only new slots and earlier failures. The output is sorted, so a
