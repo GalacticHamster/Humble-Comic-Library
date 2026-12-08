@@ -56,29 +56,31 @@ const latest = new Map(); for (const r of results) latest.set(r.page + '@' + r.t
 const attempts = new Map(); for (const r of results) if (r.status !== 'ok') attempts.set(r.page + '@' + r.ts, (attempts.get(r.page + '@' + r.ts) ?? 0) + 1);
 const record = r => { fs.appendFileSync(LOG, JSON.stringify(r) + '\n'); latest.set(r.page + '@' + r.ts, r); if (r.status !== 'ok') attempts.set(r.page + '@' + r.ts, (attempts.get(r.page + '@' + r.ts) ?? 0) + 1); };
 
-let requests = 0, blocks = 0, lastRequest = 0, pace = PACE, streak = 0;
+let requests = 0, blocks = 0, lastRequest = 0;
+const pace = PACE;
 const BACKOFF = [60, 300, 900, 1800, 3600, 3600];
-// One paced request. Throttling (429, refused or reset connections) pauses for increasing periods
-// and retries; after six consecutive pauses the run stops (the cache keeps the progress).
+// One paced request. A network error is retried once at once (a kept-alive connection the archive
+// closed between requests fails on reuse; the retry opens a new one). Throttling (429/503, or a
+// network error again) pauses for increasing periods and retries; after six consecutive pauses the
+// run stops (the cache keeps the progress).
 async function get(url) {
+  let retried = false;
   for (;;) {
-    const wait = lastRequest + pace - Date.now(); if (wait > 0) await sleep(wait);
+    const wait = lastRequest + pace - Date.now(); if (wait > 0 && !retried) await sleep(wait);
     lastRequest = Date.now(); requests++;
-    let status = 0, body = '', retryAfter = 0;
+    let status = 0, body = '', retryAfter = 0, cause = '';
     try {
       const r = await fetch(url, { headers: { 'user-agent': AGENT }, signal: AbortSignal.timeout(120000), redirect: 'follow' });
       status = r.status; retryAfter = Number(r.headers.get('retry-after')) || 0; body = await r.text();
-    } catch { status = 0; }
+    } catch (e) { status = 0; cause = e.cause?.code ?? e.cause?.message ?? e.message; }
+    if (status === 0 && !retried) { retried = true; console.log(`  network error (${cause}); retrying on a new connection`); await sleep(2000); continue; }
+    retried = false;
     if (status === 429 || status === 0 || status === 503) {
       if (blocks >= BACKOFF.length) throw Error('The archive keeps refusing requests; stopping. Run again later to resume.');
-      // Slow down for the rest of the run: double the gap between requests (at most 60 s).
-      pace = Math.min(60000, pace * 2); streak = 0;
-      const pause = Math.max(BACKOFF[blocks++], retryAfter); console.log(`  archive throttling (${status || 'connection refused'}); pausing ${pause / 60} min, then one request every ${pace / 1000} s`);
+      const pause = Math.max(BACKOFF[blocks++], retryAfter); console.log(`  archive throttling (${status || cause || 'network error'}); pausing ${pause / 60} min`);
       await sleep(pause * 1000); continue;
     }
     blocks = 0;
-    // After 50 requests without throttling, ease back towards the configured pace.
-    if (++streak >= 50 && pace > PACE) { pace = Math.max(PACE, pace / 2); streak = 0; }
     return { status, body };
   }
 }

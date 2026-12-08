@@ -63,7 +63,7 @@ Licensing review:
   identify the bundles (see `NOTICE`).
 - The Internet Archive's terms of use (<https://archive.org/about/terms.php>) govern access to its
   collections. The builder accesses only public capture lists and captures, one request at a time,
-  slows down when the archive throttles, and stops if throttling continues.
+  pauses when the archive throttles, and stops if throttling continues.
   A review of those terms is part of release validation before the index ships in a published
   version.
 - No request goes to Humble Bundle for this data.
@@ -87,9 +87,10 @@ node scripts/campaign-index/build.mjs --reextract  # re-read kept unrecognized p
   category, so game and software pages are also sampled every second slot. At most three requests
   are spent per slot and category; a failed capture is retried in later runs, up to three times.
 - **Pacing.** One request at a time, 8 s apart by default (`--pace`). On throttling (HTTP 429/503 or
-  refused connections) the builder pauses for 1, 5, 15, 30 and 60 minutes and doubles the gap
-  between requests (at most 60 s, easing back after 50 unthrottled requests); after six
-  consecutive pauses it stops. A later run resumes from the cache.
+  reset connections) the builder pauses for 1, 5, 15, 30 and 60 minutes, escalating only while
+  refusals are consecutive; after six consecutive pauses it stops. A later run resumes from the
+  cache. A network error is retried once at once on a new connection first. A slower pace did not
+  reduce the archive's resets in practice; the archive sustained about four captures a minute.
 - **Incremental updates.** Capture lists older than 7 days are extended with captures newer than
   the last cached one (`--refresh-lists` forces this). Processed captures are never requested
   again, so an update requests only new slots and earlier failures. The output is sorted, so a
