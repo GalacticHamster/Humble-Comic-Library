@@ -166,6 +166,13 @@ determines which plans and records can be used.
   pause the job. A per-purchase failure is retried after 1, 5 and 30 minutes. Cancelling restores
   pending purchases to their prior states. Discovery saves metadata without queuing files or
   changing ownership or synchronization records.
+- Item outcomes that a later read would not change (`no-direct-download` for keys-only or
+  external-only items, and `not-accessible`) leave a purchase `complete`. Retry mode reads only
+  failed purchases and partial purchases with an outcome that could change. Stale refreshes read
+  everything. Records saved before this distinction are normalized at startup from their saved
+  items, with no provider request.
+- A file the provider lists with size 0 is an anomaly of its listing. It is excluded from plans
+  (`provider-empty-file`), mentioned in the plan review, and never counted as missing.
 
 ### Planning (deterministic)
 
@@ -187,20 +194,31 @@ determines which plans and records can be used.
   It supports a configurable root, compact, underscore, hyphen and readable bundle styles,
   and provider or compact file stems. The `hb-default`, `compact-dated` and
   `reference-compatible` presets set the usual combinations.
-- Dates come from the saved, unambiguously associated Order History transaction date.
-  The literal calendar date is used without a timezone conversion. Supported prefixes are
-  `YYMMDD`, `YYYYMMDD` and `YYYY-MM-DD`. With no date, the prefix can be omitted or
-  zero-filled, and a year folder is `Undated`. First-seen, release and download times
-  do not substitute for the transaction date.
-- The Python `hb_sync.py`-compatible preset uses a `YYMMDD` prefix (or `000000`),
+- Dates come from the same historical/native reconciliation as Titles and Bundles & Orders
+  (`HumbleLibraryBrowser.reconcile`), in this order:
+  - **Historical order:** an imported historical order's own transaction date, when that order is
+    confidently associated with the native purchase. That means the same name with most titles
+    shared, or a similar name with every title of the smaller record shared, and a unique best pairing.
+  - **Order History:** Humble's Order History date, matched by name.
+
+  Repeat purchases of one bundle with identical contents are paired in a fixed order. Their order
+  dates name folders but are never used as the purchase's own date (`folderDate` against
+  `purchasedAt`). An ambiguous or conflicting association gives no date. The literal calendar date
+  is used without a timezone conversion. Supported prefixes are `YYMMDD`, `YYYYMMDD` and
+  `YYYY-MM-DD`. With no date the prefix is omitted (zero-filling remains an explicit option), and a
+  year folder is `Undated`. First-seen, release and download times never substitute for a purchase
+  date.
+- The Python `hb_sync.py`-compatible preset uses a `YYMMDD` prefix (none when no date is known),
   folds the title with NFKD to ASCII, strips apostrophes and the recognized Humble bundle
   prefixes, and joins capitalized words up to 64 characters. It uses `Audio Books` for
   bundles with at least half audiobooks and `Books/Comics` or `Books/Books` for comics and books.
   The provider filename is retained within the filename limit. Stable collision suffixes
   distinguish purchases with equal titles and dates. Readable text is retained when the
   folded title is empty.
-- A purchase keeps the folder first assigned to it under a policy. A new folder that would match
-  another purchase's gets a stable identity-derived suffix.
+- A purchase keeps the folder first assigned to it under a policy, even when a better date becomes
+  known later. A new folder that would match another purchase's gets a stable identity-derived
+  suffix. A backup check can keep the names of purchase folders it recognized for future downloads
+  (see Backup maintenance).
 - Names are sanitized:
   - reserved device names;
   - shortcut extensions;
@@ -429,9 +447,15 @@ Lookups are by file name and name stem; nothing compares every local file with e
 file. For one provider file and one local file, in decreasing strength:
 
 1. **Expected path**: the local path ends with the file's expected purchase folder and name under
-   the saved organization, any preset (including the reference-compatible one), or a path this
-   browser recorded; and the size agrees or is unknown. A name the browser recorded counts the
-   same.
+   the saved organization, any preset (including the reference-compatible one, also with the
+   historical order's bundle name when it differs), or a path this browser recorded; and the size
+   agrees or is unknown. A name the browser recorded counts the same.
+
+   Folders compare without a leading date (`YYMMDD_`, `YYYYMMDD_`, `YYYY-MM-DD_`, the
+   older tool's `000000_`, or none), so a missing or different date does not hide a purchase's
+   folder. Sometimes several purchases expect the same folder apart from its date (repeat
+   purchases). Then a local file belongs to one of them only if its folder also matches that
+   purchase's date. Otherwise it is ambiguous, never located or missing.
 2. **Changed extension in the expected folder**, same size: possibly renamed by a browser. It
    counts only after a checksum match.
 3. **Name and size elsewhere**, unique among provider files and local files: probable. It counts
@@ -443,13 +467,33 @@ ambiguous; the review lists the candidates, and a person can choose one. Identic
 contents at another purchase's path are reported as equivalent contents, not as this purchase's
 copy. `.part`, `.crdownload` and similar files never count; an empty file is a mismatch.
 
-The selected folder's place in the library is inferred from aligned paths: at least 90% must
-agree, and the place must be shown by at least a tenth of the files expected there (up to three),
-so one stray file never places a folder at the root of the library. A file is missing only when
-the listing completed and the file's expected path lies in that place. Selecting one category or
-purchase folder never makes other files missing; an incomplete listing, or a folder whose place
-is not established, makes nothing missing. The review points out a place where fewer than half of
-the expected files were found ("not in the checked folder" means only that).
+The selected folder's place in the library is inferred from aligned paths. At least 90% must agree,
+and the place must be shown by at least a tenth of the files expected there (up to three), so one
+stray file never places a folder at the root of the library.
+
+A recognized place is not the folder's intended coverage. Before saving, the review asks **What
+should this folder contain?**:
+- *some of my library* (the default; nothing is missing);
+- *complete copies of the purchases found here*;
+- *everything of selected types in the recognized place*;
+- *everything expected in the recognized place*;
+- optionally *every format*, not only the preferred ones.
+
+A file is missing only when all of these hold:
+- the listing completed;
+- its expected path lies in the recognized place;
+- the confirmed coverage includes it.
+
+Everything else not found stays unknown, and selecting one category or purchase folder never makes
+other files missing. The background saves a missing result only with confirmed coverage. The check
+record keeps the chosen coverage, and in plans an earlier missing result without it is not evidence
+of absence.
+
+The review can also keep the names of purchase folders it recognized for future downloads of those
+purchases. A purchase qualifies when every file of it found at its expected place lies in one local
+folder that no other purchase uses. The names are kept under the layout they matched, and that
+layout can optionally become the saved organization. Existing assignments are never replaced, a
+name in use is not given to another purchase, and nothing on disk is renamed or moved.
 
 ### Checksums
 
@@ -478,7 +522,7 @@ Each preferred file is in one category:
 |---|---|---|
 | `satisfied` | In the checked location, or recorded here when no location is used | — |
 | `satisfied-imported` | Recorded in imported history, when the person trusts it | — |
-| `missing` | Downloaded before (here or elsewhere) and absent from the checked folder, or present but different | Repair |
+| `missing` | Downloaded before (here or elsewhere) and absent from the checked folder within its confirmed coverage, or present but different | Repair |
 | `changed` | Humble's contents differ from the recorded version | Updates |
 | `needs-verification` | Recorded as downloaded (here, or in imported history that is not trusted), but not confirmed in the location | — |
 | `uncertain` | Ambiguous or unconfirmed match in the checked folder | — |
