@@ -9,7 +9,7 @@ import {webcrypto} from 'node:crypto';
 import {copy, settle, fakeDownloads} from './download-fixture.mjs';
 
 const ACCOUNT = '11111111-1111-4111-8111-111111111111', SCOPE = {principalId: 'principal-A', userId: 'hub-A'};
-const FILES = ['library-entitlements.js', 'library-browser.js', 'download-store.js', 'download-paths.js', 'download-core.js', 'download-migrate.js', 'download-discovery.js', 'download-history.js', 'download-backup.js', 'download-humble.js', 'download-background.js'];
+const FILES = ['library-entitlements.js', 'library-browser.js', 'download-store.js', 'download-paths.js', 'download-core.js', 'download-migrate.js', 'download-discovery.js', 'download-history.js', 'download-backup.js', 'campaign-index.js', 'campaign-dates.js', 'download-humble.js', 'download-background.js'];
 const obs = (nativeId, title, parentId, parentTitle, formats) => ({scope: SCOPE, namespace: 'download_drm_free', nativeId, title, parentId, parentTitle, source: 'authenticated-humble-library',
   observedAt: '2026-11-01T00:00:00.000Z', firstObservedAt: '2026-11-01T00:00:00.000Z', delivery: {platforms: ['ebook'], formats},
   eligibility: {expired: false, preOrdered: false, outOfStock: false, redeemable: true, directRedeem: false, parentPreOrder: false, revoked: null, temporaryAccess: null, giftStatus: 'unassigned', parentType: 'bundle', integration: 'none', redemptionGroups: 'none',
@@ -17,7 +17,9 @@ const obs = (nativeId, title, parentId, parentTitle, formats) => ({scope: SCOPE,
 
 // sources: file -> replacement text (negative controls run an altered copy of one module).
 // state: extra saved library state (historical orders, titles) merged into the default.
-export async function background({sources = {}, state = {}} = {}) {
+// campaigns: rows of a synthetic campaign index in place of the packaged one (default: none).
+export async function background({sources = {}, state = {}, campaigns = []} = {}) {
+  sources = {'campaign-index.js': `globalThis.HumbleCampaignIndex = Object.freeze({format: 1, builtAt: '2026-12-01', observed: {all: [], live: []}, campaigns: ${JSON.stringify(campaigns)}});`, ...sources};
   let stored = {humbleAccountId: ACCOUNT, humbleProfileLabel: '', hclDownloadsExperimental: true,
     libraryEntitlements: {version: 1, scopes: [{...SCOPE, localAccountId: ACCOUNT, profileLabel: '', lastScan: null, sync: null,
       observations: [obs('item-1', 'Prose', 'purchase-1', 'Humble Book Bundle: Shelf', ['epub']), obs('item-2', 'Comic', 'purchase-1', 'Humble Book Bundle: Shelf', ['cbz']), obs('item-3', 'Later', 'purchase-2', 'Humble Book Bundle: Later', ['epub'])]}]}, ...state};
@@ -351,4 +353,37 @@ test('planned folders carry the date of the associated historical order, and non
   const plan = await b.request('plan', {purchaseIds: IDS, policy: {mode: 'all'}, organization: {preset: 'reference-compatible'}, expectedAccount: ACCOUNT});
   const folders = Object.fromEntries(plan.entries.map(e => [e.purchaseId, e.target.split('/').at(-2)]));
   assert.deepEqual(copy(folders), {'purchase-1': '240315_Shelf', 'purchase-2': 'Later'});
+});
+// ------------------------------------------------------------ campaign dates and stable folders
+const row = (name, start) => [name, [], null, start, start, 'books', 'w'];
+const YEARS = {layout: 'year-type-bundle', date: 'YYMMDD', undated: 'omit', bundleName: 'compact', stripPrefix: true};
+const targetsOf = plan => Object.fromEntries(plan.entries.map(e => [e.purchaseId, e.target.split('/').slice(1, -1).join('/')]));
+async function yearSetup(sources) {
+  const b = await background({sources, campaigns: [row('Humble Book Bundle: Shelf', '2019-05-01'), row('Humble Book Bundle: Later', '2020-02-03')]});
+  const plan = await b.request('plan', {purchaseIds: ['purchase-1', 'purchase-2'], policy: {mode: 'all'}, organization: YEARS, expectedAccount: ACCOUNT});
+  const P = b.context.LibraryDownloadPaths, key = P.policyKey(P.normalizeOrganization({root: 'Humble Library', ...YEARS}));
+  // purchase-1 was given a folder before campaign dates existed (no recorded year).
+  await b.db.tx(['folders'], 'readwrite', t => t.put('folders', {accountId: ACCOUNT, policyKey: key, purchaseId: 'purchase-1', folder: 'Shelf', folderKey: P.pathKey('Shelf'), assignedAt: '2026-11-01T00:00:00.000Z'}));
+  return {b, key, first: plan};
+}
+test('an existing folder assignment keeps its folder and year; a new one takes the campaign date and records its year', async () => {
+  const {b, key, first} = await yearSetup();
+  assert.deepEqual(copy(targetsOf(first)), {'purchase-1': '2019/Books/190501_Shelf', 'purchase-2': '2020/Books/200203_Later'}, 'new folders use campaign dates');
+  const plan = await b.request('plan', {purchaseIds: ['purchase-1', 'purchase-2'], policy: {mode: 'all'}, organization: YEARS, expectedAccount: ACCOUNT});
+  assert.deepEqual(copy(targetsOf(plan)), {'purchase-1': 'Undated/Books/Shelf', 'purchase-2': '2020/Books/200203_Later'}, 'the assigned purchase does not move');
+  const later = plan.entries.find(e => e.purchaseId === 'purchase-2');
+  await b.request('enqueue', {purchaseIds: ['purchase-1', 'purchase-2'], policy: {mode: 'all'}, organization: YEARS, fileKeys: [later.fileKey], stamp: plan.stamp, expectedAccount: ACCOUNT});
+  const saved = await b.db.tx(['folders'], 'readonly', t => t.get('folders', [ACCOUNT, key, 'purchase-2']));
+  assert.deepEqual([saved.folder, saved.year], ['200203_Later', '2020']);
+  // A recorded year is used as recorded.
+  await b.db.tx(['folders'], 'readwrite', async t => t.put('folders', {...await t.get('folders', [ACCOUNT, key, 'purchase-2']), year: '2018'}));
+  const again = await b.request('plan', {purchaseIds: ['purchase-2'], policy: {mode: 'all'}, organization: YEARS, expectedAccount: ACCOUNT});
+  assert.equal(targetsOf(again)['purchase-2'], '2018/Books/200203_Later');
+});
+test('negative control: deriving the year from the current folder date would move an assigned purchase', async () => {
+  const s = fs.readFileSync(new URL('../download-background.js', import.meta.url), 'utf8'), from = 'const year = existing ? existing.year ?? P.yearFolder({ purchasedAt: p.evidenceDate }) : P.yearFolder(p);';
+  assert.equal(s.split(from).length, 2);
+  const {b} = await yearSetup({'download-background.js': s.replace(from, 'const year = P.yearFolder(p);')});
+  const plan = await b.request('plan', {purchaseIds: ['purchase-1'], policy: {mode: 'all'}, organization: YEARS, expectedAccount: ACCOUNT});
+  assert.equal(targetsOf(plan)['purchase-1'], '2019/Books/Shelf');
 });

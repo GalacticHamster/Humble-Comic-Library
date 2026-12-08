@@ -313,7 +313,7 @@
     // ---------------------------------------------------------------- sessions and enqueue
     // entries: [{file, target}] from a confirmed plan. A new session is created for them unless
     // sessionId names an active session of the same account. folders: stable folder assignments to
-    // record with them ([{accountId, policyKey, purchaseId, folder}]).
+    // record with them ([{accountId, policyKey, purchaseId, folder, year}]).
     async function enqueue(entries, { redownload = false, newCopy = false, sessionId = null, folders = [], label = null, expectedAccount, validateSavedFiles = false } = {}) {
       if (expectedAccount !== undefined && await account() !== expectedAccount) throw Error('The saved account changed. Review the plan again.');
       const r = await tx(async t => {
@@ -362,7 +362,7 @@
         if (added.length) for (const f of folders) {
           const saved = await t.get('folders', [f.accountId, f.policyKey, f.purchaseId]);
           if (saved && saved.folder !== f.folder) throw Error('The download folders changed. Review the plan again.');
-          if (!saved) await t.put('folders', { accountId: f.accountId, policyKey: f.policyKey, purchaseId: f.purchaseId, folder: f.folder, folderKey: P.pathKey(f.folder), assignedAt: stamp() });
+          if (!saved) await t.put('folders', { accountId: f.accountId, policyKey: f.policyKey, purchaseId: f.purchaseId, folder: f.folder, folderKey: P.pathKey(f.folder), ...(typeof f.year === 'string' && /^(?:\d{4}|Undated)$/u.test(f.year) ? { year: f.year } : {}), assignedAt: stamp() });
         }
         if (added.length) await t.put('control', m);
         return { added: added.length, skipped, sessionId: added.length ? session.id : null };

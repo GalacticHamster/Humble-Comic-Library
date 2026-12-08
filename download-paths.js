@@ -178,8 +178,10 @@
   const withSuffix = (folder, purchaseId, max) => { const tag = '_' + hash(purchaseId).slice(0, 6); return segment(folder, { max: max - tag.length }) + tag; };
 
   // The folders above the bundle folder for one file.
+  // purchase.year, when given, is the year folder recorded with the purchase's folder assignment.
+  const yearFolder = purchase => calendarDate(purchase?.purchasedAt)?.y ?? 'Undated';
   function prefixFolders(file, purchase, policy) {
-    const year = calendarDate(purchase.purchasedAt)?.y ?? 'Undated';
+    const year = typeof purchase.year === 'string' && /^(?:\d{4}|Undated)$/u.test(purchase.year) ? purchase.year : yearFolder(purchase);
     const cat = categoryOf(file, purchase, policy.categories);
     switch (policy.layout) {
       case 'bundle': return [];
@@ -229,7 +231,7 @@
     return joinPath(out);
   }
 
-  global.LibraryDownloadPaths = Object.freeze({
+  global.LibraryDownloadPaths = Object.freeze({ yearFolder,
     hash, LIMITS, segment, splitName, fileName, joinPath, validRelativePath, pathKey,
     asciiWords, stripPrefix, nameStyle, calendarDate, formatDate, DATE_FORMATS, ZEROS,
     TYPE_FOLDERS, bundleCategory, categoryOf, LAYOUTS, NAME_STYLES, PRESETS, DEFAULT_ORGANIZATION,

@@ -124,29 +124,34 @@
   }
   // Folder names and paths for purchases under an organization policy. A purchase keeps the folder
   // it was first given under that policy; a new folder that would match another purchase's gets a
-  // stable suffix. Returns the paths and the assignments still to be recorded.
+  // stable suffix. Returns the paths and the assignments still to be recorded. The year folder
+  // (year layouts) is recorded with a new assignment; an assignment recorded without one keeps the
+  // year of the purchase's evidence dates, so an approximate campaign date added later never moves
+  // its files.
   async function pathsFor(db, accountId, organization, purchases, filesByPurchase) {
     const key = P.policyKey(organization), paths = new Map(), assign = [], taken = new Map(), view = [];
     await db.tx(['folders'], 'readonly', async t => {
       for (const p of purchases) {
         const existing = await t.get('folders', [accountId, key, p.purchaseId]);
         let folder = existing?.folder ?? null, state = existing ? 'existing' : 'new';
+        const year = existing ? existing.year ?? P.yearFolder({ purchasedAt: p.evidenceDate }) : P.yearFolder(p);
         if (!folder) {
           folder = P.bundleFolder(p, organization);
           const clash = async f => { const k = P.pathKey(f), other = (await t.query('folders', { index: 'folder', prefix: [accountId, key, k] }))[0]; return (other && other.purchaseId !== p.purchaseId) || (taken.has(k) && taken.get(k) !== p.purchaseId); };
           if (await clash(folder)) { folder = P.withSuffix(folder, p.purchaseId, organization.bundleMax); state = 'new-with-suffix'; }
           taken.set(P.pathKey(folder), p.purchaseId);
-          assign.push({ accountId, policyKey: key, purchaseId: p.purchaseId, folder });
+          assign.push({ accountId, policyKey: key, purchaseId: p.purchaseId, folder, year });
         }
-        for (const [k, v] of P.purchasePaths({ files: filesByPurchase.get(p.purchaseId) ?? [], purchase: p, policy: organization, folder }).paths) paths.set(k, v);
+        for (const [k, v] of P.purchasePaths({ files: filesByPurchase.get(p.purchaseId) ?? [], purchase: { ...p, year }, policy: organization, folder }).paths) paths.set(k, v);
         view.push({ purchaseId: p.purchaseId, folder, state });
       }
     });
     return { paths, assign, folders: view, policyKey: key };
   }
-  // Folder names use the purchase's verified date, or the date of an identical repeat purchase (see
-  // HumbleDownloads.purchaseDates); never a first-seen or sync time.
-  const purchaseContext = p => ({ purchaseId: p.purchaseId, title: p.title, purchasedAt: p.folderDate ?? p.purchasedAt, itemKinds: p.items.reduce((o, i) => { o[i.contentType] = (o[i.contentType] ?? 0) + 1; return o; }, {}) });
+  // Folder names use the purchase's verified date, the date of an identical repeat purchase, or
+  // else the start of its bundle's campaign (see HumbleDownloads.purchaseDates); never a first-seen
+  // or sync time. evidenceDate leaves out the campaign date.
+  const purchaseContext = p => ({ purchaseId: p.purchaseId, title: p.title, purchasedAt: p.folderDate ?? p.purchasedAt, evidenceDate: p.dateSource === 'campaign-date' ? p.purchasedAt : p.folderDate ?? p.purchasedAt, itemKinds: p.items.reduce((o, i) => { o[i.contentType] = (o[i.contentType] ?? 0) + 1; return o; }, {}) });
 
   // ---------------------------------------------------------------- backup evidence
   const BROWSER_LOCATION = 'browser-downloads';
