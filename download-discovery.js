@@ -18,6 +18,11 @@
   // Conditions that concern the provider as a whole: discovery pauses instead of failing purchases.
   const PROVIDER_WIDE = new Set(['provider-unavailable', 'signin', 'account', 'incompatible', 'rate-limited', 'library-sync']);
   const MODES = ['new', 'stale', 'retry', 'all', 'selected'];
+  // Item outcomes that a later read would not change: the provider lists no file for the item (keys or
+  // external delivery only), or the item is not accessible (gifted, revoked, temporary). A purchase whose
+  // only gaps are these is complete; a retry never reads it again (a stale refresh still does).
+  const TERMINAL = new Set(['verified', 'no-direct-download', 'not-accessible']);
+  const unresolvedItems = items => (items ?? []).some(i => !TERMINAL.has(i.resolution));
 
   // previous: the purchase's stored file records. record: the adapter's newly admitted purchase
   // ({ items: [{itemId, resolution, ...}], files: [...] }). Returns the files to store and the items.
@@ -58,7 +63,7 @@
         for (const p of purchases) {
           if (wanted && !wanted.has(p.purchaseId)) continue;
           const r = await t.get('purchases', [accountId, p.purchaseId]);
-          const include = mode === 'all' || mode === 'selected' || (mode === 'new' && !r) || (mode === 'stale' && (!r || !r.observedAt || t0 - Date.parse(r.observedAt) > config.staleMs)) || (mode === 'retry' && r && ['failed', 'partial'].includes(r.status));
+          const include = mode === 'all' || mode === 'selected' || (mode === 'new' && !r) || (mode === 'stale' && (!r || !r.observedAt || t0 - Date.parse(r.observedAt) > config.staleMs)) || (mode === 'retry' && r && (r.status === 'failed' || r.status === 'partial' && unresolvedItems(r.items)));
           if (!include || r?.status === 'pending') continue;
           await t.put('purchases', { ...(r ?? { accountId, purchaseId: p.purchaseId, observedAt: null, items: [], redeemElsewhere: 0, unparsed: 0 }), purchaseTitle: p.title ?? r?.purchaseTitle ?? null,
             status: 'pending', previous: r?.status ?? null, order: ++c.order, attempts: 0, nextAttemptAt: null, error: null });
@@ -110,7 +115,7 @@
             const m = merge(previous, result.record, at);
             for (const k of m.removed) await t.delete('files', [accountId, k]);
             for (const f of m.files) await t.put('files', { ...f, accountId });
-            const incomplete = m.items.some(i => i.resolution !== 'verified');
+            const incomplete = unresolvedItems(m.items);
             await t.put('purchases', { ...p, purchaseTitle: result.record.purchaseTitle ?? p.purchaseTitle, status: incomplete ? 'partial' : 'complete', observedAt: at, checkedAt: at, attempts: 0, nextAttemptAt: null, error: null,
               items: m.items, redeemElsewhere: result.record.redeemElsewhere ?? 0, unparsed: result.record.unparsed ?? 0 });
             return 'read';
@@ -161,10 +166,19 @@
         return { state: c.state, paused: c.paused, mode: c.mode, startedAt: c.startedAt, finishedAt: c.finishedAt, counts, running: Boolean(running) };
       });
     }
+    // Records saved before terminal outcomes were told apart: a partial purchase whose only gaps are
+    // terminal is complete. From the saved items alone; no provider request. Idempotent.
+    async function normalize(accountId) {
+      return db.tx(['purchases'], 'readwrite', async t => {
+        let changed = 0;
+        for (const p of await t.query('purchases', { index: 'status', prefix: [accountId, 'partial'], limit: 100000 })) if (!unresolvedItems(p.items)) { await t.put('purchases', { ...p, status: 'complete' }); changed++; }
+        return { changed };
+      });
+    }
     // Reads one purchase now (outside any batch), with the same merge rules. Returns the read result.
     async function readNow(accountId, purchaseId) { const { outcome, result } = await readAndStore(accountId, purchaseId, false); return { outcome, result }; }
-    return { start, run, command, unpause, status, readNow, get running() { return Boolean(running); }, config };
+    return { start, run, command, unpause, status, readNow, normalize, get running() { return Boolean(running); }, config };
   }
 
-  global.LibraryDownloadDiscovery = Object.freeze({ DEFAULTS, PROVIDER_WIDE, MODES, merge, createDiscovery });
+  global.LibraryDownloadDiscovery = Object.freeze({ DEFAULTS, PROVIDER_WIDE, MODES, TERMINAL, merge, createDiscovery });
 })(globalThis);

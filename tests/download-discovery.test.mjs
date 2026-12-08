@@ -33,7 +33,7 @@ test('discovery never queues or starts a download', async () => {
 });
 test('a sibling item that fails does not stop the valid items; earlier verified files are never discarded', async () => {
   let round = 0;
-  const s = setup({reply: (a, p) => ({ok: true, record: record(p, round === 0 ? [['i1', 'verified'], ['i2', 'verified'], ['i3', 'not-accessible']] : [['i1', 'verified'], ['i2', 'unresolved']])})});
+  const s = setup({reply: (a, p) => ({ok: true, record: record(p, round === 0 ? [['i1', 'verified'], ['i2', 'verified'], ['i3', 'unresolved']] : [['i1', 'verified'], ['i2', 'unresolved']])})});
   await s.discovery.start(ACCOUNT, [{purchaseId: 'p1'}]); await s.discovery.run();
   let p = await purchase(s.db, ACCOUNT, 'p1'); assert.equal(p.status, 'partial'); assert.equal((await files(s.db, ACCOUNT, 'p1')).length, 2, 'valid items admitted beside the failed one');
   // A later reply that cannot resolve item 2 (and omits item 3): item 2's verified file is kept, marked stale.
@@ -99,4 +99,26 @@ test('discovery and queue work running at the same time on one database lose not
   assert.equal(st.items.length, 200); assert.equal(st.counts.paused, 50); assert.equal(st.counts.cancelled, 30); assert.equal(st.counts.queued, 120);
   assert.deepEqual(copy(await s.discovery.status(ACCOUNT)).counts, {pending: 0, complete: 40, partial: 0, failed: 0});
   assert.equal(s.db.snapshot().files.length, 80);
+});
+
+// Terminal item outcomes (no direct download, not accessible) complete a purchase: a retry reads only
+// purchases with an outcome a later read could change; a stale refresh still reads everything.
+test('purchases whose only gaps are terminal are complete and never retried; unresolved ones are', async () => {
+  const outcomes = {p1: [['a', 'verified'], ['b', 'no-direct-download']], p2: [['c', 'verified'], ['d', 'not-accessible']], p3: [['e', 'verified'], ['f', 'unresolved']], p4: [['g', 'verified'], ['h', 'missing-at-provider']]};
+  const s = setup({reply: (a, p) => ({ok: true, record: record(p, outcomes[p])})}), list = Object.keys(outcomes).map(purchaseId => ({purchaseId}));
+  await s.discovery.start(ACCOUNT, list); await s.discovery.run();
+  assert.deepEqual(Object.fromEntries(await Promise.all(list.map(async x => [x.purchaseId, (await purchase(s.db, ACCOUNT, x.purchaseId)).status]))), {p1: 'complete', p2: 'complete', p3: 'partial', p4: 'partial'});
+  assert.equal((await s.discovery.start(ACCOUNT, list, {mode: 'retry'})).marked, 2, 'only the purchases a read could change');
+  await s.discovery.run(); assert.deepEqual(s.reads.slice(4).sort(), ['p3', 'p4']);
+  s.clock.t += 31 * 24 * 3600000; assert.equal((await s.discovery.start(ACCOUNT, list, {mode: 'stale'})).marked, 4, 'a stale refresh still reads every purchase');
+});
+test('saved records from before terminal outcomes were told apart are normalized without a provider request', async () => {
+  const s = setup();
+  await s.db.tx(['purchases'], 'readwrite', async t => {
+    await t.put('purchases', {accountId: ACCOUNT, purchaseId: 'old-1', status: 'partial', order: 1, observedAt: '2026-11-01T00:00:00.000Z', items: [{itemId: 'a', resolution: 'verified'}, {itemId: 'b', resolution: 'no-direct-download'}], redeemElsewhere: 1, unparsed: 0});
+    await t.put('purchases', {accountId: ACCOUNT, purchaseId: 'old-2', status: 'partial', order: 2, observedAt: '2026-11-01T00:00:00.000Z', items: [{itemId: 'c', resolution: 'verified'}, {itemId: 'd', resolution: 'unresolved'}], redeemElsewhere: 0, unparsed: 0});
+  });
+  assert.equal((await s.discovery.normalize(ACCOUNT)).changed, 1);
+  assert.equal((await purchase(s.db, ACCOUNT, 'old-1')).status, 'complete'); assert.equal((await purchase(s.db, ACCOUNT, 'old-2')).status, 'partial');
+  assert.equal((await s.discovery.normalize(ACCOUNT)).changed, 0, 'idempotent'); assert.equal(s.reads.length, 0);
 });
