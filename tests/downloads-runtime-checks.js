@@ -306,7 +306,8 @@ async function installedDownloadChecks(phase, config) {
 
     // Organization: the reference-compatible folders, and stable folder assignments.
     const ref = await request('preview', { purchaseIds: ['purchase-1'], organization: { preset: 'reference-compatible' } });
-    check(ref.folders[0].folder === '000000_SyntheticShelf' && ref.folders[0].example.startsWith('Humble Library/Books/Comics/000000_SyntheticShelf/') && ref.folders[0].state === 'new', 'reference-compatible preview: ' + JSON.stringify(ref));
+    // An undated purchase gets no date prefix (never 000000_).
+    check(ref.folders[0].folder === 'SyntheticShelf' && ref.folders[0].example.startsWith('Humble Library/Books/Comics/SyntheticShelf/') && ref.folders[0].state === 'new', 'reference-compatible preview: ' + JSON.stringify(ref));
     const same = await request('preview', { purchaseIds: ['purchase-1'] });
     check(same.folders[0].state === 'existing' && same.folders[0].folder === 'Humble Book Bundle_ Synthetic Shelf', 'the folder first used is kept: ' + JSON.stringify(same));
     checks.push('folder previews: the reference-compatible convention, and a purchase keeps the folder it was first given');
