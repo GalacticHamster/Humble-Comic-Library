@@ -192,7 +192,7 @@ test('Common Crawl: the static capture index is searched for Humble captures, in
   let shard = Buffer.alloc(0), cluster = '';
   for (let i = 0; i < keys.length; i += 4) {
     const block = zlib.gzipSync(keys.slice(i, i + 4).map(line).join('\n') + '\n');
-    cluster += `${keys[i]}\tcdx-00000.gz\t${shard.length}\t${block.length}\t${i / 16 + 1}\n`;
+    cluster += `${keys[i]}\tcdx-00000.gz\t${shard.length}\t${block.length}\t${i / 4 + 1}\n`;
     shard = Buffer.concat([shard, block]);
   }
   const files = {'cluster.idx': Buffer.from(cluster, 'latin1'), 'cdx-00000.gz': shard};
