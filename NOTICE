@@ -87,3 +87,16 @@ law, each extension is distributed under its own license terms. Shared
 implementation code copied or synchronized across the companion repositories
 is original software licensed under the GNU General Public License version 3
 or later (GPL-3.0-or-later).
+
+========================================================================
+6. Campaign Date Index
+========================================================================
+
+campaign-index.js lists Humble Bundle campaign names, Humble's bundle
+identifiers and campaign start and end dates, compiled from Internet Archive
+(web.archive.org) captures of Humble Bundle's public landing pages. It
+contains factual metadata only; no archived page text, descriptions or
+images are included. Bundle names may contain trademarks of Humble Bundle,
+Inc. and of publishers, used solely to identify the bundles. Humble Library
+uses these dates only as approximate download folder dates. See
+docs/campaign-index.md.

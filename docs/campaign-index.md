@@ -1,0 +1,113 @@
+# Campaign date index
+
+Humble's current Library lists purchases without purchase dates. Order History lists only some
+orders, and the API that earlier importers used no longer answers, so a new installation without an
+earlier HB library cannot date most historical purchases. Download folders can still carry a
+meaningful approximate date: the start of the bundle's sale. `campaign-index.js` packages those
+dates with the extension.
+
+## What is packaged
+
+`campaign-index.js` defines `HumbleCampaignIndex`:
+
+| Field | Content |
+|---|---|
+| `format` | `1` |
+| `builtAt` | Build date (UTC) |
+| `campaigns` | `[name, other names, identifier, start, end, category, precision]` per campaign. Dates are UTC calendar dates. `precision` is `w` when the page stated the campaign window, `s` when only captures showing the bundle as live bound it (first and last sighting). |
+| `observed` | Periods covered by usable captures: `all` for pages listing every live bundle, `live` also counting pages that name one live bundle. |
+
+It contains only Humble's bundle names, Humble's bundle identifiers (`machine_name`), categories and
+campaign dates. Page text, descriptions, images, prices and links are discarded during extraction
+and never stored, in the index or in the build cache. The index is built without any personal data:
+the builder reads only archive captures.
+
+The extension makes no network request for these dates. The background loads the file like any
+other script (about 0.1-0.3 MB).
+
+## Use in the extension
+
+`campaign-dates.js` (`HumbleCampaignDates.lookup`) is the only reader. `HumbleDownloads.purchaseDates`
+consults it last, for purchases that neither a historical order nor Order History dates; the result
+is `dateSource: 'campaign-date'` with `folderDate` set and `purchasedAt` left empty. See "Dates" in
+`docs/download-management.md`. Campaign dates:
+
+- name download folders only. They are never shown or stored as a purchase date, never decide that
+  a file is new, and never replace an existing folder assignment or its year folder;
+- come from a match of the purchase's Library name: the full name (ignoring case, punctuation and
+  `&`/`and`), or else its distinctive part (without `Humble ... Bundle:` and a trailing
+  `presented by`/`by` publisher) when that part has at least two words and ten characters;
+- require exactly one campaign for the name. A name the index holds for campaigns starting more
+  than 10 days apart (a rerun, an encore under the same name) is ambiguous and stays undated. A
+  full-name match is never replaced by a distinctive-part match;
+- are rejected when the campaign started after the purchase was first found by Library sync.
+
+**False uniqueness.** One indexed campaign does not prove that a name was never reused: a rerun in a
+period the archive did not capture is invisible. The evaluation reports the observed reuse rate and
+the share of each year covered by captures. The residual risk is a folder named with the date of
+the earlier or later campaign of the same name. It affects folder names only.
+
+## Source and attribution
+
+The data comes from the Internet Archive's Wayback Machine (`web.archive.org`) captures of Humble
+Bundle's public landing pages (`/books`, the home page, `/games`, `/software`, `/bundles`). These
+pages are first-party Humble content: since 2019 each lists every live bundle with its identifier
+and exact start and end time (`landingPage-json-data`); 2015-2018 pages carry the live bundle's
+model or countdown; 2014 pages name the live bundle in the title with a countdown.
+
+Licensing review:
+- Only factual metadata is redistributed (names, identifiers, dates). It is used to identify the
+  person's own purchases. No archived page, text or image is redistributed.
+- Bundle names may contain trademarks of Humble Bundle, Inc. and publishers; they are used only to
+  identify the bundles (see `NOTICE`).
+- The Internet Archive's terms of use (<https://archive.org/about/terms.php>) govern access to its
+  collections. The builder accesses only public capture lists and captures, one request at a time,
+  paced well below the archive's published request limits, and stops when the archive throttles.
+  A review of those terms is part of release validation before the index ships in a published
+  version.
+- No request goes to Humble Bundle for this data.
+
+## Building and updating
+
+```
+node scripts/campaign-index/build.mjs            # build or update campaign-index.js
+node scripts/campaign-index/build.mjs --emit-only  # rewrite campaign-index.js from the cache
+```
+
+- **Cache.** `.cache/campaign-index/` (ignored by Git) holds each page's capture list
+  (`lists/<page>.json`) and one line per processed capture with its extracted facts
+  (`captures.jsonl`). Raw pages are never written.
+- **Sampling.** The timeline is divided into 7-day slots. For each slot the builder takes the
+  largest capture of the first page that has one (books first). A page listing every live bundle
+  completes the slot for all categories. Before 2019 the pages show one live bundle of their own
+  category, so game and software pages are also sampled every second slot. At most three requests
+  are spent per slot and category; a failed capture is retried in later runs, up to three times.
+- **Pacing.** One request at a time, 8 s apart by default (`--pace`). On throttling (HTTP 429/503 or
+  refused connections) the builder pauses for 1, 5, 15, 30 and 60 minutes, then stops. A later run
+  resumes from the cache.
+- **Incremental updates.** Capture lists older than 7 days are extended with captures newer than
+  the last cached one (`--refresh-lists` forces this). Processed captures are never requested
+  again, so an update requests only new slots and earlier failures. The output is sorted, so a
+  rebuild changes only affected lines.
+- **Options.** `--since <date>` (default 2012-09-01), `--step <days>`, `--max <requests>`,
+  `--cache <dir>`, `--out <file>`.
+
+## Evaluation
+
+```
+node scripts/campaign-index/evaluate.mjs <HB library export.json> --out <report.json> [--details <file>]
+```
+
+It takes purchase dates from the export's historical orders, through HB's own reconciliation, as
+ground truth, then simulates a new installation: the extension's inventory code runs with the
+export's Library observations only. The report gives coverage, matching tiers, ambiguity, days
+between campaign start and purchase, purchases inside the campaign window, wrong campaigns
+(purchase before the campaign or more than 60 days after it ended), a breakdown by purchase year,
+the index's name-reuse rate and capture coverage by year. `--details` lists each purchase by name
+for local review. Write both to an ignored location: they describe a personal library.
+
+## Tests
+
+`tests/campaign-dates.test.mjs` covers matching, precedence after purchase-date evidence, the
+builder's extraction and merge on synthetic pages, and the packaged index's shape and content.
+`tests/download-background.test.mjs` covers stable folders and year folders with campaign dates.

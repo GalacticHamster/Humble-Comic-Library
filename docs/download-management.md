@@ -200,9 +200,15 @@ determines which plans and records can be used.
     confidently associated with the native purchase. That means the same name with most titles
     shared, or a similar name with every title of the smaller record shared, and a unique best pairing.
   - **Order History:** Humble's Order History date, matched by name.
+  - **Campaign date:** only when neither applies, the start of the bundle's sale from the campaign
+    index packaged with the extension (`campaign-index.js`, see `docs/campaign-index.md`). The
+    purchase's Library name must belong to exactly one indexed campaign; a name with several
+    campaigns stays undated. This is an approximation for folder names only: it is never shown or
+    used as the purchase date, and it never makes a file new or missing. No network request is
+    involved.
 
   Repeat purchases of one bundle with identical contents are paired in a fixed order. Their order
-  dates name folders but are never used as the purchase's own date (`folderDate` against
+  dates, like campaign dates, name folders but are never used as the purchase's own date (`folderDate` against
   `purchasedAt`). An ambiguous or conflicting association gives no date. The literal calendar date
   is used without a timezone conversion. Supported prefixes are `YYMMDD`, `YYYYMMDD` and
   `YYYY-MM-DD`. With no date the prefix is omitted (zero-filling remains an explicit option), and a
@@ -216,7 +222,9 @@ determines which plans and records can be used.
   distinguish purchases with equal titles and dates. Readable text is retained when the
   folded title is empty.
 - A purchase keeps the folder first assigned to it under a policy, even when a better date becomes
-  known later. A new folder that would match another purchase's gets a stable identity-derived
+  known later. The year folder of the `year-type-bundle` layout is recorded with a new assignment;
+  an assignment recorded before that keeps the year of the purchase's order dates (or `Undated`),
+  so a campaign date added later never moves files already assigned. A new folder that would match another purchase's gets a stable identity-derived
   suffix. A backup check can keep the names of purchase folders it recognized for future downloads
   (see Backup maintenance).
 - Names are sanitized:
