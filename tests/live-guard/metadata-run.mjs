@@ -27,7 +27,7 @@ const logFile = join(evidence, 'driver.log');
 const log = m => { const line = new Date().toISOString() + ' ' + m; console.log(line); fs.appendFileSync(logFile, line + '\n'); };
 const same = (a, b) => a.replace(/\\/gu, '/').toLowerCase() === b.replace(/\\/gu, '/').toLowerCase();
 // Paths kept in evidence: provider identifiers in purchase routes are replaced.
-const scrub = p => String(p ?? '').replace(/\/home\/library\/[^/?#]+/gu, '/home/library/:id');
+const scrub = p => String(p ?? '').replace(/\/home\/library\/[^/?#"\\]+/gu, '/home/library/:id');
 
 // ------------------------------------------------------------------ preflight
 if (same(downloads, join(homedir(), 'Downloads')) || !/HB-validation-6/iu.test(downloads)) throw Error('Refusing: the download directory must be the dedicated validation directory.');
@@ -240,28 +240,35 @@ function QUALITY(only) {
 }
 
 // Expected paths from the production planner for every verified purchase, under one organization
-// preset. The plan is computed and never submitted; nothing is written.
-async function pathReport({preset, root, samples}) {
-  const inv = (await msg('inventory')).result;
-  const ids = inv.purchases.filter(p => p.detailsLoadedAt).map(p => p.purchaseId);
-  const out = {preset, root, purchases: ids.length};
-  for (const [label, policy] of [['preferred', {}], ['all-formats', {mode: 'all', supplemental: true}]]) {
-    const r = await msg('plan', {purchaseIds: ids, policy, organization: {preset, root}, expectedAccount: inv.accountId});
-    if (!r.ok) { out[label] = {error: r.error}; continue; }
-    const p = r.result, targets = p.entries.map(e => e.target), selected = p.entries.filter(e => e.include);
-    const unsafe = targets.filter(t => typeof t !== 'string' || /^[\\/]|^[A-Za-z]:|(^|[\\/])\.\.([\\/]|$)|[<>:"|?*\u0000-\u001f]/u.test(t));
-    const segments = targets.map(t => t.split('/'));
-    const category = t => { const s = t.split('/'); return s[1] === 'Books' ? 'Books/' + s[2] : s[1]; };
-    const datePrefix = t => { const folder = t.split('/').find(x => /^\d{6}_/u.test(x)); return folder ? folder.startsWith('000000_') ? 'undated (000000)' : 'dated' : 'no date folder'; };
-    out[label] = {entries: p.entries.length, selected: selected.length, excluded: p.excluded.length, unresolved: p.unresolved.length, summary: p.summary, uniqueTargets: new Set(targets.map(t => t.toLowerCase())).size,
-      unsafe: unsafe.length, maxLength: Math.max(0, ...targets.map(t => t.length)), maxSegments: Math.max(0, ...segments.map(s => s.length)), byCategory: targets.reduce((m, t) => { m[category(t)] = (m[category(t)] ?? 0) + 1; return m; }, {}),
-      byDate: targets.reduce((m, t) => { m[datePrefix(t)] = (m[datePrefix(t)] ?? 0) + 1; return m; }, {}), suffixed: p.folders.filter(f => f.state === 'new-with-suffix').length, folders: p.folders.length,
-      fileNameKept: p.entries.filter(e => e.target.split('/').at(-1) === e.fileName).length, renamed: p.entries.filter(e => e.target.split('/').at(-1) !== e.fileName).length,
-      statuses: p.entries.reduce((m, e) => { m[e.status] = (m[e.status] ?? 0) + 1; return m; }, {}),
-      samples: label === 'preferred' ? [...new Map(selected.map(e => [category(e.target), e])).values()].slice(0, samples).map(e => ({target: e.target, format: e.format, contentType: e.contentType, sizeKnown: e.expectedSize != null})) : undefined};
+// preset. The plan is computed in the manager page and never submitted; only aggregates and a few
+// sample paths return (a whole plan is too large for the debugging pipe). Nothing is written.
+const pathReport = ({preset, root, samples}) => ext(`(async () => {
+  const PRESET = ${JSON.stringify(preset)}, ROOT = ${JSON.stringify(root)}, SAMPLES = ${Number(samples)};
+  const send = (op, payload = {}) => chrome.runtime.sendMessage({ type: 'HCL_DL', op, ...payload }).then(r => { if (!r?.ok) throw Error(r?.error ?? 'no reply'); return r.result; });
+  const inv = await send('inventory'), ids = inv.purchases.filter(p => p.detailsLoadedAt).map(p => p.purchaseId);
+  const dated = new Set(inv.purchases.filter(p => p.purchasedAt).map(p => p.purchaseId));
+  const out = { preset: PRESET, root: ROOT, purchases: ids.length, datedPurchases: ids.filter(i => dated.has(i)).length };
+  for (const [label, policy] of [['preferred', {}], ['all-formats', { mode: 'all', supplemental: true }]]) {
+    const p = await send('plan', { purchaseIds: ids, policy, organization: { preset: PRESET, root: ROOT }, expectedAccount: inv.accountId });
+    const targets = p.entries.map(e => e.target), selected = p.entries.filter(e => e.include);
+    const unsafe = targets.filter(t => typeof t !== 'string' || /^[\\\\/]|^[A-Za-z]:|(^|[\\\\/])\\.\\.([\\\\/]|$)|[<>:"|?*\\u0000-\\u001f\\\\]/u.test(t));
+    const seg = t => t.split('/');
+    const category = t => { const s = seg(t); return s[1] === 'Books' ? 'Books/' + s[2] : s[1]; };
+    const dateOf = t => { const f = seg(t).find(x => /^\\d{6}_/u.test(x)); return f ? (f.startsWith('000000_') ? 'undated (000000)' : 'dated') : 'no date folder'; };
+    const tally = (list, key) => list.reduce((m, x) => { const k = key(x); m[k] = (m[k] ?? 0) + 1; return m; }, {});
+    const lower = targets.map(t => t.toLowerCase()), dup = lower.length - new Set(lower).size;
+    // Two entries for one purchase folder should share it; two purchases never share a folder.
+    const folderOwners = new Map(); for (const e of p.entries) { const f = seg(e.target).slice(0, -1).join('/').toLowerCase(); if (!folderOwners.has(f)) folderOwners.set(f, new Set()); folderOwners.get(f).add(e.purchaseId); }
+    out[label] = { entries: p.entries.length, selected: selected.length, excluded: p.excluded.length, unresolved: p.unresolved.length, summary: p.summary,
+      duplicateTargets: dup, unsafe: unsafe.length, rootOk: targets.every(t => t.startsWith(ROOT + '/')), maxLength: Math.max(0, ...targets.map(t => t.length)), maxSegments: Math.max(0, ...targets.map(t => seg(t).length)),
+      byCategory: tally(targets, category), byDate: tally(targets, dateOf), folders: p.folders.length, foldersSuffixed: p.folders.filter(f => f.state === 'new-with-suffix').length,
+      foldersSharedByPurchases: [...folderOwners.values()].filter(s => s.size > 1).length, providerNameKept: p.entries.filter(e => seg(e.target).at(-1) === e.fileName).length,
+      nameChanged: p.entries.filter(e => seg(e.target).at(-1) !== e.fileName).length, nameChangeKinds: tally(p.entries.filter(e => seg(e.target).at(-1) !== e.fileName), e => / \\[[0-9a-f]{6}\\]\\.[^.]+$/u.test(seg(e.target).at(-1)) ? 'hash suffix (clash)' : seg(e.target).at(-1).length < e.fileName.length ? 'shortened or sanitized' : 'other'),
+      statuses: tally(p.entries, e => e.status), excludedReasons: tally(p.excluded, x => x.reason), selectedByFormat: tally(selected, e => e.format), selectedBytes: selected.reduce((n, e) => n + (e.expectedSize ?? 0), 0),
+      ...(label === 'preferred' ? { samples: [...new Map(selected.map(e => [category(e.target) + '|' + dateOf(e.target), e])).values()].slice(0, SAMPLES).map(e => ({ target: e.target, format: e.format, contentType: e.contentType })) } : {}) };
   }
   return out;
-}
+})()`);
 
 const summary = () => { const s = guard.summary(); return {starts: s.starts, totalBytes: s.totalBytes, stopped: s.stopped, violations: s.violations.map(v => ({...v, detail: JSON.parse(scrub(JSON.stringify(v.detail)))})), traffic: s.traffic, transfers: s.transfers.length}; };
 
