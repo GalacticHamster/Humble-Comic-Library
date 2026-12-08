@@ -141,7 +141,9 @@ async function main() {
         // A page listing every live bundle serves every track.
         const done = () => PAGES.some(p => inSlot(p.id).some(r => { const c = latest.get(p.id + '@' + r[0]); return c?.status === 'ok' && (c.mode === 'json' || (track.pages.includes(p.id) && track.wants(c))); }));
         if (done()) continue;
-        let spent = 0;
+        // At most three captures per slot and track, counting those processed in earlier runs (a
+        // slot whose pages show no bundle of this category is not tried again on every run).
+        let spent = track.pages.reduce((n, id) => n + inSlot(id).filter(r => latest.get(id + '@' + r[0])?.status === 'ok').length, 0);
         for (const id of track.pages) {
           // Larger captures first (small ones are often script-only shells); at most two per page.
           const candidates = inSlot(id).sort((a, b) => b[1] - a[1]).filter(r => { const c = latest.get(id + '@' + r[0]); return !(c?.status === 'ok') && (attempts.get(id + '@' + r[0]) ?? 0) < 3; }).slice(0, 2);
