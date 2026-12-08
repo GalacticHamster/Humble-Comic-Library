@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Galactic Hamster
+// Driver for a metadata-only live validation run in a dedicated Chrome profile: no download may
+// start, no signed link may be requested. It holds the browser through a debugging pipe, runs the
+// independent limits (core.mjs, session.mjs) for the whole session, and carries out one command at a
+// time from a control directory. A person signs in to the provider by hand in the visible window;
+// the driver never reads sign-in pages, cookies or credentials. It drives only the extension's own
+// Library panel and Download Manager, and writes aggregate counts, never titles or identifiers.
+//
+//   node tests/live-guard/metadata-run.mjs <config.json>
+// config: { profile, extension, downloads, control, evidence, stopFile, packageZip, packageSha256,
+//           packageDigest, budgets: { authentication, ownership, metadata }, phaseMinutes }
+// Commands: write <control>/cmd-<n>.json ({ op, ...args }); the result appears as res-<n>.json.
+import {readFile, writeFile, readdir, mkdir, rename} from 'node:fs/promises';
+import fs from 'node:fs';
+import {createHash} from 'node:crypto';
+import {join} from 'node:path';
+import {homedir} from 'node:os';
+import {setTimeout as pause} from 'node:timers/promises';
+import {validatePolicy, createGuard} from './core.mjs';
+import {openSession, enforce, diskSnapshot, LIST} from './session.mjs';
+
+const config = JSON.parse(await readFile(process.argv[2], 'utf8'));
+const {profile, extension, downloads, control, evidence, stopFile} = config;
+await mkdir(control, {recursive: true}); await mkdir(evidence, {recursive: true}); await mkdir(downloads, {recursive: true});
+const logFile = join(evidence, 'driver.log');
+const log = m => { const line = new Date().toISOString() + ' ' + m; console.log(line); fs.appendFileSync(logFile, line + '\n'); };
+const same = (a, b) => a.replace(/\\/gu, '/').toLowerCase() === b.replace(/\\/gu, '/').toLowerCase();
+// Paths kept in evidence: provider identifiers in purchase routes are replaced.
+const scrub = p => String(p ?? '').replace(/\/home\/library\/[^/?#]+/gu, '/home/library/:id');
+
+// ------------------------------------------------------------------ preflight
+if (same(downloads, join(homedir(), 'Downloads')) || !/HB-validation-6/iu.test(downloads)) throw Error('Refusing: the download directory must be the dedicated validation directory.');
+if (!/HB-validation-6/iu.test(profile)) throw Error('Refusing: the profile must be the dedicated validation profile.');
+const zipHash = createHash('sha256').update(await readFile(config.packageZip)).digest('hex').toUpperCase();
+if (zipHash !== config.packageSha256) throw Error('Package hash mismatch: ' + zipHash);
+const list = (d, base = '') => fs.readdirSync(d, {withFileTypes: true}).flatMap(e => e.isDirectory() ? list(join(d, e.name), base + e.name + '/') : [base + e.name]);
+const files = list(extension).sort();
+const digest = createHash('sha256').update(files.map(f => f + '\0' + createHash('sha256').update(fs.readFileSync(join(extension, f))).digest('hex')).join('\n')).digest('hex');
+if (digest !== config.packageDigest) throw Error('Extracted package differs from the verified package: ' + digest);
+// The profile downloads to the dedicated directory without asking, and saves no passwords.
+const prefsPath = join(profile, 'Default', 'Preferences');
+if (!fs.existsSync(prefsPath)) {
+  await mkdir(join(profile, 'Default'), {recursive: true});
+  await writeFile(prefsPath, JSON.stringify({download: {default_directory: downloads, prompt_for_download: false, directory_upgrade: true}, credentials_enable_service: false, profile: {password_manager_enabled: false}, autofill: {profile_enabled: false, credit_card_enabled: false}}));
+  log('created profile preferences');
+}
+const prefs = JSON.parse(await readFile(prefsPath, 'utf8'));
+log('preflight: package ' + zipHash + ', extracted digest ok, download directory ' + (prefs.download?.default_directory === downloads ? 'dedicated' : 'MISMATCH') + ', prompt ' + prefs.download?.prompt_for_download);
+
+// ------------------------------------------------------------------ session and limits
+const policy = validatePolicy({maxStarts: 0, maxDistinctFiles: 0, maxTotalBytes: 0, maxFileBytes: 0, maxElapsedMs: 24 * 3600000, maxConcurrent: 0, maxRetriesPerFile: 0, maxRequestsPerMinute: 90, stallMs: 3600000,
+  destinations: [downloads], files: [], providerHosts: ['www.humblebundle.com'], blockedHosts: ['humble.com'], countUnrelated: true, stopOnRestart: false,
+  automated: {budget: config.budgets.authentication, minSpacingMs: 950, maxInFlight: 1, maxServerErrors: 3, stopStatuses: [401, 403, 429, 503]}});
+if (!policy.ok) throw Error(policy.errors.join(' '));
+fs.writeFileSync(join(evidence, 'policy.json'), JSON.stringify(policy.policy, null, 2));
+const guard = createGuard(policy.policy);
+// config.args: only for a synthetic dry run (provider hosts mapped to a local server).
+const session = await openSession({browser: 'chrome', profile, extension, downloads, headless: config.headless === true, log, args: config.args ?? []});
+log('browser open; extension ' + session.extensionId);
+const ext = (expression, options) => session.observerEval(expression, options);
+const msg = (op, payload = {}) => ext(`chrome.runtime.sendMessage(${JSON.stringify({type: 'HCL_DL', op, ...payload})}).then(r => r && r.ok ? { ok: true, result: r.result } : { ok: false, error: r ? r.error : 'no reply' })`);
+let phase = {name: 'pre-authentication', startedAt: Date.now(), budget: config.budgets.authentication}, stopped = null, operation = null;
+guard.phase(phase.name, phase.budget);
+const accounting = {byPhase: {}};
+const tally = n => {
+  if (n.kind !== 'request') return;
+  let host = '?'; try { host = new URL(n.url).hostname; } catch {}
+  const a = accounting.byPhase[phase.name] ??= {automated: {}, automatedPaths: {}, page: {}, pageOther: 0, signing: 0};
+  if (n.signing) a.signing++;
+  if (host !== 'www.humblebundle.com') { a.pageOther++; return; }
+  const kind = n.automated ? 'automated' : 'page', key = n.automated ? (n.script ?? '(unknown)') + (n.hop ? ' (redirect hop)' : '') : n.method;
+  a[kind][key] = (a[kind][key] ?? 0) + 1;
+  if (n.automated) { const p = n.method + ' ' + scrub(new URL(n.url).pathname).replace(/\/_next\/static\/chunks\/.*/u, '/_next/static/chunks/*'); a.automatedPaths[p] = (a.automatedPaths[p] ?? 0) + 1; }
+};
+
+// The Humble tab: the most recent page on the provider host.
+const humbleTab = async () => { const t = (await session.targets()).filter(x => x.type === 'page' && x.url.startsWith('https://www.humblebundle.com/')); return t.length ? {...t.at(-1), session: await session.pageSession(t.at(-1).targetId)} : null; };
+const panelEval = async expression => { const tab = await humbleTab(); if (!tab) throw Error('No Humble tab.'); return session.pageEval(tab.session, expression, {userGesture: true}); };
+// The extension's Library panel: its own status line and Scan details (counts and states only).
+const PANEL = `(() => { const p = document.querySelector('#hcl-library-sync'); if (!p) return null;
+  const b = a => { const x = p.querySelector('[data-action="' + a + '"]'); return x ? !x.hidden : false; };
+  return { status: p.querySelector('output')?.textContent ?? '', facts: [...p.querySelectorAll('.hcl-sync-facts li')].map(li => li.textContent), confirmVisible: !p.querySelector('.hcl-sync-confirm')?.hidden,
+    account: p.querySelector('.hcl-sync-account')?.hidden ? null : p.querySelector('.hcl-sync-account')?.textContent ?? null, buttons: Object.fromEntries(['full', 'refresh', 'dates', 'pause', 'resume', 'cancel'].map(a => [a, b(a)])) }; })()`;
+const panel = () => panelEval(PANEL);
+
+// Aggregates of the extension's saved Library state for the active account (no identifiers).
+const ACCOUNT = `(async () => {
+  const s = await chrome.storage.local.get({ humbleAccountId: null, libraryEntitlements: { version: 1, scopes: [] } });
+  const scopes = s.libraryEntitlements?.scopes ?? [], scope = scopes.find(x => x.localAccountId !== null && x.localAccountId === s.humbleAccountId) ?? null;
+  const digest = async v => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v))), b => b.toString(16).padStart(2, '0')).join('').slice(0, 12);
+  if (!scope) return { bound: false, scopes: scopes.length, activeAccount: Boolean(s.humbleAccountId) };
+  const tally = (list, key) => list.reduce((m, r) => { const k = String(key(r)); m[k] = (m[k] ?? 0) + 1; return m; }, {});
+  const obs = scope.observations, cp = scope.sync;
+  const parents = new Set(obs.map(r => r.parentId)), drm = obs.filter(r => r.namespace === 'download_drm_free'), drmParents = new Set(drm.filter(r => r.purchaseStatus === 'purchased').map(r => r.parentId));
+  const keys = new Set(obs.map(r => r.namespace + '|' + r.nativeId));
+  return { bound: true, scopes: scopes.length, scopeDigest: await digest(scope.principalId + '|' + scope.userId), observations: obs.length, uniqueIdentities: keys.size,
+    byNamespace: tally(obs, r => r.namespace), byStatus: tally(obs, r => r.purchaseStatus), byMedia: tally(obs.filter(r => r.purchaseStatus === 'purchased'), r => r.mediaType ?? 'unknown'),
+    parents: parents.size, drmFreeRows: drm.length, drmFreePurchasedParents: drmParents.size, excludedByReason: tally(obs.filter(r => r.purchaseStatus !== 'purchased'), r => r.purchaseStatus),
+    sync: cp ? { mode: cp.mode, status: cp.status, reason: cp.reason ?? null, coverage: cp.coverage, pageSize: cp.pageSize, nextPage: cp.nextPage, targetPages: cp.targetPages, reportedPages: cp.reportedPages, reportedTotal: cp.reportedTotal,
+      pagesRead: cp.pagesRead, batches: cp.batches, added: cp.added, refreshed: cp.refreshed, unresolved: cp.unresolved, conflicts: cp.conflicts, duplicates: cp.duplicates, uncertainty: cp.uncertainty ?? [], startedAt: cp.startedAt, updatedAt: cp.updatedAt } : null,
+    orders: scope.orders ? { lines: Object.keys(scope.orders.lines ?? {}).length, resumable: Boolean(scope.orders.resume) } : null };
+})()`;
+
+// Read-only aggregates from the download database (opened without an upgrade).
+const DB = `(async () => {
+  const db = await new Promise((ok, no) => { const r = indexedDB.open('hcl-downloads-humble'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); r.onupgradeneeded = () => { r.transaction.abort(); no(Error('no database')); }; });
+  const all = store => new Promise((ok, no) => { const r = db.transaction(store, 'readonly').objectStore(store).getAll(); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  const out = {}; for (const s of db.objectStoreNames) out[s] = (await all(s)).length;
+  const sessions = await all('sessions'), queue = await all('queue'), control = await all('control'), attempts = await all('attempts');
+  db.close();
+  return { counts: out, sessionStatuses: sessions.map(s => s.status), queueStates: queue.map(q => q.state), attempts: attempts.length, controlKeys: control.map(c => String(c.key).replace(/:.*/u, ':…')) };
+})()`;
+
+async function hbState() {
+  const st = await msg('state', {summaryOnly: true});
+  const db = await ext(DB).catch(e => ({error: e.message}));
+  const native = await ext(LIST).catch(() => null);
+  if (!st.ok) return {error: st.error, db, nativeDownloads: native?.length ?? null};
+  const r = st.result;
+  return {enabled: r.enabled, permission: r.permission, experimental: r.experimental, paused: r.paused, blocked: r.blocked, safetyStop: r.safetyStop, heldSessions: r.heldSessions, counts: r.counts, providerTabs: r.providerTabs,
+    migration: r.migration, discovery: r.discovery, syncBusy: r.syncBusy, activeAccount: Boolean(r.activeAccount), db, nativeDownloads: native?.length ?? null};
+}
+
+// ------------------------------------------------------------------ stop handling
+async function haltOperations(reason) {
+  log('HALT: ' + reason);
+  // Each step is attempted; none depends on the others.
+  try { const p = await panel().catch(() => null); if (p?.buttons.pause) { await panelEval(`document.querySelector('#hcl-library-sync [data-action="pause"]').click(), true`); log('sync pause clicked'); } } catch (e) { log('sync pause failed: ' + e.message); }
+  try { const r = await msg('discovery-command', {action: 'pause'}); log('discovery pause: ' + (r.ok ? 'ok' : r.error)); } catch (e) { log('discovery pause failed: ' + e.message); }
+  try { const r = await msg('command', {action: 'pause-all'}); log('pause all: ' + (r.ok ? 'ok' : r.error)); } catch (e) { log('pause all failed: ' + e.message); }
+}
+
+// ------------------------------------------------------------------ commands
+const OPS = {
+  async status() { return {phase, stopped, operation, guard: summary(), accounting, hb: await hbState(), panel: await panel().catch(() => null), tabs: (await session.targets()).filter(t => t.type === 'page').map(t => { try { const u = new URL(t.url); return u.protocol === 'chrome-extension:' ? 'extension:' + u.pathname : u.host + (u.host === 'www.humblebundle.com' ? scrub(u.pathname) : ''); } catch { return '?'; } }), initiators: session.initiators}; },
+  async manifest() { return ext(`(() => { const m = chrome.runtime.getManifest(); return { name: m.name, version: m.version, version_name: m.version_name, permissions: m.permissions, optional: m.optional_permissions ?? null, hosts: m.host_permissions ?? null, id: chrome.runtime.id }; })()`); },
+  async storageKeys() { return ext(`chrome.storage.local.get(null).then(v => Object.fromEntries(Object.entries(v).map(([k, x]) => [k, Array.isArray(x) ? 'array:' + x.length : x === null ? 'null' : typeof x])))`); },
+  async 'pause-all'() { await ext(`document.getElementById('dl-pause-all').click(), true`, {userGesture: true}); await pause(1500); return hbState(); },
+  async 'open-signin'() { const t = await session.openPage('https://www.humblebundle.com/login?goto=%2Fhome%2Flibrary'); return {opened: true, target: t.targetId}; },
+  async phase({name, budget}) { phase = {name, startedAt: Date.now(), budget}; guard.phase(name, budget); return phase; },
+  async account() { return ext(ACCOUNT); },
+  async panel() { return panel(); },
+  // The extension's Library panel: confirm the account (first sync only) and start a full sync.
+  async 'sync-full'() {
+    if (stopped) throw Error('Stopped: ' + stopped);
+    const p = await panel(); if (!p) throw Error('The Library panel is not on the Humble tab.');
+    if (!p.buttons.full) throw Error('Sync full Library is not available: ' + JSON.stringify(p.buttons));
+    phase = {name: 'ownership-sync', startedAt: Date.now(), budget: config.budgets.ownership}; guard.phase(phase.name, phase.budget); operation = 'ownership-sync';
+    await panelEval(`(() => { const p = document.querySelector('#hcl-library-sync'), c = p.querySelector('.hcl-sync-confirm input'); if (c && !p.querySelector('.hcl-sync-confirm').hidden && !c.checked) c.click(); p.querySelector('[data-action="full"]').click(); return true; })()`);
+    await pause(2000); return panel();
+  },
+  async 'sync-pause'() { await panelEval(`document.querySelector('#hcl-library-sync [data-action="pause"]').click(), true`); await pause(1500); return panel(); },
+  async 'enable-downloads'() { await ext(`(() => { const b = document.getElementById('dl-enable'); if (b.hidden || b.disabled) return false; b.click(); return true; })()`, {userGesture: true}); await pause(2000); return hbState(); },
+  async inventory() {
+    const r = await msg('inventory'); if (!r.ok) throw Error(r.error);
+    const inv = r.result, tally = (list, key) => list.reduce((m, x) => { for (const k of [].concat(key(x))) m[k] = (m[k] ?? 0) + 1; return m; }, {});
+    const downloadable = inv.purchases.filter(p => p.items.some(i => i.admitted));
+    return {bound: inv.bound, purchases: inv.purchases.length, downloadablePurchases: downloadable.length, items: inv.purchases.reduce((n, p) => n + p.items.length, 0), admittedItems: inv.purchases.reduce((n, p) => n + p.items.filter(i => i.admitted).length, 0),
+      notAdmittedItems: inv.purchases.reduce((n, p) => n + p.items.filter(i => !i.admitted).length, 0), dated: inv.purchases.filter(p => p.purchasedAt).length, byContentType: tally(downloadable, p => p.contentTypes),
+      byDetailsStatus: tally(inv.purchases, p => p.detailsStatus ?? 'unread'), verifiedFiles: inv.purchases.reduce((n, p) => n + p.verifiedFiles, 0)};
+  },
+  // Pilot candidates: verified purchases covering several content types, one each, preferring
+  // multi-item purchases. Returned by position only; the identifiers stay in the driver.
+  async 'pilot-select'({count = 5}) {
+    const r = await msg('inventory'); if (!r.ok) throw Error(r.error);
+    const eligible = r.result.purchases.filter(p => p.items.some(i => i.admitted) && !p.detailsLoadedAt);
+    const chosen = [], larger = (a, b) => b.items.length - a.items.length;
+    for (const kind of ['comic', 'book', 'audiobook', 'software', 'game', 'video']) {
+      const p = eligible.filter(x => !chosen.includes(x) && x.contentTypes.includes(kind)).sort(larger)[0];
+      if (p && chosen.length < count) chosen.push(p);
+    }
+    for (const p of eligible.filter(x => !chosen.includes(x)).sort(larger)) if (chosen.length < count) chosen.push(p);
+    pilot = chosen.map(p => p.purchaseId);
+    return chosen.map((p, i) => ({pilot: i + 1, contentTypes: p.contentTypes, items: p.items.length, admitted: p.items.filter(x => x.admitted).length, dated: Boolean(p.purchasedAt)}));
+  },
+  async discover({mode, pilotOnly = false}) {
+    if (stopped) throw Error('Stopped: ' + stopped);
+    if (!phase.name.startsWith('metadata')) throw Error('Set the metadata phase first.');
+    const account = (await msg('inventory')).result?.accountId;
+    const r = await msg('discover', pilotOnly ? {mode: 'selected', purchaseIds: pilot, expectedAccount: account} : {mode, expectedAccount: account});
+    operation = 'metadata'; return r;
+  },
+  async 'discovery-command'({action}) { return msg('discovery-command', {action}); },
+  async 'discovery-status'() { const s = await msg('state', {summaryOnly: true}); return s.ok ? s.result.discovery : s; },
+  // Results for the pilot purchases, by position: resolutions and file facts as counts.
+  async 'pilot-results'() { return ext(QUALITY(pilot)); },
+  async quality() { return ext(QUALITY(null)); },
+  async paths({preset = 'reference-compatible', root = 'Humble Library', samples = 8}) { return pathReport({preset, root, samples}); },
+  async 'restart-background'() { const before = session.restarts; await session.stopBackground(); for (let n = 0; n < 60 && session.restarts === before; n++) await pause(200); await pause(1000); return {restartsObserved: session.restarts - before, after: await hbState()}; },
+  async 'reload-manager'() { const t = (await session.targets()).find(x => x.type === 'page' && x.url.startsWith(`chrome-extension://${session.extensionId}/downloads.html`)); const s = await session.pageSession(t.targetId); await session.driver.send('Page.reload', {}, s); for (let n = 0; n < 100; n++) { if (await ext('document.readyState === "complete" && Boolean(chrome.runtime?.id)').catch(() => false)) break; await pause(100); } await pause(1500); return {reloaded: true, after: await hbState()}; },
+  async 'reload-humble'() { const tab = await humbleTab(); await session.driver.send('Page.reload', {}, tab.session); await pause(5000); return panel().catch(e => ({error: e.message})); },
+  async screenshot({what, name}) {
+    const tab = what === 'panel' ? await humbleTab() : {session: await session.pageSession((await session.targets()).find(x => x.type === 'page' && x.url.startsWith(`chrome-extension://${session.extensionId}/downloads.html`)).targetId)};
+    let clip;
+    if (what === 'panel') { const r = await session.pageEval(tab.session, `(() => { const p = document.querySelector('#hcl-library-sync'); p.scrollIntoView(); const b = p.getBoundingClientRect(); return { x: b.x, y: b.y + window.scrollY, width: b.width, height: b.height }; })()`); clip = {...r, scale: 1}; }
+    const shot = await session.driver.send('Page.captureScreenshot', {format: 'png', ...(clip ? {clip, captureBeyondViewport: true} : {})}, tab.session);
+    const file = join(evidence, 'screenshots', name + '.png'); await mkdir(join(evidence, 'screenshots'), {recursive: true}); await writeFile(file, Buffer.from(shot.data, 'base64')); return {file};
+  },
+  async eval({expression}) { return ext(expression); },
+  async close() { closing = true; return {closing: true}; }
+};
+let pilot = [], closing = false;
+
+// File and purchase quality from the download database, for the active account (counts only).
+function QUALITY(only) {
+  return `(async () => {
+  const only = ${JSON.stringify(only)}, s = await chrome.storage.local.get({ humbleAccountId: null }), account = s.humbleAccountId;
+  const db = await new Promise((ok, no) => { const r = indexedDB.open('hcl-downloads-humble'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); r.onupgradeneeded = () => { r.transaction.abort(); no(Error('no database')); }; });
+  const range = IDBKeyRange.bound([account], [account, []]);
+  const all = store => new Promise((ok, no) => { const r = db.transaction(store, 'readonly').objectStore(store).getAll(range); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  let files = await all('files'), purchases = await all('purchases'); db.close();
+  if (only) { const set = new Set(only); files = files.filter(f => set.has(f.purchaseId)); purchases = only.map(id => purchases.find(p => p.purchaseId === id) ?? { purchaseId: id, status: 'not-read', items: [] }); }
+  const tally = (list, key) => list.reduce((m, x) => { const k = String(key(x)); m[k] = (m[k] ?? 0) + 1; return m; }, {});
+  const items = purchases.flatMap(p => (p.items ?? []).map(i => ({ ...i, purchaseId: p.purchaseId })));
+  const byItem = new Map(); for (const f of files) { const k = f.purchaseId + '|' + f.itemId; if (!byItem.has(k)) byItem.set(k, []); byItem.get(k).push(f); }
+  const multiFormat = [...byItem.values()].filter(l => new Set(l.map(f => f.format)).size > 1).length;
+  const multiPart = [...byItem.values()].filter(l => Object.values(tally(l, f => f.format + '|' + f.platform)).some(n => n > 1)).length;
+  const byLink = tally(files, f => f.providerRef?.link), sharedLinks = Object.values(byLink).filter(n => n > 1).length;
+  const content = new Map(); for (const f of files) if (f.checksums?.md5 && f.expectedSize != null) { const k = f.checksums.md5 + '|' + f.expectedSize; content.set(k, (content.get(k) ?? 0) + 1); }
+  const linkFacts = new Map(); let conflicting = 0; for (const f of files) { const k = f.providerRef?.link, v = JSON.stringify([f.expectedSize, f.checksums?.md5, f.checksums?.sha1]); if (linkFacts.has(k) && linkFacts.get(k) !== v) conflicting++; linkFacts.set(k, v); }
+  const known = files.filter(f => Number.isSafeInteger(f.expectedSize));
+  const purchaseRef = id => only ? 'pilot ' + (only.indexOf(id) + 1) : null;
+  return {
+    purchases: purchases.length, purchaseStatus: tally(purchases, p => p.status), itemResolutions: tally(items, i => i.resolution), itemProblems: tally(items.flatMap(i => i.problems ?? []), x => x),
+    purchasesWithoutFiles: purchases.filter(p => !files.some(f => f.purchaseId === p.purchaseId)).length, purchasesWithKeysToo: purchases.filter(p => p.redeemElsewhere > 0).length, unparsedItems: purchases.reduce((n, p) => n + (p.unparsed ?? 0), 0),
+    staleFiles: files.filter(f => f.staleSince).length, files: files.length, uniqueFileKeys: new Set(files.map(f => f.fileKey)).size, sharedProviderLinks: sharedLinks, identicalContentGroups: [...content.values()].filter(n => n > 1).length, conflictingLinkFacts: conflicting,
+    knownSize: known.length, unknownSize: files.length - known.length, knownBytes: known.reduce((n, f) => n + f.expectedSize, 0), zeroSize: files.filter(f => f.expectedSize === 0).length,
+    md5: files.filter(f => f.checksums?.md5).length, sha1: files.filter(f => f.checksums?.sha1).length, both: files.filter(f => f.checksums?.md5 && f.checksums?.sha1).length, neither: files.filter(f => !f.checksums?.md5 && !f.checksums?.sha1).length,
+    byContentType: tally(files, f => f.contentType), byFormat: tally(files, f => f.format), byPlatform: tally(files, f => f.providerRef?.platform), supplemental: files.filter(f => f.supplemental).length,
+    zipFiles: files.filter(f => f.format === 'zip').length, zipLabelled: tally(files.filter(f => /\\.zip$/iu.test(f.fileName)), f => f.format), unknownFormat: files.filter(f => f.format === 'unknown').length, unknownContentType: files.filter(f => f.contentType === 'unknown').length,
+    itemsWithFiles: byItem.size, multiFormatItems: multiFormat, multiPartItems: multiPart, signedLinkFields: files.filter(f => /[?&](?:t|ttl|sig|signature|expires|token)=/iu.test(JSON.stringify(f))).length,
+    observedAt: { oldest: files.map(f => f.observedAt).sort()[0] ?? null, newest: files.map(f => f.observedAt).sort().at(-1) ?? null },
+    ...(only ? { perPilot: purchases.map(p => ({ pilot: purchaseRef(p.purchaseId), status: p.status, items: tally(p.items ?? [], i => i.resolution), files: files.filter(f => f.purchaseId === p.purchaseId).length,
+      formats: tally(files.filter(f => f.purchaseId === p.purchaseId), f => f.format), sizes: files.filter(f => f.purchaseId === p.purchaseId && Number.isSafeInteger(f.expectedSize)).length,
+      md5: files.filter(f => f.purchaseId === p.purchaseId && f.checksums?.md5).length, sha1: files.filter(f => f.purchaseId === p.purchaseId && f.checksums?.sha1).length,
+      fieldsPresent: [...new Set(files.filter(f => f.purchaseId === p.purchaseId).flatMap(f => Object.keys(f)))].sort(), providerRefFields: [...new Set(files.filter(f => f.purchaseId === p.purchaseId).flatMap(f => Object.keys(f.providerRef ?? {})))].sort() })) } : {})
+  };
+})()`;
+}
+
+// Expected paths from the production planner for every verified purchase, under one organization
+// preset. The plan is computed and never submitted; nothing is written.
+async function pathReport({preset, root, samples}) {
+  const inv = (await msg('inventory')).result;
+  const ids = inv.purchases.filter(p => p.detailsLoadedAt).map(p => p.purchaseId);
+  const out = {preset, root, purchases: ids.length};
+  for (const [label, policy] of [['preferred', {}], ['all-formats', {mode: 'all', supplemental: true}]]) {
+    const r = await msg('plan', {purchaseIds: ids, policy, organization: {preset, root}, expectedAccount: inv.accountId});
+    if (!r.ok) { out[label] = {error: r.error}; continue; }
+    const p = r.result, targets = p.entries.map(e => e.target), selected = p.entries.filter(e => e.include);
+    const unsafe = targets.filter(t => typeof t !== 'string' || /^[\\/]|^[A-Za-z]:|(^|[\\/])\.\.([\\/]|$)|[<>:"|?*\u0000-\u001f]/u.test(t));
+    const segments = targets.map(t => t.split('/'));
+    const category = t => { const s = t.split('/'); return s[1] === 'Books' ? 'Books/' + s[2] : s[1]; };
+    const datePrefix = t => { const folder = t.split('/').find(x => /^\d{6}_/u.test(x)); return folder ? folder.startsWith('000000_') ? 'undated (000000)' : 'dated' : 'no date folder'; };
+    out[label] = {entries: p.entries.length, selected: selected.length, excluded: p.excluded.length, unresolved: p.unresolved.length, summary: p.summary, uniqueTargets: new Set(targets.map(t => t.toLowerCase())).size,
+      unsafe: unsafe.length, maxLength: Math.max(0, ...targets.map(t => t.length)), maxSegments: Math.max(0, ...segments.map(s => s.length)), byCategory: targets.reduce((m, t) => { m[category(t)] = (m[category(t)] ?? 0) + 1; return m; }, {}),
+      byDate: targets.reduce((m, t) => { m[datePrefix(t)] = (m[datePrefix(t)] ?? 0) + 1; return m; }, {}), suffixed: p.folders.filter(f => f.state === 'new-with-suffix').length, folders: p.folders.length,
+      fileNameKept: p.entries.filter(e => e.target.split('/').at(-1) === e.fileName).length, renamed: p.entries.filter(e => e.target.split('/').at(-1) !== e.fileName).length,
+      statuses: p.entries.reduce((m, e) => { m[e.status] = (m[e.status] ?? 0) + 1; return m; }, {}),
+      samples: label === 'preferred' ? [...new Map(selected.map(e => [category(e.target), e])).values()].slice(0, samples).map(e => ({target: e.target, format: e.format, contentType: e.contentType, sizeKnown: e.expectedSize != null})) : undefined};
+  }
+  return out;
+}
+
+const summary = () => { const s = guard.summary(); return {starts: s.starts, totalBytes: s.totalBytes, stopped: s.stopped, violations: s.violations.map(v => ({...v, detail: JSON.parse(scrub(JSON.stringify(v.detail)))})), traffic: s.traffic, transfers: s.transfers.length}; };
+
+// ------------------------------------------------------------------ main loop
+let busy = null, lastStatus = 0;
+const runCommand = async file => {
+  const n = file.replace(/^cmd-|\.json$/gu, ''), cmd = JSON.parse(await readFile(join(control, file), 'utf8'));
+  await rename(join(control, file), join(control, 'done-' + file));
+  log('command ' + n + ': ' + cmd.op);
+  let result;
+  try { if (!Object.hasOwn(OPS, cmd.op)) throw Error('unknown op'); result = {ok: true, value: await OPS[cmd.op](cmd)}; }
+  catch (e) { result = {ok: false, error: String(e?.message ?? e).slice(0, 500)}; }
+  await writeFile(join(control, 'res-' + n + '.json'), JSON.stringify(result, null, 1));
+  log('result ' + n + ': ' + (result.ok ? 'ok' : 'error ' + result.error));
+};
+const final = await enforce(session, guard, {destinations: [downloads], revoke: false, stopFile, traffic: true, log, onNet: tally,
+  onStop: async () => { stopped = guard.summary().violations.map(v => v.code).join(', ') || 'stop'; await haltOperations(stopped); },
+  until: async () => {
+    if (!busy) {
+      const next = (await readdir(control)).filter(f => /^cmd-\d+\.json$/u.test(f)).sort((a, b) => Number(a.slice(4, -5)) - Number(b.slice(4, -5)))[0];
+      if (next) busy = runCommand(next).catch(e => log('command failed: ' + e.message)).finally(() => { busy = null; });
+    }
+    // Phase time limit: the running operation is paused at its checkpoint.
+    if (operation && config.phaseMinutes && Date.now() - phase.startedAt > config.phaseMinutes * 60000 && !stopped) { log('phase time limit reached'); await haltOperations('phase time limit'); operation = null; }
+    if (Date.now() - lastStatus > 5000) { lastStatus = Date.now(); await writeFile(join(evidence, 'guard-status.json'), JSON.stringify({at: new Date().toISOString(), phase, stopped, guard: summary(), accounting}, null, 1)).catch(() => {}); }
+    return closing && !busy;
+  }});
+await writeFile(join(evidence, 'guard-final.json'), JSON.stringify({...summary(), accounting, log: final.log.map(e => JSON.parse(scrub(JSON.stringify(e))))}, null, 1));
+log('closing browser'); await session.close(); process.exit(0);

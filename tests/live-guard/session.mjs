@@ -42,35 +42,70 @@ export async function diskSnapshot(dirs) {
 
 // browser: 'chrome' | 'firefox'. extension: an unpacked development package directory.
 // downloads: the profile's download directory (must already be set as its default; verified here).
-export async function openSession({browser, profile, extension, downloads, headless = true, chromeBinary = 'C:/Program Files/Google/Chrome/Application/chrome.exe', log = () => {}}) {
+// args: extra browser arguments (synthetic runs map provider hosts to a local server).
+export async function openSession({browser, profile, extension, downloads, headless = true, chromeBinary = 'C:/Program Files/Google/Chrome/Application/chrome.exe', log = () => {}, args = []}) {
   await mkdir(profile, {recursive: true}); await mkdir(downloads, {recursive: true});
-  const s = {browser, events: [], restarts: 0, requests: []};
+  const s = {browser, events: [], restarts: 0, requests: [], net: []};
   if (browser === 'chrome') {
     const prefsPath = join(profile, 'Default', 'Preferences');
     if (!await exists(prefsPath)) { await mkdir(join(profile, 'Default'), {recursive: true}); await writeFile(prefsPath, JSON.stringify({download: {default_directory: downloads, prompt_for_download: false, directory_upgrade: true}})); }
     const prefs = JSON.parse(await readFile(prefsPath, 'utf8'));
     if (prefs.download?.default_directory !== downloads || prefs.download?.prompt_for_download !== false) throw Error('The profile must download to the approved directory without asking.');
     // A pipe, not a port: no debugging listener is reachable from the network.
-    const child = spawn(chromeBinary, [...(headless ? ['--headless=new'] : []), '--no-first-run', '--no-default-browser-check', '--disable-background-networking', `--user-data-dir=${profile}`, '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', 'about:blank'], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe']});
+    const child = spawn(chromeBinary, [...(headless ? ['--headless=new'] : []), '--no-first-run', '--no-default-browser-check', '--disable-background-networking', `--user-data-dir=${profile}`, '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', ...args, 'about:blank'], {windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe']});
     const driver = chromePipe(child); s.child = child; s.driver = driver;
     s.extensionId = (await driver.send('Extensions.loadUnpacked', {path: extension})).id;
     const swUrl = `chrome-extension://${s.extensionId}/`;
     let sw = null, lastWorker = null;
+    // Each page is attached once; its network events are read from then on.
+    const pages = new Map();
+    const attachPage = targetId => {
+      if (!pages.has(targetId)) pages.set(targetId, driver.send('Target.attachToTarget', {targetId, flatten: true}).then(async r => { await driver.send('Network.enable', {}, r.sessionId); return r.sessionId; }));
+      return pages.get(targetId);
+    };
+    // Which script made a request: the first frame of this extension in the request's initiator
+    // stack (a content script runs in the page but its frames carry the extension's URL), or this
+    // extension's own pages and worker. Requests are recorded without query strings or headers.
+    const extensionSessions = new Set(), open = new Map();
+    const scriptOf = (initiator, sessionId, documentURL) => {
+      for (let st = initiator?.stack; st; st = st.parent) for (const f of st.callFrames ?? []) if (f.url?.startsWith(swUrl)) return f.url.slice(swUrl.length).split(/[?#]/u)[0];
+      if (extensionSessions.has(sessionId) || String(documentURL ?? '').startsWith(swUrl) || String(initiator?.url ?? '').startsWith(swUrl)) return '(extension page)';
+      return null;
+    };
+    const header = (headers, name) => { for (const [k, v] of Object.entries(headers ?? {})) if (k.toLowerCase() === name) return v; return null; };
+    const pathOf = url => { try { const u = new URL(url); return u.pathname; } catch { return ''; } };
+    const locationPath = (headers, base) => { const l = header(headers, 'location'); if (!l) return null; try { return new URL(l, base).pathname; } catch { return null; } };
+    s.initiators = {withStack: 0, withoutStack: 0};
     driver.on(e => {
       // The worker going away (destroyed, or detached because it stopped) is a background restart.
       if (e.method === 'Target.targetDestroyed' && e.params.targetId === lastWorker || sw && e.method === 'Target.detachedFromTarget' && e.params.sessionId === sw.session && !sw.detaching) {
         if (e.method === 'Target.targetDestroyed') lastWorker = null;
         sw = null; s.restarts++; s.events.push({type: 'restart', what: 'background'}); log('extension service worker went away');
       }
-      if (e.method === 'Network.requestWillBeSent') s.requests.push(e.params.request.url);
+      if (e.method === 'Network.requestWillBeSent') {
+        const p = e.params, key = e.sessionId + ':' + p.requestId;
+        s.requests.push(p.request.url);
+        if (p.redirectResponse) s.net.push({kind: 'response', id: key, url: open.get(key)?.url ?? p.request.url, status: p.redirectResponse.status, automated: open.get(key)?.automated ?? false, location: locationPath(p.redirectResponse.headers, p.request.url)});
+        if (p.initiator?.stack) s.initiators.withStack++; else s.initiators.withoutStack++;
+        const script = open.has(key) ? open.get(key).script : scriptOf(p.initiator, e.sessionId, p.documentURL), automated = script !== null;
+        // A signed-link request: Humble's signing server action posted to a purchase detail route.
+        const signing = p.request.method === 'POST' && header(p.request.headers, 'next-action') !== null && /^\/home\/library\/[^/]+\/?$/u.test(pathOf(p.request.url));
+        open.set(key, {url: p.request.url, automated, script});
+        s.net.push({kind: 'request', id: key, url: p.request.url, method: p.request.method, automated, script, hop: Boolean(p.redirectResponse), signing, at: p.timestamp * 1000});
+      }
+      if (e.method === 'Network.responseReceived') { const key = e.sessionId + ':' + e.params.requestId, o = open.get(key); s.net.push({kind: 'response', id: key, url: e.params.response.url, status: e.params.response.status, automated: o?.automated ?? false, location: locationPath(e.params.response.headers, e.params.response.url)}); }
+      if (e.method === 'Network.loadingFinished' || e.method === 'Network.loadingFailed') { const key = e.sessionId + ':' + e.params.requestId; s.net.push({kind: 'done', id: key, failed: e.method === 'Network.loadingFailed'}); open.delete(key); }
       // Pages (a provider tab) are attached as they appear, to count their requests.
-      if (e.method === 'Target.targetCreated' && e.params.targetInfo.type === 'page') driver.send('Target.attachToTarget', {targetId: e.params.targetInfo.targetId, flatten: true}).then(r => driver.send('Network.enable', {}, r.sessionId)).catch(() => {});
+      if (e.method === 'Target.targetCreated' && e.params.targetInfo.type === 'page') attachPage(e.params.targetInfo.targetId).catch(() => {});
+      // A worker that starts again after a restart is followed by its target, without attaching (an
+      // attached debugger would keep it from stopping as it normally does).
+      if (e.method === 'Target.targetCreated' && e.params.targetInfo.type === 'service_worker' && e.params.targetInfo.url.startsWith(swUrl) && e.params.targetInfo.targetId !== lastWorker) { lastWorker = e.params.targetInfo.targetId; s.events.push({type: 'worker-started'}); }
     });
     await driver.send('Target.setDiscoverTargets', {discover: true});
     const attachSw = async () => {
       for (let n = 0; n < 200; n++) {
         const t = (await driver.send('Target.getTargets')).targetInfos.find(x => x.type === 'service_worker' && x.url.startsWith(swUrl));
-        if (t) { lastWorker = t.targetId; sw = {targetId: t.targetId, session: (await driver.send('Target.attachToTarget', {targetId: t.targetId, flatten: true})).sessionId}; await driver.send('Network.enable', {}, sw.session).catch(() => {}); return sw; }
+        if (t) { lastWorker = t.targetId; sw = {targetId: t.targetId, session: (await driver.send('Target.attachToTarget', {targetId: t.targetId, flatten: true})).sessionId}; extensionSessions.add(sw.session); await driver.send('Network.enable', {}, sw.session).catch(() => {}); return sw; }
         await pause(50);
       }
       throw Error('The extension service worker did not start.');
@@ -78,7 +113,7 @@ export async function openSession({browser, profile, extension, downloads, headl
     // The observer runs in an extension page of its own (only extension contexts see the browser's
     // list of extension downloads). It reads the browser's records, never the extension's own data,
     // and keeps working while the background worker is stopped or restarting.
-    const observer = (await driver.send('Target.attachToTarget', {targetId: (await driver.send('Target.createTarget', {url: swUrl + 'downloads.html'})).targetId, flatten: true})).sessionId;
+    const observer = await attachPage((await driver.send('Target.createTarget', {url: swUrl + 'downloads.html'})).targetId); extensionSessions.add(observer);
     for (let n = 0; n < 200; n++) { const r = await driver.send('Runtime.evaluate', {expression: 'document.readyState === "complete" && typeof chrome.runtime?.id === "string"', returnByValue: true}, observer).catch(() => null); if (r?.result?.value) break; await pause(50); }
     s.extensionEval = async expression => {
       const r = await driver.send('Runtime.evaluate', {expression: '(async () => (' + expression + '))()', awaitPromise: true, returnByValue: true}, observer);
@@ -89,11 +124,22 @@ export async function openSession({browser, profile, extension, downloads, headl
     // would keep it running, so detach first; the destroyed target is still observed).
     s.stopBackground = async () => {
       if (sw) { sw.detaching = true; await driver.send('Target.detachFromTarget', {sessionId: sw.session}).catch(() => {}); sw = null; }
-      const page = (await driver.send('Target.attachToTarget', {targetId: (await driver.send('Target.createTarget', {url: 'about:blank'})).targetId, flatten: true})).sessionId;
+      const page = await attachPage((await driver.send('Target.createTarget', {url: 'about:blank'})).targetId);
       await driver.send('ServiceWorker.enable', {}, page); await driver.send('ServiceWorker.stopAllWorkers', {}, page);
       for (let n = 0; n < 100; n++) { if (!(await driver.send('Target.getTargets')).targetInfos.some(x => x.type === 'service_worker' && x.url.startsWith(swUrl))) break; await pause(30); }
     };
-    s.pageDownload = async url => { const page = (await driver.send('Target.attachToTarget', {targetId: (await driver.send('Target.createTarget', {url: 'about:blank'})).targetId, flatten: true})).sessionId; await driver.send('Runtime.evaluate', {expression: `const a=document.createElement('a');a.href=${JSON.stringify(url)};a.download='';document.body.append(a);a.click();true`}, page); };
+    s.pageDownload = async url => { const page = await attachPage((await driver.send('Target.createTarget', {url: 'about:blank'})).targetId); await driver.send('Runtime.evaluate', {expression: `const a=document.createElement('a');a.href=${JSON.stringify(url)};a.download='';document.body.append(a);a.click();true`}, page); };
+    // A tab whose requests are recorded from its first navigation: attached before it loads the URL.
+    s.openPage = async url => { const targetId = (await driver.send('Target.createTarget', {url: 'about:blank'})).targetId, session = await attachPage(targetId); await driver.send('Page.navigate', {url}, session); return {targetId, session}; };
+    s.pageSession = targetId => attachPage(targetId);
+    s.targets = async () => (await driver.send('Target.getTargets')).targetInfos.map(t => ({targetId: t.targetId, type: t.type, url: t.url}));
+    // Evaluates in a page's own context (for this extension's elements on a provider page).
+    s.pageEval = async (session, expression, {userGesture = false} = {}) => {
+      const r = await driver.send('Runtime.evaluate', {expression: '(async () => (' + expression + '))()', awaitPromise: true, returnByValue: true, userGesture}, session);
+      if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? 'evaluation failed');
+      return r.result.value;
+    };
+    s.observerEval = async (expression, {userGesture = false} = {}) => s.pageEval(observer, expression, {userGesture});
     s.close = async () => { try { await driver.send('Browser.close'); } catch {} child.kill(); };
     await attachSw();
   } else {
@@ -137,7 +183,9 @@ export async function openSession({browser, profile, extension, downloads, headl
 export const LIST = `(await chrome.downloads.search({})).map(d => ({ id: d.id, url: (() => { try { const u = new URL(d.url); return u.origin + u.pathname; } catch { return null; } })(), filename: d.filename, state: d.state, bytes: d.bytesReceived, total: d.totalBytes, paused: d.paused, error: d.error ?? null, owned: d.byExtensionId === chrome.runtime.id }))`;
 
 // Runs the limits against a session until stop or until done() returns true. Returns the guard summary.
-export async function enforce(session, guard, {destinations, revoke = true, stopFile = null, until = async () => false, onStop = async () => {}, log = () => {}} = {}) {
+// traffic: count requests as automated or page traffic (guard.providerRequest) instead of all alike;
+// onNet receives each classified network event (for a run's own accounting).
+export async function enforce(session, guard, {destinations, revoke = true, stopFile = null, until = async () => false, onStop = async () => {}, log = () => {}, traffic = false, onNet = () => {}} = {}) {
   // Downloads the browser listed before the run began are not part of it: recorded, never counted.
   const seen = new Map(), baseline = await session.extensionEval(LIST).catch(() => []);
   for (const d of baseline) seen.set(d.id, d);
@@ -170,7 +218,13 @@ export async function enforce(session, guard, {destinations, revoke = true, stop
     // Bytes on disk in the approved destinations, from the file system.
     for (const [path, bytes] of await diskSnapshot(destinations)) guard.disk(path, Math.max(0, bytes - (diskBefore.get(path) ?? 0)));
     // Provider requests and restarts.
-    if (session.browser === 'chrome') { for (const url of session.requests.splice(0)) guard.request(url); for (const e of session.events.splice(0)) if (e.type === 'restart') guard.restart(e.what); }
+    // With classified traffic (Chrome), each request is counted as automated (the extension's own) or
+    // page traffic; otherwise every provider request counts.
+    if (session.browser === 'chrome' && traffic) {
+      session.requests.splice(0);
+      for (const n of session.net.splice(0)) { if (n.kind === 'request') guard.providerRequest(n); else if (n.kind === 'response') guard.providerResponse(n); else guard.providerDone(n.id); onNet(n); }
+      for (const e of session.events.splice(0)) if (e.type === 'restart') guard.restart(e.what); else log(e.type);
+    } else if (session.browser === 'chrome') { session.net.splice(0); for (const url of session.requests.splice(0)) guard.request(url); for (const e of session.events.splice(0)) if (e.type === 'restart') guard.restart(e.what); }
     else { const p = await session.drainPrivileged().catch(e => { log('request observer unavailable: ' + String(e.message ?? e).slice(0, 200)); return {requests: [], restarts: 0}; }); if (p.requests.length) log('requests observed: ' + p.requests.length + ' (' + [...new Set(p.requests.map(u => { try { return new URL(u).host; } catch { return '?'; } }))].join(', ') + ')'); for (const url of p.requests) guard.request(url); if (p.restarts) guard.restart('add-on reloaded'); }
     const r = guard.tick();
     if (r.stop && !stopped) await stop(r.violations.map(v => v.code).join(', '));

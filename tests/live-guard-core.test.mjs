@@ -83,3 +83,58 @@ test('URLs are kept without their query string or fragment', () => {
   assert.equal(sanitizeUrl('https://dl.humble.com/abc/file.epub?gamekey=x&ttl=1&t=sig#f'), 'https://dl.humble.com/abc/file.epub');
   assert.equal(sanitizeUrl('not a url'), null);
 });
+
+// Metadata-only runs: nothing may start, automated provider requests are limited, page traffic is not.
+const zero = {...base, maxStarts: 0, maxDistinctFiles: 0, maxTotalBytes: 0, maxFileBytes: 0, maxConcurrent: 0, maxRetriesPerFile: 0, maxRequestsPerMinute: 75, files: [], blockedHosts: ['humble.com'], countUnrelated: true, stopOnRestart: false,
+  automated: {budget: 3, minSpacingMs: 900, maxInFlight: 1, maxServerErrors: 2, stopStatuses: [401, 403, 429, 503]}};
+const H = 'https://www.humblebundle.com';
+test('an empty approved-file list is accepted only when nothing may start', () => {
+  assert.equal(validatePolicy(zero).ok, true);
+  assert.equal(validatePolicy({...zero, maxStarts: 1}).ok, false);
+  assert.equal(validatePolicy({...zero, automated: {...zero.automated, budget: -1}}).ok, false);
+  assert.equal(validatePolicy({...zero, countUnrelated: 'yes'}).ok, false);
+});
+test('in a run that allows no start, any start stops it, including one the extension did not make', () => {
+  for (const owned of [true, false]) {
+    const {g} = guard(zero);
+    const r = g.start({id: 1, url: H + '/x.bin', filename: 'x.bin', path: DEST + '/x.bin', owned});
+    assert.equal(r.stop, true, String(owned)); assert(codes(r).includes('starts'));
+  }
+  // Without countUnrelated, a person's own download is only recorded (download runs).
+  const {g} = guard({...zero, countUnrelated: false});
+  assert.equal(g.start({id: 2, url: H + '/y.bin', filename: 'y.bin', owned: false}).stop, false);
+});
+test('a background restart is recorded without a stop when restarts are allowed', () => {
+  const {g} = guard(zero); assert.equal(g.restart('background').stop, false);
+  assert(g.summary().log.some(e => e.type === 'restart'));
+  const {g: h} = guard({...zero, stopOnRestart: true}); assert.deepEqual(codes(h.restart('background')), ['restart']);
+});
+test('automated requests: spacing, in flight, budget per phase; page traffic and redirect hops are not limited', () => {
+  const {g, advance} = guard(zero); g.phase('ownership-sync', 3);
+  for (let i = 0; i < 20; i++) g.providerRequest({id: 'p' + i, url: H + '/page?' + i, automated: false, at: 1000 + i});
+  let at = 0; const next = (id, extra = {}) => { advance(1000); at += 1000; const r = g.providerRequest({id, url: H + '/home/library', automated: true, script: 'library-entitlements.js', at, ...extra}); g.providerResponse({id, url: H + '/home/library', status: 200, automated: true}); g.providerDone(id); return r; };
+  assert.equal(next('a').stop, false); assert.equal(next('b').stop, false); assert.equal(next('c').stop, false);
+  // A redirect hop of an earlier request is counted, never spaced.
+  assert.equal(g.providerRequest({id: 'c', url: H + '/home/library?_rsc=1', automated: true, script: 'library-entitlements.js', hop: true, at}).stop, true);
+  assert.deepEqual(codes(g.tick()), ['automated-budget']);
+  const t = g.summary().traffic.phases['ownership-sync'];
+  assert.equal(t.automated, 4); assert.equal(t.hops, 1); assert.equal(t.page, 20); assert.equal(t.byScript['library-entitlements.js'], 4);
+  // A new phase has its own budget; spacing and in-flight limits stop at once.
+  const {g: h} = guard(zero); h.phase('metadata', 10);
+  h.providerRequest({id: 1, url: H + '/home/library/a', automated: true, at: 0});
+  assert.deepEqual(codes(h.providerRequest({id: 2, url: H + '/home/library/b', automated: true, at: 500})), ['automated-spacing', 'automated-in-flight']);
+});
+test('statuses, sign-out redirects, server errors, signing requests and download hosts stop the run', () => {
+  const run = fn => { const {g} = guard(zero); fn(g); return codes(g.tick()); };
+  for (const status of [401, 403, 429, 503]) assert.deepEqual(run(g => g.providerResponse({id: 1, url: H + '/x', status, automated: true})), ['provider-status'], String(status));
+  // Page traffic: only a rate limit stops; a page 403 does not.
+  assert.deepEqual(run(g => g.providerResponse({id: 1, url: H + '/x', status: 403, automated: false})), []);
+  assert.deepEqual(run(g => g.providerResponse({id: 1, url: H + '/x', status: 429, automated: false})), ['provider-status']);
+  assert.deepEqual(run(g => g.providerResponse({id: 1, url: H + '/x', status: 302, automated: true, location: '/login?goto=x'})), ['signed-out']);
+  assert.deepEqual(run(g => g.providerResponse({id: 1, url: H + '/x', status: 302, automated: true, location: '/home/library?_rsc=1'})), []);
+  assert.deepEqual(run(g => { g.providerResponse({id: 1, url: H + '/x', status: 500, automated: true}); g.providerResponse({id: 2, url: H + '/x', status: 502, automated: true}); }), ['server-errors']);
+  assert.deepEqual(run(g => g.providerRequest({id: 1, url: H + '/home/library/abc', method: 'POST', signing: true, automated: false})), ['signing-attempt']);
+  assert.deepEqual(run(g => g.providerRequest({id: 1, url: 'https://cdn.humble.com/a.epub?sig=secret', automated: false})), ['blocked-host']);
+  const {g} = guard(zero); g.providerRequest({id: 1, url: 'https://cdn.humble.com/a.epub?sig=secret'});
+  assert(!JSON.stringify(g.summary()).includes('secret'), 'signed query strings are never kept');
+});
