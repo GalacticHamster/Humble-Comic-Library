@@ -18,6 +18,8 @@
       "download-discovery.js",
       "download-history.js",
       "download-backup.js",
+      "campaign-index.js",
+      "campaign-dates.js",
       "download-humble.js",
       "background.js",
       "download-background.js"

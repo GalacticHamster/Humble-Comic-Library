@@ -28,6 +28,8 @@ const runtimeFiles = [
   'download-backup.js',
   'download-backup-access.js',
   'download-verify-worker.js',
+  'campaign-index.js',
+  'campaign-dates.js',
   'download-humble.js',
   'download-background.js',
   'downloads.html',

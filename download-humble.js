@@ -37,6 +37,11 @@
   //                                  a fixed order, so the date is one of those orders' dates. Used to
   //                                  name folders, never as the purchase's own date.
   //   order-history                  Humble's Order History, matched by name
+  //   campaign-date                  only when none of the above dates a purchase: the start of the
+  //                                  bundle's sale from the packaged campaign index, matched by a
+  //                                  name the index gives exactly one campaign
+  //                                  (HumbleCampaignDates). An approximation used to name folders,
+  //                                  never as the purchase's own date.
   // Nothing else (first seen, release dates, sync times) stands in for a purchase date.
   const VERIFIED_DATE = new Set(['historical-order', 'historical-order-similar-name', 'order-history']);
   let dateMemo = null;
@@ -48,7 +53,7 @@
     add(Object.keys(scope.orders?.lines ?? {}).length);
     return [state.humbleAccountId, (state.libraryItems ?? []).length, titles, scope.observations.length, scope.sync?.updatedAt ?? '', Object.keys(state.mediaTypeOverrides ?? {}).length, h].join('|');
   }
-  function purchaseDates(state, scope) {
+  function evidenceDates(state, scope) {
     const B = global.HumbleLibraryBrowser, ent = E(), out = new Map();
     const iso = ms => Number.isFinite(ms) ? new Date(ms).toISOString() : null;
     for (const [id, d] of ent.orderDates(scope)) out.set(id, { at: d.purchasedAt, source: 'order-history' });
@@ -61,6 +66,25 @@
       out.set(g.native.parentId, { at: iso(g.historical.purchasedAt), source: g.evidence?.interchangeable ? 'historical-order-repeat' : g.evidence?.sameName ? 'historical-order' : 'historical-order-similar-name', historicalTitle: g.historicalName ?? null });
     }
     dateMemo = { key, dates: out };
+    return out;
+  }
+  function purchaseDates(state, scope) {
+    const base = evidenceDates(state, scope), C = global.HumbleCampaignDates;
+    if (!C || !global.HumbleCampaignIndex) return base;
+    const open = new Map();
+    for (const r of scope.observations) {
+      if (!r?.parentId || base.has(r.parentId)) continue;
+      const o = open.get(r.parentId) ?? { title: null, firstSeen: null }; open.set(r.parentId, o);
+      o.title ??= r.parentTitle ?? null;
+      if (r.firstObservedAt && (!o.firstSeen || r.firstObservedAt < o.firstSeen)) o.firstSeen = r.firstObservedAt;
+    }
+    let out = base;
+    for (const [id, o] of open) {
+      const m = C.lookup(o.title, { notAfter: o.firstSeen });
+      if (m.status !== 'dated') continue;
+      if (out === base) out = new Map(base);
+      out.set(id, { at: m.date + 'T00:00:00.000Z', source: 'campaign-date', campaign: { name: m.name, end: m.end, precision: m.precision, match: m.match } });
+    }
     return out;
   }
   // options.dates: false skips the date association (link signing and metadata reads need no date).

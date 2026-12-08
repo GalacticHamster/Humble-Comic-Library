@@ -21,3 +21,6 @@ bak/
 
 # Disposable matching UI captures
 audit-artifacts/
+
+# Campaign index build cache (archive capture lists and extracted facts)
+/.cache/
