@@ -49,9 +49,15 @@ the earlier or later campaign of the same name. It affects folder names only.
 
 ## Source and attribution
 
-The data comes from the Internet Archive's Wayback Machine (`web.archive.org`) captures of Humble
-Bundle's public landing pages (`/books`, the home page, `/games`, `/software`, `/bundles`). These
-pages are first-party Humble content: since 2019 each lists every live bundle with its identifier
+The data comes from archived captures of Humble Bundle's public pages in two web archives:
+
+- **Common Crawl** (`index.commoncrawl.org`, `data.commoncrawl.org`): Humble's landing pages and
+  bundle pages (`/books/<name>`, `/games/<name>`, `/software/<name>`) captured during each crawl,
+  usually on many days of its two to three weeks.
+- **Internet Archive Wayback Machine** (`web.archive.org`): captures of the landing pages
+  (`/books`, the home page, `/games`, `/software`, `/bundles`), used for weeks no crawl covers.
+
+These pages are first-party Humble content: since 2019 each lists every live bundle with its identifier
 and exact start and end time (`landingPage-json-data`); 2015-2018 pages carry the live bundle's
 model or countdown; 2014 pages name the live bundle in the title with a countdown; 2012-2013 home
 pages name it in the title only ("The Humble ... Bundle"), so those campaigns are sightings.
@@ -62,10 +68,13 @@ Licensing review:
 - Bundle names may contain trademarks of Humble Bundle, Inc. and publishers; they are used only to
   identify the bundles (see `NOTICE`).
 - The Internet Archive's terms of use (<https://archive.org/about/terms.php>) govern access to its
-  collections. The builder accesses only public capture lists and captures, one request at a time,
-  pauses when the archive throttles, and stops if throttling continues.
-  A review of those terms is part of release validation before the index ships in a published
-  version.
+  collections. Common Crawl's terms of use (<https://commoncrawl.org/terms-of-use>, last updated
+  2024-03-07) grant a limited licence to use its service, state that crawled content remains
+  subject to its owners' terms and rights, and ask users to respect those rights; they do not
+  address redistribution of facts derived from it. The builder accesses only public capture lists
+  and records, one request at a time, pauses when a service throttles, and stops if throttling
+  continues. A review of both terms is part of release validation before the index ships in a
+  published version.
 - No request goes to Humble Bundle for this data.
 
 ## Building and updating
@@ -76,26 +85,32 @@ node scripts/campaign-index/build.mjs --emit-only  # rewrite campaign-index.js f
 node scripts/campaign-index/build.mjs --reextract  # re-read kept unrecognized pages, then rewrite
 ```
 
-- **Cache.** `.cache/campaign-index/` (ignored by Git) holds each page's capture list
-  (`lists/<page>.json`) and one line per processed capture with its extracted facts
-  (`captures.jsonl`). Pages the extractor does not recognize are kept gzip-compressed (`raw/`)
+- **Cache.** `.cache/campaign-index/` (ignored by Git) holds the capture lists (`cc/<crawl>.json`
+  for each crawl, `lists/<page>.json` for the Wayback Machine) and one line per processed capture
+  with its extracted facts (`captures.jsonl`). Pages the extractor does not recognize are kept gzip-compressed (`raw/`)
   so that an extractor update can read them again (`--reextract`) without requests. Nothing in
   the cache is packaged.
-- **Sampling.** The timeline is divided into 7-day slots. For each slot the builder takes the
+- **Common Crawl first.** For each crawl since 2013 the builder lists Humble's landing and bundle
+  page captures, then reads, per capture day, the largest home page (else another landing page,
+  else a bundle page); before 2019 it also reads the books page of each day and the largest
+  capture of each book bundle page. Records are read with HTTP range requests, 1.5 s apart by
+  default (`--cc-pace`). A crawl's list is fetched once (published crawls do not change).
+- **Wayback Machine for the remaining weeks.** The timeline is divided into 7-day slots; a slot
+  that Common Crawl already covers is skipped. For each slot the builder takes the
   largest capture of the first page that has one (books first). A page listing every live bundle
   completes the slot for all categories. Before 2019 the pages show one live bundle of their own
   category, so game and software pages are also sampled every second slot. At most three requests
   are spent per slot and category; a failed capture is retried in later runs, up to three times.
-- **Pacing.** One request at a time, 8 s apart by default (`--pace`). On throttling (HTTP 429/503 or
+- **Wayback Machine pacing.** One request at a time, 8 s apart by default (`--pace`). On throttling (HTTP 429/503 or
   reset connections) the builder pauses for 1, 5, 15, 30 and 60 minutes, escalating until 10
   requests in a row are answered; after six such pauses it stops. A later run resumes from the
   cache. A network error is retried once at once on a new connection first. A slower pace did not
   reduce the archive's resets in practice; the archive sustained about four captures a minute.
-- **Incremental updates.** Capture lists older than 7 days are extended with captures newer than
-  the last cached one (`--refresh-lists` forces this). Processed captures are never requested
+- **Incremental updates.** New crawls are listed and read; Wayback Machine capture lists older than
+  7 days are extended with captures newer than the last cached one (`--refresh-lists` forces this). Processed captures are never requested
   again, so an update requests only new slots and earlier failures. The output is sorted, so a
   rebuild changes only affected lines.
-- **Options.** `--since <date>` (default 2012-09-01), `--step <days>`, `--max <requests>`,
+- **Options.** `--source all|cc|ia`, `--since <date>` (default 2012-09-01), `--step <days>`, `--max <requests>`,
   `--cache <dir>`, `--out <file>`.
 
 ## Evaluation

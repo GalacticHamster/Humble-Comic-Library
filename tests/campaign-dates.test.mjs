@@ -158,3 +158,25 @@ test('the packaged index loads, holds only campaign facts in the documented colu
   // No purchase, order or account fields of any kind.
   assert.doesNotMatch(src, /purchasedAt|gamekey|purchaseKey|accountId|userId|@[a-z0-9-]+\.[a-z]{2,}/iu);
 });
+
+// ------------------------------------------------------------ Common Crawl source (synthetic records)
+import zlib from 'node:zlib';
+import os from 'node:os';
+import path from 'node:path';
+import {pageKind, warcBody, createCommonCrawl} from '../scripts/campaign-index/commoncrawl.mjs';
+test('Common Crawl: page kinds, WARC records and the captures read per crawl', () => {
+  assert.deepEqual(['https://www.humblebundle.com/', 'https://www.humblebundle.com/books?partner=x', 'https://www.humblebundle.com/books/ghosts-comics-bundle', 'https://www.humblebundle.com/store/x', 'https://www.humblebundle.com/books/a/b', 'https://www.humblebundle.com/login', 'not a url'].map(pageKind),
+    ['home', 'books', 'books-bundle', null, null, null, null]);
+  const html = '<title>Books</title>';
+  const warc = (status, headers, body) => zlib.gzipSync(Buffer.concat([Buffer.from('WARC/1.0\r\nWARC-Type: response\r\n\r\n' + `HTTP/1.1 ${status}\r\n${headers}\r\n\r\n`), body]));
+  assert.equal(warcBody(warc('200 OK', 'Content-Type: text/html', Buffer.from(html))), html);
+  assert.equal(warcBody(warc('200 OK', 'Content-Encoding: gzip', zlib.gzipSync(html))), html, 'a stored compressed body is decoded');
+  assert.equal(warcBody(warc('404 Not Found', 'Content-Type: text/html', Buffer.from(html))), null);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-cc-test-')), cc = createCommonCrawl({cache: dir});
+  const row = (ts, url, size) => [ts, url, pageKind(url), 'f', 0, size];
+  const chosen = cc.choose([row('20210301000000', 'https://www.humblebundle.com/games', 900), row('20210301100000', 'https://www.humblebundle.com/', 500), row('20210302000000', 'https://www.humblebundle.com/books/x-bundle', 100),
+    row('20160601000000', 'https://www.humblebundle.com/', 100), row('20160601010000', 'https://www.humblebundle.com/books', 100), row('20160602000000', 'https://www.humblebundle.com/books/a-bundle', 100), row('20160603000000', 'https://www.humblebundle.com/books/a-bundle', 200)]);
+  assert.deepEqual(copy(chosen.map(r => r[0] + ' ' + r[2]).sort()), ['20160601000000 home', '20160601010000 books', '20160602000000 books-bundle', '20160603000000 books-bundle', '20210301100000 home', '20210302000000 books-bundle'],
+    'per day the home page (else the best other page); before 2019 also the books page and the largest capture of each book bundle page');
+  fs.rmSync(dir, {recursive: true, force: true});
+});

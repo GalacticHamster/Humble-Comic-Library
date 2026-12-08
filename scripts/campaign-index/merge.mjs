@@ -61,8 +61,8 @@ export function merge(captures) {
 
 export const HEADER = `/* Humble Library: historical Humble Bundle campaign dates (generated; do not edit).
 
-   Built by scripts/campaign-index/build.mjs from Internet Archive (web.archive.org) captures of
-   Humble Bundle's public landing pages. It holds factual campaign metadata only: bundle names,
+   Built by scripts/campaign-index/build.mjs from Common Crawl (commoncrawl.org) and Internet
+   Archive (web.archive.org) captures of Humble Bundle's public pages. It holds factual campaign metadata only: bundle names,
    Humble's bundle identifiers, and campaign start and end dates. No page content, images or
    descriptions are included, and no personal purchase records. Humble Library uses these dates
    only to name download folders when no purchase date is known; it makes no network requests for
