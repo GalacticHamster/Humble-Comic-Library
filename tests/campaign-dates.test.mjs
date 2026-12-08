@@ -163,6 +163,7 @@ test('the packaged index loads, holds only campaign facts in the documented colu
 import zlib from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {pageKind, warcBody, createCommonCrawl} from '../scripts/campaign-index/commoncrawl.mjs';
 test('Common Crawl: page kinds, WARC records and the captures read per crawl', () => {
   assert.deepEqual(['https://www.humblebundle.com/', 'https://www.humblebundle.com/books?partner=x', 'https://www.humblebundle.com/books/ghosts-comics-bundle', 'https://www.humblebundle.com/store/x', 'https://www.humblebundle.com/books/a/b', 'https://www.humblebundle.com/login', 'not a url'].map(pageKind),
@@ -179,4 +180,46 @@ test('Common Crawl: page kinds, WARC records and the captures read per crawl', (
   assert.deepEqual(copy(chosen.map(r => r[0] + ' ' + r[2]).sort()), ['20160601000000 home', '20160601010000 books', '20160602000000 books-bundle', '20160603000000 books-bundle', '20210301100000 home', '20210302000000 books-bundle'],
     'per day the home page (else the best other page); before 2019 also the books page and the largest capture of each book bundle page');
   fs.rmSync(dir, {recursive: true, force: true});
+});
+test('Common Crawl: the static capture index is searched for Humble captures, including those at block edges', async () => {
+  // A synthetic crawl: index blocks of four sorted capture lines; Humble's captures straddle blocks.
+  const keys = [];
+  for (let i = 0; i < 3003; i++) keys.push(`com,aaa${String(i).padStart(4, '0')})/ 20210301000000`);
+  for (let i = 0; i < 25; i++) keys.push(`com,humblebundle)/${['', 'books', 'books/x-bundle', 'store/item', 'games'][i % 5]} 202103${String(1 + i).padStart(2, '0')}000000`);
+  for (let i = 0; i < 3000; i++) keys.push(`com,zzz${String(i).padStart(4, '0')})/ 20210301000000`);
+  const urlOf = k => { const p = k.split(' ')[0].split(')/')[1]; return 'https://www.humblebundle.com/' + p; };
+  const line = k => `${k} {"url": "${k.startsWith('com,humblebundle') ? urlOf(k) : 'https://example.com/'}", "status": "200", "mime": "text/html", "length": "10", "offset": "5", "filename": "crawl-data/x.warc.gz"}`;
+  let shard = Buffer.alloc(0), cluster = '';
+  for (let i = 0; i < keys.length; i += 4) {
+    const block = zlib.gzipSync(keys.slice(i, i + 4).map(line).join('\n') + '\n');
+    cluster += `${keys[i]}\tcdx-00000.gz\t${shard.length}\t${block.length}\t${i / 16 + 1}\n`;
+    shard = Buffer.concat([shard, block]);
+  }
+  const files = {'cluster.idx': Buffer.from(cluster, 'latin1'), 'cdx-00000.gz': shard};
+  assert(files['cluster.idx'].length > 3 * 8192, 'large enough for the binary search to run');
+  assert.notEqual(3003 % 4, 0, 'Humble captures begin inside a block');
+  const saved = globalThis.fetch;
+  globalThis.fetch = async (url, {headers}) => {
+    const name = url.split('/').pop(), data = files[name];
+    if (!data) return new Response('', {status: 404});
+    const [, a, b] = /bytes=(\d+)-(\d+)/u.exec(headers.range);
+    return new Response(data.subarray(+a, Math.min(data.length, +b + 1)), {status: 206, headers: {'content-range': `bytes ${a}-${b}/${data.length}`}});
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-cc-test-'));
+  try {
+    const rows = await createCommonCrawl({cache: dir, pace: 0}).captures('CC-TEST');
+    // 25 Humble captures, of which the store pages (5) are not campaign pages.
+    assert.equal(rows.length, 20);
+    assert.deepEqual(copy([...new Set(rows.map(r => r[2]))].sort()), ['books', 'books-bundle', 'games', 'home']);
+    assert.equal(rows[0][0], '20210301000000'); assert.equal(rows.at(-1)[0], '20210325000000');
+    assert.deepEqual(copy(rows[0].slice(3)), ['crawl-data/x.warc.gz', 5, 10]);
+    // Negative control: reading only blocks that start with Humble's key misses the captures at the
+    // end of the block before them.
+    const src = fs.readFileSync(new URL('../scripts/campaign-index/commoncrawl.mjs', import.meta.url), 'utf8'), from = '          blocks.push({ key, cdx, offset: +offset, length: +length });';
+    assert.equal(src.split(from).length, 2);
+    const alt = path.join(dir, 'commoncrawl-altered.mjs');
+    fs.writeFileSync(alt, src.replace(from, '          if (key.startsWith(PREFIX)) blocks.push({ key, cdx, offset: +offset, length: +length });'));
+    const broken = await (await import(pathToFileURL(alt).href)).createCommonCrawl({cache: path.join(dir, 'b'), pace: 0}).captures('CC-TEST');
+    assert(broken.length < 20, 'the altered search loses captures: ' + broken.length);
+  } finally { globalThis.fetch = saved; fs.rmSync(dir, {recursive: true, force: true}); }
 });

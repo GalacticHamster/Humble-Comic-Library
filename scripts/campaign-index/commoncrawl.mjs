@@ -42,9 +42,9 @@ export function createCommonCrawl({ cache, pace = 1500 }) {
     for (let n = 0; ; n++) {
       const wait = last + pace - Date.now(); if (wait > 0) await sleep(wait);
       last = Date.now(); requests++;
-      let status = 0, body = null;
-      try { const r = await fetch(url, { headers: { 'user-agent': AGENT, ...headers }, signal: AbortSignal.timeout(180000) }); status = r.status; body = Buffer.from(await r.arrayBuffer()); } catch { status = 0; }
-      if (status === 200 || status === 206 || status === 404) return { status, body };
+      let status = 0, body = null, range = null;
+      try { const r = await fetch(url, { headers: { 'user-agent': AGENT, ...headers }, signal: AbortSignal.timeout(180000) }); status = r.status; range = r.headers.get("content-range"); body = Buffer.from(await r.arrayBuffer()); } catch { status = 0; }
+      if (status === 200 || status === 206 || status === 404) return { status, body, range };
       if (n >= 4) return { status, body: null };
       const pause = [30, 60, 120, 300][n]; console.log(`  Common Crawl ${status || 'network error'}; retrying in ${pause} s`); await sleep(pause * 1000);
     }
@@ -62,23 +62,66 @@ export function createCommonCrawl({ cache, pace = 1500 }) {
   }
   // Humble landing and bundle page captures of one crawl (cached; a crawl never changes once
   // published, so a complete list is fetched once).
+  //
+  // The list comes from the crawl's static capture index on data.commoncrawl.org (the query server
+  // index.commoncrawl.org is frequently overloaded): cluster.idx, sorted by SURT key, names the
+  // compressed index block holding each run of about 3,000 captures. A binary search over
+  // cluster.idx with small range reads finds the blocks for "com,humblebundle)/"; only those blocks
+  // are read.
+  const PREFIX = 'com,humblebundle)/', UPPER = 'com,humblebundle)0';   // '0' follows '/'
   async function captures(crawl) {
     const file = path.join(dir, crawl + '.json');
     if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
-    const base = `https://index.commoncrawl.org/${crawl}-index?url=www.humblebundle.com/&matchType=prefix&output=json`;
-    const info = await get(base + '&showNumPages=true');
-    if (info.status === 404) { fs.writeFileSync(file, '[]'); return []; }
-    if (info.status !== 200) return null;
-    let pages = 1; try { pages = JSON.parse(info.body.toString('utf8')).pages ?? 1; } catch { /* no captures */ return null; }
+    const base = `https://data.commoncrawl.org/cc-index/collections/${crawl}/indexes/`;
+    const head = await get(base + 'cluster.idx', { range: 'bytes=0-0' });
+    if (head.status === 404) { fs.writeFileSync(file, '[]'); return []; }
+    const size = Number((/\/(\d+)$/u.exec(head.range ?? '') ?? [])[1]);
+    if (head.status !== 206 || !size) return null;
+    // The first complete line at or after pos: [line, start, end] (null at the end of the file).
+    const CHUNK = 8192;
+    async function lineAt(pos) {
+      const { status, body } = await get(base + 'cluster.idx', { range: `bytes=${pos}-${Math.min(size, pos + CHUNK) - 1}` });
+      if (status !== 206 || !body) throw Error('read');
+      const text = body.toString('latin1'), a = pos === 0 ? 0 : text.indexOf('\n') + 1, b = text.indexOf('\n', a);
+      if (a <= 0 && pos !== 0 || b < 0) return null;
+      return [text.slice(a, b), pos + a, pos + b + 1];
+    }
+    const keyOf = line => line.split('\t')[0];
+    let blocks;
+    try {
+      // Largest line start whose key sorts before the prefix: the block that may hold its first captures.
+      let lo = 0, hi = size, start = 0;
+      while (hi - lo > CHUNK) {
+        const mid = Math.floor((lo + hi) / 2), l = await lineAt(mid);
+        if (!l || keyOf(l[0]) >= PREFIX) hi = mid; else { lo = mid; start = l[1]; }
+      }
+      // Read forward from there until a block starts at or after the end of the prefix.
+      blocks = [];
+      let pos = start, done = false;
+      while (!done && pos < size) {
+        const { status, body } = await get(base + 'cluster.idx', { range: `bytes=${pos}-${Math.min(size, pos + 65536) - 1}` });
+        if (status !== 206 || !body) throw Error('read');
+        const text = body.toString('latin1'), lines = text.split('\n'), complete = pos + 65536 >= size ? lines : lines.slice(0, -1);
+        for (const line of complete) {
+          if (!line) continue;
+          const [key, cdx, offset, length] = line.split('\t');
+          if (key >= UPPER) { done = true; break; }
+          blocks.push({ key, cdx, offset: +offset, length: +length });
+        }
+        pos += complete.reduce((n, l) => n + Buffer.byteLength(l, 'latin1') + 1, 0);
+        if (complete.length === 0) break;
+      }
+    } catch { return null; }
+    // The last block before the prefix may hold Humble captures only at its end; read it too.
     const rows = [];
-    for (let p = 0; p < pages; p++) {
-      const { status, body } = await get(`${base}&fl=timestamp,url,status,mime,length,offset,filename&page=${p}`);
-      if (status === 404) continue;
-      if (status !== 200) return null;   // incomplete: retried on a later run
-      for (const line of body.toString('utf8').split('\n')) {
-        let r; try { r = JSON.parse(line); } catch { continue; }
+    for (const b of blocks) {
+      const { status, body } = await get(base + b.cdx, { range: `bytes=${b.offset}-${b.offset + b.length - 1}` });
+      if (status !== 206 || !body) return null;   // incomplete: retried on a later run
+      for (const line of zlib.gunzipSync(body).toString('utf8').split('\n')) {
+        if (!line.startsWith(PREFIX)) continue;
+        let r; try { r = JSON.parse(line.slice(line.indexOf('{'))); } catch { continue; }
         const kind = pageKind(r.url);
-        if (r.status === '200' && kind && (!r.mime || /html/u.test(r.mime))) rows.push([r.timestamp, r.url, kind, r.filename, +r.offset, +r.length]);
+        if (r.status === '200' && kind && (!r.mime || /html/u.test(r.mime))) rows.push([line.split(' ')[1], r.url, kind, r.filename, +r.offset, +r.length]);
       }
     }
     rows.sort((a, b) => a[0] < b[0] ? -1 : 1);
