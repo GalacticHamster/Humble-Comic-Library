@@ -58,6 +58,18 @@ const guard = createGuard(policy.policy);
 // config.args: only for a synthetic dry run (provider hosts mapped to a local server).
 const session = await openSession({browser: 'chrome', profile, extension, downloads, headless: config.headless === true, log, args: config.args ?? []});
 log('browser open; extension ' + session.extensionId);
+// After the package files were replaced in place: Chrome keeps the installed background worker's cached
+// scripts on a relaunch, and loading the same path again re-registers it with the new files (persisting
+// to the next launch). This mode does only that, with the limits observing, then closes the browser.
+if (config.upgradeOnly === true) {
+  const guardOnly = createGuard(policy.policy);
+  let closingUpgrade = false;
+  const watch = enforce(session, guardOnly, {destinations: [downloads], revoke: false, traffic: true, log, until: async () => closingUpgrade});
+  await pause(1500); await session.driver.send('Extensions.loadUnpacked', {path: extension}); log('extension loaded again from its path');
+  await pause(4000); closingUpgrade = true; const s = await watch;
+  log('upgrade launch: starts ' + s.starts + ', violations ' + s.violations.length);
+  await session.close(); process.exit(s.starts || s.violations.length ? 1 : 0);
+}
 const ext = (expression, options) => session.observerEval(expression, options);
 const msg = (op, payload = {}) => ext(`chrome.runtime.sendMessage(${JSON.stringify({type: 'HCL_DL', op, ...payload})}).then(r => r && r.ok ? { ok: true, result: r.result } : { ok: false, error: r ? r.error : 'no reply' })`);
 let phase = {name: 'pre-authentication', startedAt: Date.now(), budget: config.budgets.authentication}, stopped = null, operation = null;
@@ -134,6 +146,8 @@ async function haltOperations(reason) {
 // ------------------------------------------------------------------ commands
 const OPS = {
   async status() { return {phase, stopped, operation, guard: summary(), accounting, hb: await hbState(), panel: await panel().catch(() => null), tabs: (await session.targets()).filter(t => t.type === 'page').map(t => { try { const u = new URL(t.url); return u.protocol === 'chrome-extension:' ? 'extension:' + u.pathname : u.host + (u.host === 'www.humblebundle.com' ? scrub(u.pathname) : ''); } catch { return '?'; } }), initiators: session.initiators}; },
+  // Which background code runs: the 6B.1 build reports purchase date sources in its inventory.
+  async 'code-check'() { const r = await msg('inventory'); return { reachable: r.ok, reportsDateSource: r.ok ? Object.hasOwn(r.result.purchases[0] ?? {}, 'dateSource') : null }; },
   async manifest() { return ext(`(() => { const m = chrome.runtime.getManifest(); return { name: m.name, version: m.version, version_name: m.version_name, permissions: m.permissions, optional: m.optional_permissions ?? null, hosts: m.host_permissions ?? null, id: chrome.runtime.id }; })()`); },
   async storageKeys() { return ext(`chrome.storage.local.get(null).then(v => Object.fromEntries(Object.entries(v).map(([k, x]) => [k, Array.isArray(x) ? 'array:' + x.length : x === null ? 'null' : typeof x])))`); },
   async 'pause-all'() { await ext(`document.getElementById('dl-pause-all').click(), true`, {userGesture: true}); await pause(1500); return hbState(); },
