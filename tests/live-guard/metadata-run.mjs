@@ -198,9 +198,96 @@ const OPS = {
     const file = join(evidence, 'screenshots', name + '.png'); await mkdir(join(evidence, 'screenshots'), {recursive: true}); await writeFile(file, Buffer.from(shot.data, 'base64')); return {file};
   },
   async eval({expression}) { return ext(expression); },
+  // Adds historical order records (purchases and their titles) from an HB library backup through the
+  // extension's own restore, after checking that the backup's Humble account is the bound one. Only
+  // those records are restored: its Library observations, reminders, wishlist and settings are left out.
+  async 'restore-history'({path}) {
+    const backup = JSON.parse(await readFile(path, 'utf8')), scope = backup.libraryEntitlements?.scopes?.find(s => String(s.localAccountId).toLowerCase() === String(backup.accountId).toLowerCase());
+    if (!scope) throw Error('The backup has no Humble account scope to compare.');
+    const options = await session.openPage(`chrome-extension://${session.extensionId}/options.html`);
+    for (let n = 0; n < 100 && !await session.pageEval(options.session, 'Boolean(globalThis.HumbleComicLibrary?.storageRequest)').catch(() => false); n++) await pause(100);
+    const minimal = {version: backup.version, exportedAt: backup.exportedAt, items: backup.items, purchases: backup.purchases};
+    const result = await session.pageEval(options.session, `(async () => {
+      const digest = async v => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v))), b => b.toString(16).padStart(2, '0')).join('');
+      const s = await chrome.storage.local.get({ humbleAccountId: null, libraryEntitlements: { version: 1, scopes: [] }, libraryItems: [], purchaseSummaries: [] });
+      const bound = s.libraryEntitlements.scopes.find(x => x.localAccountId === s.humbleAccountId);
+      if (!bound || await digest(bound.principalId + '|' + bound.userId) !== ${JSON.stringify(createHash('sha256').update(scope.principalId + '|' + scope.userId).digest('hex'))}) return { refused: 'another Humble account' };
+      const backup = { ...${JSON.stringify(minimal)}, accountId: s.humbleAccountId };
+      HumbleComicLibrary.restoreBackupState(backup);
+      const before = { items: s.libraryItems.length, purchases: s.purchaseSummaries.length, observations: bound.observations.length };
+      const r = await HumbleComicLibrary.storageRequest('restore', backup);
+      const after = await chrome.storage.local.get({ libraryItems: [], purchaseSummaries: [], libraryEntitlements: { scopes: [] }, humbleAccountId: null, profileArchives: [] });
+      return { before, after: { items: after.libraryItems.length, purchases: after.purchaseSummaries.length, observations: after.libraryEntitlements.scopes.find(x => x.localAccountId === after.humbleAccountId)?.observations.length ?? null, sameAccount: after.humbleAccountId === s.humbleAccountId, archives: after.profileArchives.length }, restore: r };
+    })()`);
+    await session.driver.send('Target.closeTarget', {targetId: options.targetId}).catch(() => {});
+    return result;
+  },
+  // The Backup view, ready for the person to choose a folder: Quick level, a new location.
+  async 'backup-prepare'({label = 'Backup drive'}) {
+    return ext(`(async () => { document.querySelector('[data-view="backup"]').click(); await new Promise(r => setTimeout(r, 1500));
+      const level = document.getElementById('dl-backup-level'); level.value = 'quick'; level.dispatchEvent(new Event('change', { bubbles: true }));
+      const loc = document.getElementById('dl-backup-location'); loc.value = '__new'; loc.dispatchEvent(new Event('change', { bubbles: true }));
+      document.getElementById('dl-backup-label').value = ${JSON.stringify(label)}; return { level: level.value, location: loc.value }; })()`);
+  },
+  // The review of a check, as counts (no file or folder names except recognized-folder date shapes).
+  async 'backup-review'() { return ext(REVIEW); },
+  // Saves a reviewed check with the chosen coverage (only after the person approved it).
+  async 'backup-save'({coverage = 'partial', categories = [], allFormats = false, keepFolders = true, keepLayout = false}) {
+    return ext(`(async () => {
+      if (!HumbleBackupView.review) return { saved: false, reason: 'no review' };
+      document.querySelector('input[name="dl-backup-coverage"][value=${JSON.stringify(coverage)}]').click();
+      for (const x of document.querySelectorAll('#dl-backup-coverage-types input')) x.checked = ${JSON.stringify(categories)}.includes(x.value);
+      document.getElementById('dl-backup-coverage-all-formats').checked = ${allFormats === true};
+      document.getElementById('dl-backup-coverage').dispatchEvent(new Event('change', { bubbles: true }));
+      document.getElementById('dl-backup-keep-folders').checked = ${keepFolders === true}; document.getElementById('dl-backup-keep-layout').checked = ${keepLayout === true};
+      await new Promise(r => setTimeout(r, 500)); const counts = HumbleBackupView.review.rows.reduce((m, x) => (m[x.state] = (m[x.state] ?? 0) + 1, m), {});
+      document.getElementById('dl-backup-apply').click();
+      for (let n = 0; n < 600 && !/Saved \\d/u.test(document.getElementById('dl-backup-progress').textContent); n++) await new Promise(r => setTimeout(r, 100));
+      return { counts, progress: document.getElementById('dl-backup-progress').textContent.replace(/“[^”]*”/gu, '“…”') }; })()`);
+  },
+  // A bounded investigation of the provider's purchase-level dates: reads each purchase page in the
+  // Humble tab, at most one at a time and spacingMs apart, and returns only the date fields found.
+  async 'date-probe'({path, spacingMs = 2000, max = 15}) {
+    const sample = JSON.parse(await readFile(path, 'utf8')).slice(0, max), ids = sample.map(s => s.parentId);
+    const found = await panelEval(`(async () => { const ids = ${JSON.stringify(ids)}, out = [];
+      for (const [i, id] of ids.entries()) {
+        if (i) await new Promise(r => setTimeout(r, ${Number(spacingMs)}));
+        const r = await fetch('/home/library/' + encodeURIComponent(id), { credentials: 'same-origin', redirect: 'manual', cache: 'no-store', headers: { Accept: 'text/html' } });
+        if (r.status !== 200) { out.push({ i, status: r.status || r.type }); break; }
+        const t = (await r.text()).replace(/\\\\"/gu, '"'), at = t.indexOf('"userLibraryItem"'), part = at >= 0 ? t.slice(at, at + 200000) : t;
+        const pick = k => { const m = new RegExp('"' + k + '":"([^"]{4,40})"').exec(part); return m ? m[1] : null; };
+        out.push({ i, status: 200, releaseDate: pick('releaseDate'), choiceDate: pick('choiceDate'), type: pick('type'), anchored: at >= 0 });
+      } return out; })()`);
+    return found.map(x => ({...x, purchasedAt: sample[x.i]?.at ?? null, parentType: sample[x.i]?.type ?? null}));
+  },
+  // An expression in the Humble tab's own page context (a bounded investigation the driver paces;
+  // the guard counts its requests as page traffic, so the driver's caller reports them).
+  async 'humble-eval'({expression}) { return panelEval(expression); },
   async close() { closing = true; return {closing: true}; }
 };
 let pilot = [], closing = false;
+
+// The Backup view's current review as counts: states and reasons, how files matched, recognized
+// purchase folders, and what each coverage choice would mark missing. Folder names are reduced to
+// their date shape (YYMMDD_, 000000_, none).
+const REVIEW = `(() => {
+  const r = HumbleBackupView.review, B = LibraryDownloadBackup; if (!r) return null;
+  const tally = (list, key) => list.reduce((m, x) => { const k = String(key(x)); m[k] = (m[k] ?? 0) + 1; return m; }, {});
+  const found = r.found, wanted = found.filter(x => x.wanted), located = found.filter(x => x.state === 'located');
+  const shape = name => /^0{6}_/u.test(name) ? '000000_' : /^\\d{6}_/u.test(name) ? 'YYMMDD_' : /^\\d{8}_/u.test(name) ? 'YYYYMMDD_' : /^\\d{4}-\\d{2}-\\d{2}_/u.test(name) ? 'YYYY-MM-DD_' : 'no date';
+  const folders = r.folders ?? B.recognizedFolders(found);
+  const modes = {}; for (const [name, c] of [['partial (default)', { mode: 'partial' }], ['purchases found here', { mode: 'purchases' }], ['complete place', { mode: 'complete' }], ['complete place, all formats', { mode: 'complete', formats: 'all' }]])
+    modes[name] = tally(B.applyCoverage(found, c).filter(x => x.wanted || c.formats === 'all'), x => x.state);
+  return { complete: r.complete, level: r.level, localFiles: HumbleBackupView.source?.entries?.length ?? null, partialTransfers: r.partial.length, ignoredFolders: r.ignored, rejected: r.rejected, truncated: r.truncated,
+    scope: r.scope ? { place: r.scope.prefix ? 'folder of the library (' + r.scope.prefix.split('/').length + ' levels)' : 'whole library', offsetLevels: r.scope.offset ? r.scope.offset.split('/').length : 0 } : null, coverage: r.coverage,
+    expectedFiles: found.length, preferredFiles: wanted.length, purchases: new Set(found.map(x => x.purchaseId)).size, purchasesWithFileFound: new Set(found.filter(x => ['located', 'probable', 'needs-checksum', 'ambiguous', 'mismatch'].includes(x.state)).map(x => x.purchaseId)).size,
+    states: tally(found, x => x.state), preferredStates: tally(wanted, x => x.state), reasons: tally(found.filter(x => x.state !== 'located'), x => x.state + ': ' + x.reason),
+    locatedBy: tally(located, x => x.match), expectedPathFolderDate: tally(located.filter(x => x.match === 'expected-path'), x => x.folderExact ? 'same name and date' : 'date differs or absent'),
+    localFolderDateShapes: tally(located.filter(x => x.folder), x => shape(x.folder.name)), sizes: tally(found.filter(x => x.state !== 'unknown' && x.state !== 'missing'), x => x.size),
+    nameKinds: tally(found.filter(x => x.nameKind), x => x.nameKind), equivalentContent: found.filter(x => x.equivalent).length, providerEmptyFiles: found.filter(x => x.expectedSize === 0).length,
+    byType: tally(wanted, x => x.contentType + ': ' + x.state), recognizedPurchaseFolders: folders.length, recognizedFolderDateShapes: tally(folders, f => shape(f.folder)), recognizedLayouts: Object.keys(tally(folders, f => f.layout)).length,
+    missingByCoverage: modes };
+})()`;
 
 // File and purchase quality from the download database, for the active account (counts only).
 function QUALITY(only) {
