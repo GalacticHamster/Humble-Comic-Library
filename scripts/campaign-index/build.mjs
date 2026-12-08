@@ -56,12 +56,13 @@ const latest = new Map(); for (const r of results) latest.set(r.page + '@' + r.t
 const attempts = new Map(); for (const r of results) if (r.status !== 'ok') attempts.set(r.page + '@' + r.ts, (attempts.get(r.page + '@' + r.ts) ?? 0) + 1);
 const record = r => { fs.appendFileSync(LOG, JSON.stringify(r) + '\n'); latest.set(r.page + '@' + r.ts, r); if (r.status !== 'ok') attempts.set(r.page + '@' + r.ts, (attempts.get(r.page + '@' + r.ts) ?? 0) + 1); };
 
-let requests = 0, blocks = 0, lastRequest = 0;
+let requests = 0, blocks = 0, lastRequest = 0, okRun = 0;
 const pace = PACE;
 const BACKOFF = [60, 300, 900, 1800, 3600, 3600];
 // One paced request. A network error is retried once at once (a kept-alive connection the archive
 // closed between requests fails on reuse; the retry opens a new one). Throttling (429/503, or a
-// network error again) pauses for increasing periods and retries; after six consecutive pauses the
+// network error again) pauses for increasing periods (reset after 10 answered requests in a row)
+// and retries; after six such pauses the
 // run stops (the cache keeps the progress).
 async function get(url) {
   let retried = false;
@@ -77,10 +78,12 @@ async function get(url) {
     retried = false;
     if (status === 429 || status === 0 || status === 503) {
       if (blocks >= BACKOFF.length) throw Error('The archive keeps refusing requests; stopping. Run again later to resume.');
+      okRun = 0;
       const pause = Math.max(BACKOFF[blocks++], retryAfter); console.log(`  archive throttling (${status || cause || 'network error'}); pausing ${pause / 60} min`);
       await sleep(pause * 1000); continue;
     }
-    blocks = 0;
+    // The escalation resets only after 10 consecutive answered requests.
+    if (++okRun >= 10) blocks = 0;
     return { status, body };
   }
 }

@@ -87,8 +87,8 @@ node scripts/campaign-index/build.mjs --reextract  # re-read kept unrecognized p
   category, so game and software pages are also sampled every second slot. At most three requests
   are spent per slot and category; a failed capture is retried in later runs, up to three times.
 - **Pacing.** One request at a time, 8 s apart by default (`--pace`). On throttling (HTTP 429/503 or
-  reset connections) the builder pauses for 1, 5, 15, 30 and 60 minutes, escalating only while
-  refusals are consecutive; after six consecutive pauses it stops. A later run resumes from the
+  reset connections) the builder pauses for 1, 5, 15, 30 and 60 minutes, escalating until 10
+  requests in a row are answered; after six such pauses it stops. A later run resumes from the
   cache. A network error is retried once at once on a new connection first. A slower pace did not
   reduce the archive's resets in practice; the archive sustained about four captures a minute.
 - **Incremental updates.** Capture lists older than 7 days are extended with captures newer than
