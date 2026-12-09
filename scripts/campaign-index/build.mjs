@@ -28,6 +28,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import zlib from 'node:zlib';
+import https from 'node:https';
 import { extract, captureTime } from './extract.mjs';
 import { merge, render } from './merge.mjs';
 import { createCommonCrawl } from './commoncrawl.mjs';
@@ -112,6 +113,23 @@ async function commonCrawl() {
 }
 
 // ------------------------------------------------------------------ Wayback Machine
+// A plain HTTPS GET with minimal headers, following redirects. The Wayback Machine answered Node's
+// fetch() (browser-style headers such as sec-fetch-mode) with HTTP 429 while serving the same
+// request from a plain client.
+function plainGet(url, hops = 0) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { headers: { 'user-agent': AGENT, accept: '*/*' }, timeout: 120000 }, res => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && hops < 5) {
+        res.resume(); resolve(plainGet(new URL(res.headers.location, url).href, hops + 1)); return;
+      }
+      const chunks = []; res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8'), retryAfter: Number(res.headers['retry-after']) || 0 }));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(Object.assign(Error('timeout'), { code: 'ETIMEDOUT' })));
+    req.on('error', reject);
+  });
+}
 let requests = 0, blocks = 0, lastRequest = 0, okRun = 0;
 const BACKOFF = [60, 300, 900, 1800, 3600, 3600];
 // One paced request. A network error is retried once at once (a kept-alive connection the archive
@@ -124,10 +142,7 @@ async function get(url) {
     const wait = lastRequest + PACE - Date.now(); if (wait > 0 && !retried) await sleep(wait);
     lastRequest = Date.now(); requests++;
     let status = 0, body = '', retryAfter = 0, cause = '';
-    try {
-      const r = await fetch(url, { headers: { 'user-agent': AGENT }, signal: AbortSignal.timeout(120000), redirect: 'follow' });
-      status = r.status; retryAfter = Number(r.headers.get('retry-after')) || 0; body = await r.text();
-    } catch (e) { status = 0; cause = e.cause?.code ?? e.cause?.message ?? e.message; }
+    try { ({ status, body, retryAfter } = await plainGet(url)); } catch (e) { status = 0; cause = e.code ?? e.message; }
     if (status === 0 && !retried) { retried = true; console.log(`  network error (${cause}); retrying on a new connection`); await sleep(2000); continue; }
     retried = false;
     if (status === 429 || status === 0 || status === 503) {
