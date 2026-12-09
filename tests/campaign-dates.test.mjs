@@ -110,6 +110,12 @@ test('the builder reads all-bundle JSON pages, 2015-2018 models and 2014 countdo
   const other = `<title>Humble eBook Bundle 5 (pay what you want and help charity)</title><script>var timing = {"start": 1301300000, "end": 1302509600};</script>`;
   assert.deepEqual(copy(extract(other, '20140607114934').campaigns.map(c => [c.precision, new Date(c.start).toISOString().slice(0, 10)])), [['sighting', '2014-06-07']]);
   assert.equal(extract('<title>Books</title><div>shell</div>', '20240601000000').mode, 'none');
+  // 2018 home pages: an array of live bundles with end dates only, read as sightings at the capture
+  // time (no start is inferred); a bundle that already ended is not live.
+  const mosaic = `<script>var mosaic = [{"products": [{"machine_name": "a_bookbundle", "tile_name": "Humble Book Bundle: A", "end_date": "2018-01-23T19:00:00"}, {"machine_name": "b_bundle", "tile_name": "Humble B Bundle", "end_date": "2018-01-20T19:00:00"}, {"machine_name": "old_bundle", "tile_name": "Humble Old Bundle", "end_date": "2017-12-01T19:00:00"}]}];</script>`;
+  const m18 = extract(mosaic, '20180110023754');
+  assert.equal(m18.mode, 'json');
+  assert.deepEqual(copy(m18.campaigns.map(c => [c.name, c.precision, new Date(c.start).toISOString().slice(0, 10)])), [['Humble Book Bundle: A', 'sighting', '2018-01-10'], ['Humble B Bundle', 'sighting', '2018-01-10']]);
   assert.equal(titleBundle('<title>Humble Bundle | Pay what you want</title>'), null);
   // 2012-2013 titles: "The Humble eBook Bundle (pay what you want and help charity)".
   assert.equal(titleBundle('<title>The Humble eBook Bundle (pay what you want and help charity)</title>'), 'Humble eBook Bundle');

@@ -44,8 +44,9 @@ function* jsonValues(html) {
   for (const m of html.matchAll(/<script\b[^>]*type=["']application\/(?:ld\+)?json["'][^>]*>([\s\S]*?)<\/script>/giu)) {
     try { yield JSON.parse(m[1]); } catch { /* not JSON */ }
   }
-  // Object literals assigned in scripts (window.models.x = {...}; var timing = {...}).
-  for (const m of html.matchAll(/=\s*(\{)/gu)) {
+  // Object and array literals assigned in scripts (window.models.x = {...}; var timing = {...};
+  // var mosaic = [...] on 2018 home pages).
+  for (const m of html.matchAll(/=\s*([{[])/gu)) {
     const i = m.index + m[0].length - 1, j = balancedEnd(html, i);
     if (j < 0 || j - i < 10) continue;
     try { yield JSON.parse(html.slice(i, j + 1)); } catch { /* not JSON */ }
@@ -85,6 +86,13 @@ export function extract(html, ts) {
   for (const v of jsonValues(html)) collect(v, found);
   const byKey = new Map();
   for (const c of found) {
+    // 2018 pages list live bundles with an end date only: on sale at the capture time (a sighting;
+    // no start is inferred from the end).
+    if (c.start === null && c.end !== null && c.machine && c.end >= at - DAY) {
+      const k = c.machine + '|seen';
+      if (!byKey.has(k)) byKey.set(k, { ...c, start: at, end: at, precision: 'sighting' });
+      continue;
+    }
     if (c.start === null || c.end === null || c.end < c.start || c.end - c.start > 400 * DAY) continue;
     const k = (c.machine ?? c.name) + '|' + Math.round(c.start / DAY);
     if (!byKey.has(k)) byKey.set(k, { ...c, precision: 'window' });
@@ -104,6 +112,7 @@ export function extract(html, ts) {
     }
   }
   const campaigns = [...byKey.values()];
-  const mode = campaigns.some(c => c.precision === 'window' && c.machine) && campaigns.length > 1 ? 'json' : campaigns.length ? 'title' : 'none';
+  // 'json': the page lists the live bundles (several with Humble identifiers).
+  const mode = campaigns.filter(c => c.machine).length > 1 ? 'json' : campaigns.length ? 'title' : 'none';
   return { mode, campaigns };
 }
