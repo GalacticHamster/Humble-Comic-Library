@@ -160,8 +160,9 @@ async function wayback() {
   const lists = new Map();
   for (const p of PAGES) lists.set(p.id, await captureList(p));
   const slots = Math.ceil((Date.now() - SINCE) / (STEP * DAY)), byPage = new Map(PAGES.map(p => [p.id, p]));
-  // Usable results of both sources by time, for slot completion.
-  const usable = () => [...latest.values()].filter(r => r.status === 'ok' && r.mode !== 'none').map(r => ({ r, t: captureTime(r.ts) }));
+  // Usable results of both sources by time, for slot completion. A bundle's own page naming only
+  // that bundle says nothing about what was on sale when it was captured.
+  const usable = () => [...latest.values()].filter(r => r.status === 'ok' && (r.mode === 'json' || (r.mode === 'title' && !String(r.page).endsWith('-bundle')))).map(r => ({ r, t: captureTime(r.ts) }));
   let pool = usable(), fetched = 0;
   for (let s = 0; s < slots && requests < MAX; s++) {
     const from = SINCE + s * STEP * DAY, to = from + STEP * DAY;

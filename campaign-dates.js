@@ -7,8 +7,9 @@
 
    A name gets a date only when the index associates it with exactly one campaign:
    - the full name first (case, punctuation and "&"/"and" ignored);
-   - otherwise the distinctive part of the name, without "Humble ... Bundle:" and a trailing
-     "presented by"/"by" publisher, when that part is long enough and belongs to one campaign;
+   - otherwise the name without its "Humble ... Bundle:" prefix and a trailing "presented by"
+     publisher, when what remains is long enough and belongs to one campaign. A plain "by ..." is
+     kept: it is often part of the bundle's own name ("Science Fiction by REAL Scientists");
    - a name the index holds for campaigns starting more than 10 days apart (a rerun under the same
      name) is ambiguous and gets no date;
    - a campaign that started after the purchase was first found cannot be its campaign.
@@ -21,7 +22,7 @@
     .replace(/[‘’ʼ'`"“”]/gu, '').replace(/&/gu, ' and ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   const core = s => key(s)
     .replace(/^humble\s+(?:[\p{L}\p{N}]+\s+){0,3}?bundle\s+/u, '')
-    .replace(/\s+(?:presented\s+)?by\s+[\p{L}\p{N} ]+$/u, '')
+    .replace(/\s+presented\s+by\s+[\p{L}\p{N} ]+$/u, '')
     .replace(/\s+bundle$/u, '').trim();
   // The distinctive part must say enough to identify one campaign on its own.
   const distinctive = k => k.length >= 10 && k.split(' ').length >= 2;

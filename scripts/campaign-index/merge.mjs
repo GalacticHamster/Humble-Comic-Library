@@ -29,9 +29,11 @@ export function merge(captures) {
     out.push({ name: names[0], aliases: names.slice(1), machine: w.machine, start: w.start, end: w.end, category: w.category, precision: 'window' });
   }
   // 2. Title sightings without a window: runs of captures (a gap over 45 days starts a new run),
-  //    unless a windowed campaign of the same name covers them.
+  //    unless a windowed campaign of the same name covers them. Only landing pages count: they show
+  //    what is on sale at capture time, while a bundle's own page (page kind '*-bundle') stays
+  //    online after its campaign ended and would report it as live again.
   const sightings = new Map();
-  for (const cap of ok) for (const c of cap.campaigns ?? []) if (c.precision === 'sighting') {
+  for (const cap of ok) for (const c of cap.campaigns ?? []) if (c.precision === 'sighting' && !String(cap.page).endsWith('-bundle')) {
     const k = nameKey(c.name); if (!sightings.has(k)) sightings.set(k, { name: c.name, at: [] });
     sightings.get(k).at.push(captureTime(cap.ts));
   }
@@ -52,7 +54,7 @@ export function merge(captures) {
     for (const t of pts) { const s = t - 3.5 * DAY, e = t + 3.5 * DAY; if (r.length && s <= r.at(-1)[1]) r.at(-1)[1] = Math.max(r.at(-1)[1], e); else r.push([s, e]); }
     return r.map(([s, e]) => [day(s), day(e)]);
   };
-  const observed = { all: spans(c => c.mode === 'json'), live: spans(c => c.mode === 'json' || c.mode === 'title') };
+  const observed = { all: spans(c => c.mode === 'json'), live: spans(c => c.mode === 'json' || (c.mode === 'title' && !String(c.page).endsWith('-bundle'))) };
   return {
     campaigns: out.map(c => [c.name, c.aliases, c.machine, day(c.start), day(c.end), c.category, c.precision === 'window' ? 'w' : 's']),
     observed

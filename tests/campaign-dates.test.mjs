@@ -25,7 +25,12 @@ test('a bundle name with exactly one campaign is dated with the campaign start; 
 test('the distinctive part of a name matches only when it is long enough and belongs to one campaign', () => {
   const rows = [row('Humble Book Bundle: Ghostbusters Forever presented by IDW', '2016-06-01'), row('Humble Comics Bundle: Python', '2021-01-01'), row('Humble Book Bundle: Python by No Starch', '2022-01-01')];
   assert.deepEqual([look(rows, 'Humble Comics Bundle: Ghostbusters Forever').date, look(rows, 'Humble Comics Bundle: Ghostbusters Forever').match], ['2016-06-01', 'core']);
-  assert.equal(look(rows, 'Humble Software Bundle: Python by Someone').status, 'none', 'a one-word distinctive part is never used');
+  assert.equal(look(rows, 'Humble Software Bundle: Python presented by Someone').status, 'none', 'a one-word distinctive part is never used');
+  // A plain "by ..." is part of the name: a different "by" is a different bundle.
+  const sf = [row('Humble Book Bundle: Science Fiction by Start', '2019-06-05')];
+  assert.equal(look(sf, 'Humble Book Bundle: Science Fiction by REAL Scientists').status, 'none');
+  assert.equal(look(sf, 'Science Fiction by Start').date, '2019-06-05', 'the prefix alone may differ');
+  assert.equal(look([row('Humble Book Bundle: Creating Comics, Manga, & Animation', '2021-11-23')], 'Humble Book Bundle: Creating Comics, Manga, & Animation by Quarto').status, 'none');
 });
 test('a name used by several campaigns (a rerun) stays undated, and a campaign seen in two forms counts once', () => {
   assert.deepEqual(look([row('Humble Comics Bundle: Star Trek', '2015-03-01'), row('Humble Comics Bundle: Star Trek', '2019-08-01')], 'Humble Comics Bundle: Star Trek'), {status: 'ambiguous', count: 2});
@@ -33,7 +38,7 @@ test('a name used by several campaigns (a rerun) stays undated, and a campaign s
   const one = look([row('Humble eBook Bundle 4', '2014-05-28', {end: '2014-06-11'}), row('Humble eBook Bundle 4', '2014-06-02', {precision: 's'})], 'Humble eBook Bundle 4');
   assert.deepEqual([one.status, one.date, one.precision], ['dated', '2014-05-28', 'window']);
   // Distinctive parts shared by two campaigns.
-  assert.equal(look([row('Humble Book Bundle: Ghostbusters Forever', '2016-06-01'), row('Humble Comics Bundle: Ghostbusters Forever by IDW', '2020-06-01')], 'Humble RPG Bundle: Ghostbusters Forever').status, 'ambiguous');
+  assert.equal(look([row('Humble Book Bundle: Ghostbusters Forever', '2016-06-01'), row('Humble Comics Bundle: Ghostbusters Forever presented by IDW', '2020-06-01')], 'Humble RPG Bundle: Ghostbusters Forever').status, 'ambiguous');
 });
 test('a campaign that started after the purchase was first found is not its campaign, and a full-name match is never replaced by a weaker one', () => {
   const rows = [row('Humble Book Bundle: Ghostbusters Forever', '2026-12-01'), row('Humble Comics Bundle: Ghostbusters Forever', '2016-06-01')];
@@ -119,6 +124,8 @@ test('the builder merges captures into one campaign per window, keeps reruns apa
     {page: 'books', ts: '20240502000000', status: 'ok', mode: 'json', campaigns: [camp('Humble Book Bundle: A Shelf', 'ashelf', '2024-05-01', '2024-05-22')]},
     {page: 'books', ts: '20150101000000', status: 'ok', mode: 'title', campaigns: [camp('Humble eBook Bundle 9', null, '2015-01-01', '2015-01-01', 'sighting')]},
     {page: 'books', ts: '20150110000000', status: 'ok', mode: 'title', campaigns: [camp('Humble eBook Bundle 9', null, '2015-01-10', '2015-01-10', 'sighting')]},
+    // An expired bundle's own page, crawled a year later: not a sighting of a rerun.
+    {source: 'cc', page: 'books-bundle', url: 'https://www.humblebundle.com/books/ebook-bundle-9', ts: '20160110000000', status: 'ok', mode: 'title', campaigns: [camp('Humble eBook Bundle 9', null, '2016-01-10', '2016-01-10', 'sighting')]},
     {page: 'books', ts: '20150301000000', status: 'failed', mode: 'none', campaigns: [camp('Never', null, '2015-03-01', '2015-03-01', 'sighting')]}
   ];
   const r = merge(captures);
