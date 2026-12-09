@@ -123,7 +123,13 @@ function plainGet(url, hops = 0) {
         res.resume(); resolve(plainGet(new URL(res.headers.location, url).href, hops + 1)); return;
       }
       const chunks = []; res.on('data', c => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8'), retryAfter: Number(res.headers['retry-after']) || 0 }));
+      // Raw captures (id_) keep the original response's content encoding.
+      res.on('end', () => {
+        let body = Buffer.concat(chunks);
+        const enc = String(res.headers['content-encoding'] ?? '').toLowerCase();
+        try { if (enc === 'gzip' || enc === 'x-gzip') body = zlib.gunzipSync(body); else if (enc === 'deflate') body = zlib.inflateSync(body); else if (enc === 'br') body = zlib.brotliDecompressSync(body); } catch { /* not actually encoded */ }
+        resolve({ status: res.statusCode, body: body.toString('utf8'), retryAfter: Number(res.headers['retry-after']) || 0 });
+      });
       res.on('error', reject);
     });
     req.on('timeout', () => req.destroy(Object.assign(Error('timeout'), { code: 'ETIMEDOUT' })));
