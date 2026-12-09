@@ -52,7 +52,8 @@ for (const p of downloadable) {
   if (t && p.dateSource === 'campaign-date') {
     const start = Date.parse(m.date + 'T00:00:00Z'), end = Date.parse(m.end + 'T23:59:59Z');
     r.days = Math.round((t.at - start) / DAY);
-    r.inWindow = t.at >= start - DAY && t.at <= end + DAY;
+    // Only a stated window bounds the sale; a sighting span covers the captures that saw it.
+    r.inWindow = m.precision === 'window' ? t.at >= start - DAY && t.at <= end + DAY : null;
     // Wrong campaign: the purchase is far outside the campaign (before it, or long after it ended).
     const slack = m.precision === 'window' ? 3 : 45;
     r.wrong = t.at < start - slack * DAY || t.at > end + 60 * DAY;
@@ -69,7 +70,7 @@ function summary(list) {
     otherSource: scored.filter(r => r.source && r.source !== 'campaign-date').length,
     byMatch: dated.reduce((o, r) => (o[r.match] = (o[r.match] ?? 0) + 1, o), {}),
     byPrecision: dated.reduce((o, r) => (o[r.precision] = (o[r.precision] ?? 0) + 1, o), {}),
-    inWindow: dated.filter(r => r.inWindow).length, wrong: dated.filter(r => r.wrong).length,
+    windowDated: dated.filter(r => r.precision === 'window').length, inWindow: dated.filter(r => r.inWindow === true).length, wrong: dated.filter(r => r.wrong).length,
     within: { d7: days.filter(x => Math.abs(x) <= 7).length, d30: days.filter(x => Math.abs(x) <= 30).length, d45: days.filter(x => Math.abs(x) <= 45).length, d90: days.filter(x => Math.abs(x) <= 90).length },
     sameYear: dated.filter(r => year(Date.parse(r.truth)) === year(Date.parse(r.start + 'T00:00:00Z'))).length,
     daysPurchaseAfterStart: quant(days)
