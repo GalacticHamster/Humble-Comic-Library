@@ -245,6 +245,33 @@ const OPS = {
   },
   // The review of a check, as counts (no file or folder names except recognized-folder date shapes).
   async 'backup-review'() { return ext(REVIEW); },
+  // Read-only: how the saved results of all backup locations together cover the account's
+  // purchases and files (counts only; nothing is written).
+  async 'backup-union'() {
+    return ext(`(async () => {
+      const db = await LibraryDownloadStore.indexedDB(indexedDB, 'hcl-downloads-humble'), { humbleAccountId: account } = await chrome.storage.local.get({ humbleAccountId: null });
+      const FOUND = new Set(['located', 'probable', 'needs-checksum', 'ambiguous', 'mismatch']);
+      return db.tx(['locations', 'verifications', 'files'], 'readonly', async t => {
+        const locations = (await t.query('locations', {})).filter(l => l.kind === 'selected-folder').sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+        const files = await t.query('files', { prefix: [account] }), byFile = new Map();
+        const perLocation = [];
+        for (const l of locations) {
+          const vs = await t.query('verifications', { prefix: [account, l.id] }), states = {};
+          for (const v of vs) { states[v.state] = (states[v.state] ?? 0) + 1; if (FOUND.has(v.state)) { const s = byFile.get(v.fileKey) ?? new Set(); s.add(l.id); byFile.set(v.fileKey, s); } }
+          perLocation.push({ coverage: vs[0]?.coverage ?? null, results: vs.length, states });
+        }
+        const purchases = new Map();
+        for (const f of files) { const p = purchases.get(f.purchaseId) ?? { files: 0, found: 0, where: new Set(), types: new Set() }; purchases.set(f.purchaseId, p); p.files++; p.types.add(f.contentType); const w = byFile.get(f.fileKey); if (w) { p.found++; for (const id of w) p.where.add(id); } }
+        const list = [...purchases.values()], tally = (l, k) => l.reduce((m, x) => { const v = k(x); m[v] = (m[v] ?? 0) + 1; return m; }, {});
+        const ids = locations.map(l => l.id), label = p => p.where.size === 0 ? 'neither' : p.where.size === 2 ? 'both' : 'only location ' + (ids.indexOf([...p.where][0]) + 1);
+        return { locations: locations.length, perLocation, files: files.length, filesFoundSomewhere: byFile.size, filesInBoth: [...byFile.values()].filter(s => s.size > 1).length,
+          purchases: list.length, purchasesBy: tally(list, label),
+          purchasesNoFileFoundByType: tally(list.filter(p => p.where.size === 0), p => [...p.types].sort().join('+')),
+          purchasesPartlyFound: list.filter(p => p.found > 0 && p.found < p.files).length,
+          purchasesFullyFound: list.filter(p => p.found === p.files).length };
+      });
+    })()`);
+  },
   // Saves a reviewed check with the chosen coverage (only after the person approved it).
   async 'backup-save'({coverage = 'partial', categories = [], allFormats = false, keepFolders = true, keepLayout = false}) {
     return ext(`(async () => {
