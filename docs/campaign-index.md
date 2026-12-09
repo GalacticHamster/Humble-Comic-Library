@@ -57,10 +57,25 @@ The data comes from archived captures of Humble Bundle's public pages in two web
 - **Internet Archive Wayback Machine** (`web.archive.org`): captures of the landing pages
   (`/books`, the home page, `/games`, `/software`, `/bundles`), used for weeks no crawl covers.
 
-These pages are first-party Humble content: since 2019 each lists every live bundle with its identifier
-and exact start and end time (`landingPage-json-data`); 2015-2018 pages carry the live bundle's
-model or countdown; 2014 pages name the live bundle in the title with a countdown; 2012-2013 home
-pages name it in the title only ("The Humble ... Bundle"), so those campaigns are sightings.
+These pages are first-party Humble content:
+- since 2019 each page lists every live bundle with its identifier and exact start and end time
+  (`landingPage-json-data`);
+- 2018 home pages list the live bundles (`var mosaic = [...]`) with end dates only: each counts as
+  a sighting at the capture time, and no start date is inferred from the end date;
+- 2015-2018 landing and bundle pages carry the bundle's model (identifier, start, end) or a
+  countdown;
+- 2014 pages name the live bundle in the title, with a countdown;
+- 2012-2013 home pages name it in the title only ("The Humble ... Bundle"), so those campaigns are
+  sightings.
+
+A bundle's own page stays online after its campaign ended. Its stated window is used, but it never
+counts as a sighting of the bundle on sale, as an observed period, or as covering a week. Raw
+Wayback Machine captures keep the original response's compression, which the builder decodes.
+
+Common Crawl has no Humble pages from 2025 on (its crawls of 2025 and 2026 contain none); those
+weeks come from the Wayback Machine. The Wayback Machine answered Node's `fetch()` with HTTP 429 and
+reset connections arriving through a shared VPN exit; the builder uses a plain HTTPS client, and a
+build is best run without a VPN.
 
 Licensing review:
 - Only factual metadata is redistributed (names, identifiers, dates). It is used to identify the
