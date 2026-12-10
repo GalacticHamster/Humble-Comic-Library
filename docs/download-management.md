@@ -690,6 +690,10 @@ Residual risks:
 
 - A download's completion is reported by the browser. Checksums are compared only when a
   person checks a folder.
+  If the browser reports a saved size different from Humble's listed size, the transfer
+  requires review. No new completion is recorded and no automatic retry starts.
+  Earlier confirmed history and the saved file are kept. Confirm the file only
+  after checking that it is what you intended to download.
 - Exactly-once transfer is not possible with browser download APIs. Each selected file is
   transferred at most three times per decision.
 - A user with shell access to the profile can read download metadata (titles and relative provider
@@ -738,3 +742,21 @@ Use a new ID for every command. Responses appear as `out-<id>.json`.
 Keep the controller running after a case. Confirm that it reports disarmed with no
 active transfers before leaving the validation browser open. The installed controller
 test uses a separate disposable profile.
+
+## Exercising normal download workflows
+
+An existing backup folder is optional. In the Download Manager, select a title to
+use its preferred formats. Expand a title and select individual files to override
+that choice. Select a purchase to include its eligible titles, or combine title
+and purchase selections in the same plan. The Library's Titles and Bundles & Orders
+views can open the manager with the corresponding selection.
+
+Review the selected files and destination before starting. Ordinary plans skip
+completed files. A new copy requires selecting **Allow new copies of completed
+files** and reviewing the plan again.
+
+The installed workflow test runs with `node tests/downloads-runtime.mjs --workflows`
+for Chrome or with `--firefox` for Firefox. It installs a disposable unpacked copy
+and uses a local fixture server. Multiple-selection, filtered, and whole-library
+plans in that test remain plan-only. The live validation also reviewed a
+495-file, 89 GB plan in Firefox without signing or starting any transfers.

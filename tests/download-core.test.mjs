@@ -418,13 +418,51 @@ test('a storage failure while recording a transfer’s intent starts nothing; th
   assert.equal(downloadsStarted(s.api), 1); assert.equal(it.initiations, 1); assert.equal(it.signings, 2);
   assert.deepEqual(copy((await s.engine.attempts(it.id)).map(x => x.outcome)), ['started']);
 });
-test('restart reconciles downloads that finished, failed or vanished while the background was stopped', async () => {
+test('restart holds a size mismatch for review and reconciles a failed transfer', async () => {
   const s = setup(); await s.engine.enqueue([1, 2, 3].map(n => entry(file(n)))); await settle();
   s.api.finish(1, 90); s.api.interrupt(2, 'FILE_BLOCKED');
   const restarted = s.make(); await restarted.pump(); await settle();
   const st = await states(restarted);
-  assert.equal(st['item-1'], 'completed'); assert.equal((await restarted.historyFor(ACCOUNT, [file(1).fileKey])).get(file(1).fileKey).sizeCheck, 'differs-from-expected');
+  assert.equal(st['item-1'], 'review');
+  const key = file(1).fileKey;
+  assert.equal((await restarted.historyFor(ACCOUNT, [key])).has(key), false);
+  const held = (await items(restarted)).find(i => i.fileKey === key);
+  assert.equal(held.review.reason, 'size-mismatch');
+  const [attempt] = await restarted.attempts(held.id);
+  assert.equal(attempt.outcome, 'size-mismatch');
+  assert.equal(attempt.bytes, 90);
+  const starts = downloadsStarted(s.api);
+  await restarted.pump(); await settle();
+  assert.equal(downloadsStarted(s.api), starts);
+  await restarted.command('review-mark-complete', [held.id]);
+  const confirmed = (await restarted.historyFor(ACCOUNT, [key])).get(key);
+  assert.equal(confirmed.evidence, 'user-confirmed');
+  assert.equal(confirmed.sizeCheck, 'differs-from-expected');
+  assert.equal(confirmed.bytes, 90);
+  assert.equal(confirmed.checksumVerified, false);
   assert.equal(st['item-2'], 'failed');
+});
+
+test('a mismatched additional copy leaves the earlier valid history intact and triggers no retry', async () => {
+  const s = setup(), f = file(1);
+  await s.engine.enqueue([entry(f)]); await settle();
+  await s.engine.changed(s.api.finish(1, f.expectedSize)); await settle();
+  const before = (await s.engine.historyFor(ACCOUNT, [f.fileKey])).get(f.fileKey);
+  await s.engine.enqueue([entry(f)], {newCopy:true}); await settle();
+  await s.engine.changed(s.api.finish(2, f.expectedSize + 1)); await settle();
+  assert.deepEqual((await s.engine.historyFor(ACCOUNT, [f.fileKey])).get(f.fileKey), before);
+  assert((await items(s.engine)).some(row => row.review?.reason === 'size-mismatch'));
+  assert.equal(downloadsStarted(s.api), 2);
+});
+
+test('transfer bytes alone do not establish a saved-size mismatch', async () => {
+  const s = setup(), f = file(1);
+  await s.engine.enqueue([entry(f)]); await settle();
+  const done = s.api.finish(1, f.expectedSize - 1);
+  s.api.items.get(1).fileSize = -1;
+  await s.engine.changed(done); await settle();
+  assert.equal((await states(s.engine))['item-1'], 'completed');
+  assert.equal((await s.engine.historyFor(ACCOUNT, [f.fileKey])).get(f.fileKey).sizeCheck, 'unknown');
 });
 
 // ------------------------------------------------------------ pending work and accounts

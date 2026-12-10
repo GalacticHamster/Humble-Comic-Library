@@ -71,6 +71,7 @@
     'file-missing': 'Humble no longer lists the file.', 'ambiguous-start': 'The browser may already have started this file. Check your folder before trying again.',
     'ambiguous-transfer': 'Several browser transfers could match this file. Check your folder before trying again.',
     'transfer-not-found': 'The browser no longer lists this transfer. Check your folder before trying again.',
+    'size-mismatch': 'The saved file size differs from Humble’s listing. Verify that you received the intended file before confirming it.',
     'migrated-without-transfer': 'The browser no longer lists this older transfer. Check your folder before trying again.',
     'link-request-limit': 'Humble did not provide a link after several tries.', 'transfer-limit': 'Automatic retries were exhausted.',
     'permission-revoked': 'Download permission was removed.', 'account-changed': 'The saved account changed.',
@@ -441,7 +442,11 @@
     if (item.state === 'paused') action('Resume', 'resume');
     if (['failed', 'unresolved', 'cancelled', 'needs-signin'].includes(item.state)) action('Retry this file', 'retry', 'Try this file again? This authorizes a new set of attempts.');
     if (item.state === 'review') {
-      action('Confirm file is in my folder', 'review-mark-complete', 'Confirm that you found the completed file in your download folder.');
+      if (item.review?.reason === 'size-mismatch') {
+        action('Confirm this is the intended file', 'review-mark-complete', 'Confirm that you checked the saved file and want to keep it despite the size difference.');
+      } else {
+        action('Confirm file is in my folder', 'review-mark-complete', 'Confirm that you found the completed file in your download folder.');
+      }
       action('Authorize another download', 'review-download-again', 'Another transfer may create a duplicate. Continue with this file?');
     }
     if (!['completed', 'failed', 'cancelled', 'unresolved'].includes(item.state)) {

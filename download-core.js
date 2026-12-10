@@ -235,8 +235,7 @@
   }
 
   // ---------------------------------------------------------------- queue
-  // review: the engine cannot establish whether a transfer finished, and will not start another one
-  // until someone decides.
+  // review: the engine cannot verify the outcome and will not start another transfer automatically.
   const STATES = ['queued', 'signing', 'starting', 'downloading', 'paused', 'retry-wait', 'review', 'completed', 'failed', 'cancelled', 'needs-signin', 'unresolved'];
   const ACTIVE = new Set(['signing', 'starting', 'downloading']);
   const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'unresolved']);
@@ -564,7 +563,19 @@
 
     async function complete(t, it, d, evidence = 'browser-reported-complete') {
       const a = it.attemptId ? await t.get('attempts', it.attemptId) : null, actual = baseName(d?.filename), intended = it.target.split('/').at(-1);
-      const bytes = int(d?.fileSize) ?? int(d?.bytesReceived);
+      // The transfer byte count can differ from the saved size after decompression.
+      const savedSize = int(d?.fileSize), expectedSize = int(it.file.expectedSize);
+      const bytes = savedSize ?? int(d?.bytesReceived);
+      if (evidence === 'browser-reported-complete' && expectedSize !== null && savedSize !== null && savedSize !== expectedSize) {
+        if (a) {
+          Object.assign(a, { outcome: 'size-mismatch', actualName: actual, bytes, finishedAt: stamp(), downloadId: a.downloadId ?? d?.id ?? null });
+          await t.put('attempts', a);
+        }
+        review(it, 'size-mismatch');
+        Object.assign(it, { actualName: actual, bytes, nameDiffers: actual !== null && actual !== intended });
+        await t.put('queue', it);
+        return;
+      }
       const record = {
         accountId: it.accountId, fileKey: it.fileKey, provider: provider.id, purchaseId: it.file.purchaseId, itemId: it.file.itemId,
         purchaseTitle: it.file.purchaseTitle, itemTitle: it.file.itemTitle, contentType: it.file.contentType, format: it.file.format, intendedPath: it.target, intendedName: intended, actualName: actual,
@@ -574,12 +585,12 @@
         // What is known, and how: the browser reported completion (or a person confirmed the file).
         // Size agreement is a weak check, never checksum verification, and says nothing about the
         // file's later existence.
-        evidence, sizeCheck: it.file.expectedSize === null || bytes === null ? 'unknown' : bytes === it.file.expectedSize ? 'matches-expected' : 'differs-from-expected',
+        evidence, sizeCheck: expectedSize === null || savedSize === null ? 'unknown' : savedSize === expectedSize ? 'matches-expected' : 'differs-from-expected',
         checksumVerified: false, attemptId: it.attemptId, sessionId: it.sessionId, downloads: ((await t.get('history', [it.accountId, it.fileKey]))?.downloads ?? 0) + 1
       };
       await t.put('history', record);
       if (a) { Object.assign(a, { outcome: evidence === 'browser-reported-complete' ? 'completed' : 'confirmed', actualName: actual, bytes, finishedAt: stamp(), downloadId: a.downloadId ?? d?.id ?? null }); await t.put('attempts', a); }
-      move(it, 'completed', { completedAt: record.completedAt, bytes, error: null, actualName: actual, nameDiffers: record.nameDiffers });
+      move(it, 'completed', { completedAt: record.completedAt, bytes, error: null, review: null, actualName: actual, nameDiffers: record.nameDiffers });
       await t.put('queue', it);
     }
     async function interrupted(t, it, d, reason) {
@@ -764,7 +775,8 @@
             move(it, 'queued', { signings: 0, initiations: 0, holds: 0, error: null, review: null, kind: 'new-copy' });
           } else if (op === 'review-mark-complete') {
             if (it.state !== 'review') continue;
-            await complete(t, it, null, 'user-confirmed'); changedCount++; continue;
+            const checkedFile = it.review?.reason === 'size-mismatch' ? { filename: it.actualName, fileSize: it.bytes } : null;
+            await complete(t, it, checkedFile, 'user-confirmed'); changedCount++; continue;
           } else continue;
           await t.put('queue', it); changedCount++;
         }

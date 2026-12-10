@@ -44,8 +44,31 @@ async function installedDownloadChecks(phase, config) {
 
   const seed = () => chrome.storage.local.set({ humbleAccountId: ACCOUNT, humbleProfileLabel: '', hclDownloadsExperimental: true, libraryEntitlements: { version: 1, scopes: [{ principalId: 'principal-A', userId: 'hub-A', localAccountId: ACCOUNT, profileLabel: '', lastScan: null, sync: null,
       observations: [obs('item-1', 'Synthetic Prose', 'purchase-1', PURCHASES['purchase-1'].title, ['epub', 'pdf']), obs('item-2', 'Synthetic Comic', 'purchase-1', PURCHASES['purchase-1'].title, ['cbz']),
-        ...['item-3', 'item-4', 'item-5', 'item-6'].map(id => obs(id, PURCHASES['purchase-2'].items.find(i => i[0] === id)[1], 'purchase-2', PURCHASES['purchase-2'].title, ['epub']))] }] } });
-  if (phase.startsWith('manager-')) {
+        ...PURCHASES['purchase-2'].items.map(([id, title]) => obs(id, title, 'purchase-2', PURCHASES['purchase-2'].title, ['epub']))] }] } });
+  if (phase === 'workflow-options-titles' || phase === 'workflow-options-groups') {
+    const title = phase.endsWith('titles');
+    document.getElementById(title ? 'library-view-titles' : 'library-view-groups').click();
+    const search = document.getElementById('library-search');
+    search.value = title ? 'Synthetic Prose' : 'Synthetic Shelf';
+    search.dispatchEvent(new Event('input', {bubbles: true}));
+    const row = await until('matching Library entry', () => [...document.querySelectorAll('#library-preview details > summary')]
+      .find(summary => summary.textContent.includes(title ? 'Synthetic Prose' : 'Synthetic Shelf')), 10000);
+    if (!row.parentElement.open) row.click();
+    const link = await until('visible download link', () => [...row.parentElement.querySelectorAll('a')]
+      .find(a => a.textContent === (title ? 'Download files' : 'Download purchase') && a.getClientRects().length), 10000);
+    const params = new URL(link.href).searchParams;
+    check(params.get('purchase') === 'purchase-1' && params.get('title') === (title ? 'item-1' : null) && params.get('account') === ACCOUNT,
+      'the Library link carries the exact selected title or purchase and account');
+    link.click();
+    return {checks: ['opened Download Manager from ' + (title ? 'Titles' : 'Bundles & Orders')]};
+  }
+  if (phase === 'workflow-launched-title' || phase === 'workflow-launched-purchase') {
+    const titles = phase.endsWith('title') ? 1 : 2;
+    await until('selection from the Library link', () => document.getElementById('dl-selection').textContent.startsWith(titles + ' title') &&
+      /in 1 purchase/.test(document.getElementById('dl-selection').textContent), 12000);
+    return {checks: ['Download Manager applied the source selection in the new tab']};
+  }
+  if (phase.startsWith('manager-') || phase === 'workflow-ui') {
     const el = id => document.getElementById(id), label = id => el(id).textContent;
     const button = text => [...document.querySelectorAll('button')].find(b => b.textContent === text && b.getClientRects().length);
     const control = key => [...document.querySelectorAll('[data-control]')].find(n => n.dataset.control === key);
@@ -55,6 +78,102 @@ async function installedDownloadChecks(phase, config) {
       if (!summary.parentNode.open) summary.click();
     };
     const nav = name => document.querySelector('[data-view="' + name + '"]').click();
+    if (phase === 'workflow-ui') {
+      await seed();
+      for (const purchaseId of Object.keys(PURCHASES)) check((await request('metadata', {purchaseId})).ok, 'saved purchase files are available');
+      check((await request('backup-locations')).every(location => location.kind === 'browser-downloads' && !location.lastCheck),
+        'no configured backup location or prior folder check');
+      await until('synthetic inventory', () => /2 matching purchases/.test(label('dl-inventory-status')), 12000);
+      const checkedFiles = () => [...el('dl-plan-list').querySelectorAll('input:checked')]
+        .map(box => box.closest('.dl-row').querySelector('.dl-path').textContent.split('/').at(-1)).sort();
+      const review = async expected => {
+        el('dl-plan').click();
+        await until('exact plan selection', () => JSON.stringify(checkedFiles()) === JSON.stringify([...expected].sort()) &&
+          label('dl-plan-summary').includes(expected.length + ' file'), 12000).catch(error => {
+          throw Error(error.message + ': expected ' + expected + ', checked ' + checkedFiles() + '. ' + label('dl-plan-summary') + ' ' + label('dl-selection'));
+        });
+        check(el('dl-start').disabled === !expected.length, 'start is enabled exactly when the reviewed plan has selected files');
+      };
+      const start = async (files, count) => {
+        await review(files);
+        el('dl-start').click();
+        await until('completed native transfers', async () => (await request('state')).counts.completed === count, 20000);
+        nav('library');
+      };
+      const clear = async () => {
+        el('dl-clear-selection').click();
+        await until('empty selection', () => /^0 titles/.test(label('dl-selection')), 12000);
+      };
+      await open('p/purchase-1');
+      await open('purchase-1/item-1');
+      const pdf = await until('individual PDF checkbox', () => [...el('dl-purchases').querySelectorAll('label')]
+        .find(x => x.textContent.includes('prose.pdf'))?.querySelector('input'), 12000);
+      pdf.click();
+      await start(['prose.pdf'], 1);
+      await review([]);
+      el('dl-redownload').click();
+      await review(['prose.pdf']);
+      el('dl-redownload').click();
+      await clear();
+      (await until('title checkbox', () => control('title/purchase-1/item-1'), 12000)).click();
+      const prefer = async (formats, first) => {
+        nav('preferences');
+        input('dl-format-book', formats);
+        el('dl-org-save').click();
+        await until('saved preference', async () => (await request('policy')).formats.preferences.book[0] === first, 12000);
+        nav('library');
+      };
+      await prefer('PDF, EPUB', 'pdf');
+      await review([]);
+      check(/1 completed file skipped/.test(label('dl-plan-summary')), 'completed preferred PDF is skipped without automatically picking another format');
+      await prefer('EPUB, PDF', 'epub');
+      await start(['prose.epub'], 2);
+      await clear();
+      control('purchase/purchase-1').click();
+      await start(['comic vol 1.cbz', 'comic vol 2.cbz'], 4);
+      await review([]);
+      check(/4 completed files skipped/.test(label('dl-plan-summary')), 'ordinary purchase replan excludes all four completed files');
+      await clear();
+      await open('p/purchase-2');
+      (await until('first title in second purchase', () => control('title/purchase-2/item-3'), 12000)).click();
+      (await until('second title in second purchase', () => control('title/purchase-2/item-4'), 12000)).click();
+      await review(['slow.epub', 'expiring.epub']);
+      control('purchase/purchase-1').click();
+      control('purchase/purchase-2').click();
+      await review(['slow.epub', 'expiring.epub', 'cancel.epub', 'restart.epub']);
+      await clear();
+      input('dl-search', 'Restart Title');
+      el('dl-select-filtered').click();
+      await review(['restart.epub']);
+      await clear();
+      el('dl-select-all').click();
+      await review(['slow.epub', 'expiring.epub', 'cancel.epub', 'restart.epub']);
+      check(/6 titles selected in 2 purchases/.test(label('dl-selection')), 'entire Library selection includes results outside the filter');
+      const native = await chrome.downloads.search({});
+      check(native.length === 4 && native.every(item => item.state === 'complete'), 'no native starts from multiple, filtered or whole-library plans');
+      check(Object.values(signs).every(count => count === 1) && Object.keys(signs).length === 4, 'only the four intended files were signed');
+      PURCHASES['purchase-2'].items.push(['item-7', 'Mismatched Title', [['EPUB', 'mismatch.epub', 500]]]);
+      await seed();
+      check((await request('metadata', {purchaseId: 'purchase-2'})).ok, 'mismatch fixture has a known listed size');
+      await clear();
+      input('dl-search', 'Mismatched Title');
+      await until('size mismatch purchase', () => control('purchase/purchase-2'), 12000);
+      el('dl-select-filtered').click();
+      await until('mismatched title selected', () => /^1 title/.test(label('dl-selection')), 12000);
+      await review(['mismatch.epub']);
+      el('dl-start').click();
+      await until('mismatched size needs review', async () => (await request('state')).counts.review === 1, 20000);
+      el('dl-queue-filter').value = 'problems';
+      el('dl-queue-filter').dispatchEvent(new Event('change', {bubbles: true}));
+      await until('actionable mismatch explanation', () => /file size differs/.test(label('dl-queue')) && button('Confirm this is the intended file'), 12000);
+      const history = await request('history-page', {expectedAccount: ACCOUNT, search: 'mismatch.epub'});
+      check(history.entries.length === 0, 'an unverified file is not recorded as completed');
+      check(signs['mismatch.epub'] === 1 && (await chrome.downloads.search({})).length === 5, 'a size mismatch does not retry');
+      return {checks: ['individual override, preferred title and ordinary purchase download through review and Start',
+        'completed files excluded, intentional new copy available, no backup location needed',
+        'multiple titles, multiple purchases, filtered and whole-library plans start no transfers',
+        'a mismatched saved size requires review and records neither completion nor an automatic retry']};
+    }
     if (phase === 'manager-library') {
       await seed();
       const meta = await request('metadata', { purchaseId: 'purchase-1' });
