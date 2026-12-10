@@ -441,13 +441,15 @@ two selections. Removing a location removes its results, never files.
 | Checksum verified | `verifications.checksum` | The provider's MD5 or SHA-1 matches, calculated by the latest check or reused within the same selection; algorithm and provider checksum recorded |
 | Earlier checksum | `verifications.earlier` | An earlier check matched; the latest check did not repeat it |
 | Mismatch | `verifications` | Found, but the size or checksum differs |
-| Missing | `verifications` | Absent from a completed check whose scope included it |
-| Unknown | no record | Outside the checked scope, or not checked |
+| Missing | `verifications` | Absent from the latest saved check within its confirmed coverage |
+| Unknown | no current result | Outside the latest confirmed coverage, or not checked |
 | Provider changed | computed | Current provider facts differ from the recorded version |
 
 Each record carries its time, its folder selection and whether a checksum was calculated or reused.
 Results describe the folder when it was checked; size and modification time cannot show that
 contents are unchanged. Summaries count checksums calculated, reused and earlier-only separately.
+An earlier finding of absence stays in storage, but a later check with narrower coverage
+can leave that file unknown. A repair plan uses only the latest check to establish absence.
 
 ### Matching
 
@@ -690,6 +692,9 @@ Residual risks:
 - On Windows, Chrome can save a file with the server's extension even when the plan requests
   another one. The extension cannot rename the saved file through the browser download API.
   Firefox retained the requested extension in the synthetic probe. Live Firefox provider
-  transfers remain unverified.
+  transfers remain unverified. Live Firefox ownership and file-metadata reads are separately
+  validated on a bounded sample. Firefox can report a request after it starts, and budget
+  enforcement overshot by one request in an earlier classification run. Allow headroom for
+  that request and for the ownership scheduler to finish its current step when pausing.
 - Provider markup changes break metadata reading until the parser is updated. Such failures are
   reported as `incompatible` and never guessed.

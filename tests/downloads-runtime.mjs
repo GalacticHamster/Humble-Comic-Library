@@ -15,6 +15,7 @@ import {chromePipe, firefoxMarionette, freePort} from './native-protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), firefox = process.argv.includes('--firefox'), humble = process.argv.includes('--humble');
 const manager = process.argv.includes('--manager'), evidence = process.argv.includes('--evidence');
+const planOnly = process.argv.includes('--plan-only');
 // --backup: the Backup view against a synthetic existing backup in a disposable folder.
 const backup = process.argv.includes('--backup'), scale = process.argv.includes('--scale');
 // --humble (Chrome): the real content script on an intercepted https://www.humblebundle.com page signs the files.
@@ -91,6 +92,7 @@ if (backup) {
   if (!firefox) { await mkdir(join(backupDir, 'big'), {recursive: true}); const fd = await (await import('node:fs/promises')).open(join(backupDir, 'big', 'large.bin'), 'w'); const chunk = Buffer.alloc(4 * 1024 * 1024, 7); for (let i = 0; i < 64; i++) await fd.write(chunk); await fd.close(); }
 }
 const phase5 = join(root, 'audit-artifacts/download-management/phase5');
+if (planOnly) config.legacy = JSON.parse(await readFile(join(root, 'tests/fixtures/download-storage-legacy.json'), 'utf8'));
 // Exchanges history files between a Chrome run and a Firefox run through the ignored evidence folder.
 let phaseRunnerRef;
 async function crossBrowser(self, other) {
@@ -171,7 +173,9 @@ try {
     await open(); await enable();
     for (let n = 0; n < 100; n++) { const r = await driver.send('WebDriver:ExecuteAsyncScript', {script: 'chrome.storage.local.get("hclDownloadsExperimental").then(v=>arguments[arguments.length-1](v.hclDownloadsExperimental===true));', args: []}); if ((r.value ?? r) === true) break; await pause(100); }
     log('the page requested and received the optional downloads permission');
-    if (backup) {
+    if (planOnly) {
+      for (const c of (await phaseRunner('plan-only')).checks) log(c);
+    } else if (backup) {
       const shot = async name => { const r = await driver.send('WebDriver:TakeScreenshot', {full: true}); await backupEvidence(name, Buffer.from(r.value ?? r, 'base64')); };
       for (const c of (await phaseRunner('backup-prepare')).checks) log(c);
       for (const c of (await phaseRunner('backup-inject')).checks) log(c);
@@ -219,7 +223,10 @@ try {
       for (let n = 0; n < 1600; n++) { const r = await driver.send('Runtime.evaluate', {expression: 'document.documentElement.dataset.hclChecks ?? null', returnByValue: true}, session); if (r.result.value) { const v = JSON.parse(r.result.value); assert.equal(v.error, undefined, v.error); return v; } await pause(250); }
       throw Error(`Installed ${phase} checks did not finish.`);
     };
-    if (backup) {
+    if (planOnly) {
+      await driver.send('Browser.setDownloadBehavior', {behavior: 'deny'});
+      for (const c of (await phaseRunner('plan-only')).checks) log(c);
+    } else if (backup) {
       const shot = async name => { const {cssContentSize} = await driver.send('Page.getLayoutMetrics', {}, session); await backupEvidence(name, Buffer.from((await driver.send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: true, clip: {...cssContentSize, scale: 1}}, session)).data, 'base64')); };
       for (const c of (await phaseRunner('backup-prepare')).checks) log(c);
       // A real directory selection: the chooser opened by a click on the folder input is answered
@@ -312,7 +319,8 @@ try {
     await driver.send('Page.enable', {}, session); await driver.send('Page.reload', {}, session); await ready();
     }
   }
-  if (!humble && !manager && !backup) {
+  if (planOnly) assert.equal(requests.length, 0, 'plan-only checks make no native transfer requests');
+  if (!humble && !manager && !backup && !planOnly) {
   const final = await phaseRunner('restart');
   for (const c of final.checks) log(c);
   // The files themselves, in the disposable download directory.

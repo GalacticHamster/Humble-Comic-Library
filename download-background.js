@@ -199,12 +199,12 @@
         const q = bulk ? [...(allQueue.get(k) ?? [])] : await t.query('queue', { index: 'file', prefix: [inv.accountId, k] });
         if (q.length && ['failed', 'unresolved', 'review'].includes(q.sort((a, b) => b.seq - a.seq)[0].state)) failed.add(k);
       }
-      const lastCheck = locationId ? (await t.query('checks', { index: 'location', prefix: [inv.accountId, locationId], reverse: true, limit: 1 }))[0]?.finishedAt ?? null : null;
+      const lastCheck = locationId ? (await t.query('checks', { index: 'location', prefix: [inv.accountId, locationId], reverse: true, limit: 1 }))[0] ?? null : null;
       return { imports, verifications, failed, lastCheck };
     });
     // The last backup activity: the newest completion recorded here, or the location's last check.
     const newest = (await engine.history(inv.accountId, { limit: 1 }))[0]?.completedAt ?? null;
-    const lastBackupAt = [newest, lastCheck].filter(Boolean).sort().at(-1) ?? null;
+    const lastBackupAt = [newest, lastCheck?.finishedAt].filter(Boolean).sort().at(-1) ?? null;
     const selected = new Set(include.flatMap(k => D.INCLUDE[k] ?? []));
     // Published checksums of every completed download of this account, for identical content
     // completed for another purchase (browser-download plans only; a folder check decides for a
@@ -214,7 +214,14 @@
     const out = new Map();
     for (const f of files) {
       const h = history.get(f.fileKey) ?? null, imported = imports.get(f.fileKey)?.record ? { ...imports.get(f.fileKey).record, conflict: imports.get(f.fileKey).conflict } : null;
-      const v = verifications.get(f.fileKey) ?? null;
+      const saved = verifications.get(f.fileKey) ?? null;
+      // A later saved check can narrow a folder's coverage. Keep earlier observations in the
+      // database, but only current confirmed absence can authorize a repair.
+      const v = saved?.state === 'missing' && (
+        (saved.checkId && saved.checkId !== lastCheck?.id) ||
+        (lastCheck && (lastCheck.complete !== true || lastCheck.coverage?.mode === 'partial' ||
+          (!saved.checkId && (!saved.observedAt || saved.observedAt < lastCheck.startedAt))))
+      ) ? null : saved;
       const category = D.incrementalCategory({ file: { ...D.normalizeFile(f), firstListedAt: f.firstListedAt ?? null }, history: h, imported, verification: v, open: open.has(f.fileKey), failed: failed.has(f.fileKey),
         purchasedAt: purchased.get(f.purchaseId) ?? null, lastBackupAt, mode: locationId ? 'location' : mode, trustImported, equivalent: !h && completedContent.has(D.signature(D.normalizeFile(f))) });
       out.set(f.fileKey, { category, include: selected.has(category), newCopy: Boolean(h) && ['missing', 'differs', 'changed'].includes(category), history: h, imported, verification: v });
@@ -520,7 +527,7 @@
     // still the provider's checksum. A reused result is kept only if it continues an earlier match of
     // the same file in the same, established folder selection. An earlier match this check did not
     // repeat stays as earlier evidence, never as a result of this check.
-    async 'backup-apply'({ db }, { locationId, check, results, selection: rawSelection = null, expectedAccount }) {
+    async 'backup-apply'({ db }, { locationId, check, checkId, coverage: rawCoverage, results, selection: rawSelection = null, expectedAccount }) {
       const accountId = await account();
       if (!accountId || accountId !== expectedAccount) throw Error('The saved account changed. Check the folder again.');
       if (typeof locationId !== 'string' || !Array.isArray(results) || results.length > 20000) throw Error('Invalid verification results.');
@@ -528,6 +535,9 @@
       const selection = rawSelection && typeof rawSelection.key === 'string' && /^[A-Za-z0-9-]{8,64}$/u.test(rawSelection.key) && SELECTION_CONTINUITY.includes(rawSelection.continuity)
         ? { key: rawSelection.key, continuity: rawSelection.continuity } : null;
       const continuous = Boolean(selection) && ['same-handle', 'same-entry'].includes(selection.continuity);
+      const id = typeof check?.id === 'string' ? check.id : typeof checkId === 'string' && checkId.length <= 64 ? checkId : null;
+      const coverage = check?.coverage ?? rawCoverage;
+      const declared = coverage == null ? null : Bk.normalizeCoverage(coverage);
       return db.tx(['verifications', 'files', 'locations', 'checks'], 'readwrite', async t => {
         if (locationId !== BROWSER_LOCATION && !await t.get('locations', locationId)) throw Error('This backup location was removed.');
         let written = 0;
@@ -537,6 +547,8 @@
           // Missing is recorded only inside the coverage the person confirmed (LibraryDownloadBackup.applyCoverage).
           if (r.state === 'missing' && r.coverage !== 'confirmed') continue;
           const f = await t.get('files', [accountId, r.fileKey]); if (!f) continue;
+          if (r.state === 'missing' && (f.expectedSize === 0 || check?.complete === false || declared?.mode === 'partial' ||
+            (declared?.mode === 'categories' && !declared.categories.includes(f.contentType)))) continue;
           const path = r.relativePath == null ? null : Hy.relativePath(r.relativePath); if (r.relativePath != null && !path) continue;
           const localSize = Number.isSafeInteger(r.localSize) ? r.localSize : null, localModified = Number.isFinite(r.localModified) ? r.localModified : null;
           const current = r.checksum && ['md5', 'sha1'].includes(r.checksum.algorithm) ? f.checksums?.[r.checksum.algorithm]?.toLowerCase() ?? null : null;
@@ -554,7 +566,7 @@
             relativePath: path, localSize, localModified,
             size: ['match', 'mismatch', 'unknown'].includes(r.size) ? r.size : 'unknown', expectedSize: f.expectedSize ?? null, checksum, method, earlier,
             selectionKey: selection?.key ?? null, continuity: selection?.continuity ?? 'unknown', coverage: r.state === 'missing' ? 'confirmed' : null,
-            providerSignature: D.signature(D.normalizeFile(f)), observedAt: at, checkId: typeof check?.id === 'string' ? check.id : null });
+            providerSignature: D.signature(D.normalizeFile(f)), observedAt: at, checkId: id });
           written++;
         }
         if (check && typeof check.id === 'string') await t.put('checks', { id: check.id, accountId, locationId, startedAt: typeof check.startedAt === 'string' ? check.startedAt : at, finishedAt: at,

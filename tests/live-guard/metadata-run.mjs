@@ -354,11 +354,11 @@ let pilot = [], closing = false;
 const REVIEW = `(() => {
   const r = HumbleBackupView.review, B = LibraryDownloadBackup; if (!r) return null;
   const tally = (list, key) => list.reduce((m, x) => { const k = String(key(x)); m[k] = (m[k] ?? 0) + 1; return m; }, {});
-  const found = r.found, wanted = found.filter(x => x.wanted), located = found.filter(x => x.state === 'located');
+  const found = r.rows, wanted = found.filter(x => x.wanted), located = found.filter(x => x.state === 'located');
   const shape = name => /^0{6}_/u.test(name) ? '000000_' : /^\\d{6}_/u.test(name) ? 'YYMMDD_' : /^\\d{8}_/u.test(name) ? 'YYYYMMDD_' : /^\\d{4}-\\d{2}-\\d{2}_/u.test(name) ? 'YYYY-MM-DD_' : 'no date';
   const folders = r.folders ?? B.recognizedFolders(found);
   const modes = {}; for (const [name, c] of [['partial (default)', { mode: 'partial' }], ['purchases found here', { mode: 'purchases' }], ['complete place', { mode: 'complete' }], ['complete place, all formats', { mode: 'complete', formats: 'all' }]])
-    modes[name] = tally(B.applyCoverage(found, c).filter(x => x.wanted || c.formats === 'all'), x => x.state);
+    modes[name] = tally(B.applyCoverage(r.found, c).filter(x => x.wanted || c.formats === 'all'), x => x.state);
   return { complete: r.complete, level: r.level, localFiles: HumbleBackupView.source?.entries?.length ?? null, partialTransfers: r.partial.length, ignoredFolders: r.ignored, rejected: r.rejected, truncated: r.truncated,
     scope: r.scope ? { place: r.scope.prefix ? 'folder of the library (' + r.scope.prefix.split('/').length + ' levels)' : 'whole library', offsetLevels: r.scope.offset ? r.scope.offset.split('/').length : 0 } : null, coverage: r.coverage,
     expectedFiles: found.length, preferredFiles: wanted.length, purchases: new Set(found.map(x => x.purchaseId)).size, purchasesWithFileFound: new Set(found.filter(x => ['located', 'probable', 'needs-checksum', 'ambiguous', 'mismatch'].includes(x.state)).map(x => x.purchaseId)).size,

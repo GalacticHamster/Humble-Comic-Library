@@ -251,6 +251,74 @@ async function installedDownloadChecks(phase, config) {
     return { checks };
   }
   if (phase === 'seed') { await seed(); return { checks: ['synthetic saved Library seeded'] }; }
+  if (phase === 'plan-only') {
+    await seed();
+    for (const purchaseId of Object.keys(PURCHASES)) check((await request('metadata', {purchaseId})).ok, 'synthetic metadata admitted');
+    const requests = { purchaseIds: ['purchase-1', 'purchase-2'], expectedAccount: ACCOUNT };
+    const plans = [
+      { name: 'one title', input: {purchaseIds: ['purchase-1'], itemIds: ['item-1']}, expected: ['prose.epub'] },
+      { name: 'one purchase', input: {purchaseIds: ['purchase-1']}, expected: ['comic vol 1.cbz', 'comic vol 2.cbz', 'prose.epub'] },
+      { name: 'titles from several purchases', input: {itemIds: ['item-2', 'item-4']}, expected: ['comic vol 1.cbz', 'comic vol 2.cbz', 'expiring.epub'] }
+    ];
+    for (const t of plans) {
+      const p = await request('plan', {...requests,...t.input});
+      check(JSON.stringify(p.entries.filter(f=>f.include).map(f=>f.fileName).sort()) === JSON.stringify(t.expected), t.name);
+    }
+    const reviewed = await request('plan', {...requests,purchaseIds:['purchase-1'],itemIds:['item-1']});
+    const pdf = reviewed.entries.find(f=>f.fileName==='prose.pdf'), epub = reviewed.entries.find(f=>f.fileName==='prose.epub');
+    check(pdf.selectable && !pdf.include && epub.include, 'a single non-preferred file can be explicitly chosen in review');
+    const db = await LibraryDownloadStore.indexedDB(indexedDB, 'hcl-downloads-humble');
+    await db.tx(['history','files'], 'readwrite', async t => {
+      const f = await t.get('files', [ACCOUNT, epub.fileKey]);
+      await t.put('history', {fileKey: f.fileKey, accountId: ACCOUNT, provider: 'humble', purchaseId: f.purchaseId, itemId: f.itemId,
+        intendedName: 'prose.epub', actualName: 'prose.zip', completedAt: new Date().toISOString(), nameDiffers: true, signature: LibraryDownloads.signature(f),
+        evidence: 'browser-reported-complete'});
+    });
+    await db.close();
+    const args = {...requests,purchaseIds:['purchase-1'],itemIds:['item-1']};
+    const noRepeat = (await request('plan', args)).entries.find(f=>f.fileKey===epub.fileKey);
+    const repeat = (await request('plan', {...args,policy:{redownload:true}})).entries.find(f=>f.fileKey===epub.fileKey);
+    check(!noRepeat.include && !noRepeat.selectable && repeat.include && repeat.selectable, 'ZIP-named EPUB is excluded normally and allowed as an intentional new copy');
+    const location = await request('backup-location-save', {label:'Synthetic location',rootName:'Synthetic location'});
+    const save = (results, check) => request('backup-apply', {locationId:location.id,expectedAccount:ACCOUNT,results,check});
+    const repair = async () => (await request('plan', {...args,incremental:{locationId:location.id,include:['repair']}})).entries.find(f=>f.fileKey===epub.fileKey);
+    await save([{fileKey:epub.fileKey,state:'missing',coverage:'confirmed'}],{id:'first',complete:true,coverage:{mode:'complete',formats:'all'}});
+    check((await repair()).include, 'current confirmed absence permits an explicit repair plan');
+    await save([],{id:'second',complete:true,coverage:{mode:'partial'}});
+    const narrowed = await repair();
+    check(!narrowed.include && narrowed.status==='needs-verification', 'a later partial check leaves that file unknown and excluded from repairs');
+    check(!(await request('sessions')).length && !(await chrome.downloads.search({})).length && !Object.keys(signs).length, 'no queue entries, signing, or downloads');
+    await new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = chrome.runtime.getURL('download-migrate.js');
+      script.onload = resolve;
+      script.onerror = reject;
+      document.head.append(script);
+    });
+    const work = await LibraryDownloadStore.indexedDB(indexedDB, 'hcl-migration-fixture');
+    const shards = structuredClone(config.legacy);
+    const migrated = await LibraryDownloadMigration.migrate({
+      area: {get: async () => structuredClone(shards), remove: async keys => keys.forEach(k => delete shards[k])},
+      db: work, provider: 'humble'
+    });
+    const running = await work.tx(['queue','attempts'], 'readonly', async t => {
+      const q = (await t.query('queue', {})).find(r => r.accountId === ACCOUNT && r.file.itemId === 'item-3');
+      return [q,await t.get('attempts',q.attemptId)];
+    });
+    check(migrated.state === 'done' && migrated.counts.attempts === 5 && running[0].downloadId === 3 &&
+      running[1].downloadId === 3 && running[0].signings === 1 && running[0].initiations === 1, 'migration preserves live transfer identity and attempt counters');
+    let signRequests = 0;
+    const engine = LibraryDownloads.createEngine({db:work,downloads:chrome.downloads,extensionId:chrome.runtime.id,account:async()=>ACCOUNT,
+      provider:{id:'humble',allowUrl:()=>false,acquire:()=>{signRequests++; throw Error('unexpected signing');}}});
+    await engine.command('resume-all');
+    await engine.pump();
+    check((await engine.sessions(ACCOUNT)).every(s=>s.status==='held') && signRequests===0 && !(await chrome.downloads.search({})).length,
+      'restore and resume-all do not release migrated groups or start new native work');
+    await work.close();
+    return {checks:['installed planning covers single-file override, title, purchase, multi-purchase selection, and intentional repeat without starting transfers',
+      'current confirmed absence can be selected for repair while an older absence outside the saved coverage cannot',
+      'legacy queue fixtures retain native IDs and attempt counters and stay held after resume-all']};
+  }
   if (phase === 'humble') {
     // A real content script on an intercepted Humble Library page signs the files.
     await until('a Humble tab registered', async () => (await request('state')).providerTabs > 0, 30000); checks.push('the Humble tab registered itself as the link provider');

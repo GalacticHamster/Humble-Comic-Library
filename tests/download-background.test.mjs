@@ -310,11 +310,14 @@ test('bulk evidence reads give the same plans and summaries as per-file reads', 
 test('a missing result is saved only inside coverage the person confirmed', async () => {
   const b = await background(), loc = (await b.request('backup-location-save', {label: 'Drive', rootName: 'Drive'})).id, [a, c] = b.files;
   const r = await b.request('backup-apply', {locationId: loc, expectedAccount: ACCOUNT, results: [{fileKey: a.fileKey, state: 'missing'}, {fileKey: c.fileKey, state: 'missing', coverage: 'confirmed'}],
-    check: {id: 'check-1', complete: true, coverage: {mode: 'categories', categories: ['book', 'Bad Value'], formats: 'all'}}});
+    check: {id: 'check-1', complete: true, coverage: {mode: 'categories', categories: [c.contentType, 'Bad Value'], formats: 'all'}}});
   assert.equal(r.written, 1, 'the unconfirmed missing result is not recorded');
   const v = await b.db.tx(['verifications', 'checks'], 'readonly', async t => ({a: await t.get('verifications', [ACCOUNT, loc, a.fileKey]), c: await t.get('verifications', [ACCOUNT, loc, c.fileKey]), check: await t.get('checks', 'check-1')}));
   assert.equal(v.a, undefined); assert.equal(v.c.coverage, 'confirmed');
-  assert.deepEqual(copy(v.check.coverage), {mode: 'categories', categories: ['book'], formats: 'all'});
+  assert.deepEqual(copy(v.check.coverage), {mode: 'categories', categories: [c.contentType], formats: 'all'});
+  const contradiction = await b.request('backup-apply', {locationId: loc, expectedAccount: ACCOUNT,
+    checkId: 'other-check', coverage: {mode: 'partial'}, results: [{fileKey: a.fileKey, state: 'missing', coverage: 'confirmed'}]});
+  assert.equal(contradiction.written, 0, 'a partial save cannot persist a contradictory absence');
   // Negative control: without the check, an inferred absence would be saved as missing.
   const source = fs.readFileSync(new URL('../download-background.js', import.meta.url), 'utf8'), from = "if (r.state === 'missing' && r.coverage !== 'confirmed') continue;";
   assert.equal(source.split(from).length, 2);
@@ -331,6 +334,30 @@ test('an older missing result without confirmed coverage never makes a repair', 
   const plan = await b.request('plan', {purchaseIds: IDS, policy: {}, incremental: {locationId: loc, include: ['repair']}, expectedAccount: ACCOUNT});
   const byName = Object.fromEntries(plan.entries.map(e => [e.fileName, [e.status, e.include]]));
   assert.deepEqual(byName[a.fileName], ['needs-verification', false]); assert.deepEqual(byName[c.fileName], ['missing', true]);
+});
+test('only the latest saved coverage can authorize a repair; older absence remains in history', async () => {
+  const b = await background(), loc = (await b.request('backup-location-save', {label: 'Drive', rootName: 'Drive'})).id, [file] = b.files;
+  await b.db.tx(['history'], 'readwrite', t => t.put('history', {accountId: ACCOUNT, fileKey: file.fileKey, purchaseId: file.purchaseId,
+    intendedPath: 'x/' + file.fileName, intendedName: file.fileName, completedAt: '2026-11-02T00:00:00.000Z', evidence: 'browser-reported-complete'}));
+  const apply = (results, options) => b.request('backup-apply', { locationId: loc, expectedAccount: ACCOUNT, results, ...options });
+  const planned = async () => {
+    const plan = await b.request('plan', {purchaseIds: IDS, incremental: {locationId: loc, include: ['repair']}, expectedAccount: ACCOUNT});
+    const row = plan.entries.find(e => e.fileKey === file.fileKey);
+    return [row.status, row.include];
+  };
+  await apply([{fileKey: file.fileKey, state: 'missing', coverage: 'confirmed'}], {checkId: 'first'});
+  assert.deepEqual(await planned(), ['needs-verification', false], 'an unfinished save does not authorize repair');
+  await apply([], {check: {id: 'first', complete: true, coverage: {mode: 'complete', formats: 'all'}}});
+  assert.deepEqual(await planned(), ['missing', true]);
+  await b.db.tx(['checks'], 'readwrite', async t => {
+    const first = await t.get('checks', 'first');
+    await t.put('checks', {...first, finishedAt: '2026-11-03T00:00:00.000Z'});
+  });
+  await apply([], {check: {id: 'second', complete: true, coverage: {mode: 'partial'}}});
+  assert.deepEqual(await planned(), ['needs-verification', false]);
+  const old = await b.db.tx(['verifications'], 'readonly', t => t.get('verifications', [ACCOUNT, loc, file.fileKey]));
+  assert.equal(old.checkId, 'first');
+  assert.equal(old.state, 'missing');
 });
 test('recognized folder names are kept for future downloads without replacing an existing assignment', async () => {
   const b = await background();

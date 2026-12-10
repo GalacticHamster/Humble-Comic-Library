@@ -294,7 +294,7 @@
     let written = 0;
     for (let i = 0; i < results.length || i === 0; i += 5000) {
       const last = i + 5000 >= results.length;
-      written += (await M.request('backup-apply', { locationId: r.locationId, results: results.slice(i, i + 5000), selection: r.selection, expectedAccount: M.account(),
+      written += (await M.request('backup-apply', { locationId: r.locationId, results: results.slice(i, i + 5000), selection: r.selection, expectedAccount: M.account(), checkId: r.id, coverage,
         check: last ? { id: r.id, startedAt: r.startedAt, complete: r.complete, scope: r.scope ? (r.scope.prefix || 'whole library') : 'undetermined', level: r.level === 'force' ? 'full' : r.level, counts, coverage } : null })).written;
       if (last) break;
     }

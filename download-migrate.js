@@ -36,10 +36,15 @@
         attempts: 0, nextAttemptAt: null, error: null, items: r.items.map(i => ({ itemId: i.itemId, title: i.title ?? null, contentType: i.contentType ?? 'unknown', resolution: i.resolution, files: i.files ?? 0, problems: Array.isArray(i.problems) ? i.problems : [], verifiedAt: i.resolution === 'verified' ? r.observedAt ?? null : null })),
         redeemElsewhere: r.redeemElsewhere ?? 0, unparsed: r.unparsed ?? 0 });
     }
+    const metadata = new Map(out.files.map(f => [JSON.stringify([f.accountId, f.fileKey]), f]));
     for (const [fileKey, h] of shards('dlh')) {
       if (!object(h) || typeof h.accountId !== 'string') { out.skipped.history++; continue; }
       const intended = typeof h.target === 'string' ? h.target.split('/').at(-1) : null;
-      out.history.push({ accountId: h.accountId, fileKey, provider, purchaseId: h.purchaseId ?? null, itemId: h.itemId ?? null, purchaseTitle: h.purchaseTitle ?? null, itemTitle: h.itemTitle ?? null, format: h.format ?? null,
+      // Phase 2 completion records omitted format and media. The same account's file metadata
+      // carries them. A browser-assigned extension may differ and cannot establish format.
+      const file = metadata.get(JSON.stringify([h.accountId, fileKey]));
+      out.history.push({ accountId: h.accountId, fileKey, provider, purchaseId: h.purchaseId ?? null, itemId: h.itemId ?? null, purchaseTitle: h.purchaseTitle ?? null, itemTitle: h.itemTitle ?? null,
+        contentType: file?.contentType ?? null, format: h.format ?? file?.format ?? null,
         intendedPath: h.target ?? null, intendedName: intended, actualName: null, nameDiffers: h.renamedByBrowser === true, completedAt: h.completedAt ?? at, bytes: h.bytes ?? null, expectedSize: h.expectedSize ?? null,
         signature: h.signature ?? null, evidence: h.evidence ?? 'browser-reported-complete', sizeCheck: h.sizeCheck ?? 'unknown', checksumVerified: false, attemptId: null, sessionId: null, downloads: 1, migratedFrom: 'storage-local' });
     }

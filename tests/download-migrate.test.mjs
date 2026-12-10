@@ -28,6 +28,9 @@ test('the previous storage migrates completely: entries, states, counters, histo
   assert.deepEqual(copy(sessions.map(s => [s.accountId.slice(0, 4), s.status, s.held.reason, s.planned]).sort()), [['1111', 'held', 'migrated', 5], ['2222', 'held', 'migrated', 1]]);
   // History and metadata keep their accounts.
   assert.deepEqual(copy((await all(db, 'history')).map(h => [h.accountId.slice(0, 4), h.fileKey, h.intendedName]).sort()), [['1111', 'humble:item-1:f1', 'synthetic_title_1.epub'], ['2222', 'humble:item-9:f9', 'synthetic_title_9.epub']]);
+  const completed = await all(db, 'history');
+  assert.equal(completed.find(h => h.accountId === ACCOUNT).format, 'epub', 'format comes from the exact saved file');
+  assert.equal(completed.find(h => h.accountId === OTHER).format, null, 'an intended filename alone does not establish the format');
   const [purchase] = await all(db, 'purchases'); assert.equal(purchase.status, 'partial'); assert.equal(purchase.items.length, 4);
   assert.equal((await all(db, 'files')).length, 3);
   const control = await db.tx(['control'], 'readonly', t => t.get('control', 'queue'));
