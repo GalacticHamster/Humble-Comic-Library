@@ -43,7 +43,11 @@ export async function diskSnapshot(dirs) {
 // browser: 'chrome' | 'firefox'. extension: an unpacked development package directory.
 // downloads: the profile's download directory (must already be set as its default; verified here).
 // args: extra browser arguments (synthetic runs map provider hosts to a local server).
-export async function openSession({browser, profile, extension, downloads, headless = true, chromeBinary = 'C:/Program Files/Google/Chrome/Application/chrome.exe', log = () => {}, args = []}) {
+// firefoxPrefs: extra Firefox preferences (synthetic runs route provider hosts through a local
+// proxy); acceptInsecureCerts: accept insecure certificates (Firefox); trustCertificates: PEM
+// certificates trusted in this (disposable) Firefox profile only, for a synthetic provider whose
+// host Firefox treats strictly (HSTS preload).
+export async function openSession({browser, profile, extension, downloads, headless = true, chromeBinary = 'C:/Program Files/Google/Chrome/Application/chrome.exe', log = () => {}, args = [], firefoxPrefs = {}, acceptInsecureCerts = false, trustCertificates = []}) {
   await mkdir(profile, {recursive: true}); await mkdir(downloads, {recursive: true});
   const s = {browser, events: [], restarts: 0, requests: [], net: []};
   if (browser === 'chrome') {
@@ -147,27 +151,72 @@ export async function openSession({browser, profile, extension, downloads, headl
     const mport = await freePort();
     // Marionette listens on the loopback interface only.
     await writeFile(join(profile, 'user.js'), [['marionette.port', mport], ['browser.shell.checkDefaultBrowser', false], ['toolkit.telemetry.enabled', false], ['datareporting.healthreport.uploadEnabled', false], ['browser.download.folderList', 2],
-      ['browser.download.dir', JSON.stringify(downloads)], ['browser.download.useDownloadDir', true], ['browser.download.always_ask_before_handling_new_types', false], ['browser.download.start_downloads_in_tmp_dir', false], ['extensions.webextOptionalPermissionPrompts', false]].map(([k, v]) => `user_pref("${k}", ${v});`).join('\n') + '\n');
+      ['browser.download.dir', JSON.stringify(downloads)], ['browser.download.useDownloadDir', true], ['browser.download.always_ask_before_handling_new_types', false], ['browser.download.start_downloads_in_tmp_dir', false], ['extensions.webextOptionalPermissionPrompts', false], ...Object.entries(firefoxPrefs).map(([k, v]) => [k, JSON.stringify(v)])].map(([k, v]) => `user_pref("${k}", ${v});`).join('\n') + '\n');
     const child = spawn(binary, [...(headless ? ['--headless'] : []), '--no-remote', '--profile', profile, '--marionette', '--remote-allow-system-access', 'about:blank'], {windowsHide: true, env: {...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1'}, stdio: ['ignore', 'pipe', 'pipe']}); child.on('error', () => {});
     const driver = await firefoxMarionette(mport); s.child = child; s.driver = driver;
-    await driver.send('WebDriver:NewSession', {capabilities: {alwaysMatch: {browserName: 'firefox'}}});
+    await driver.send('WebDriver:NewSession', {capabilities: {alwaysMatch: {browserName: 'firefox', ...(acceptInsecureCerts ? {acceptInsecureCerts: true} : {})}}});
     const value = r => r && typeof r === 'object' && 'value' in r ? r.value : r;
     const privileged = async (script, args = []) => { await driver.send('Marionette:SetContext', {value: 'chrome'}); try { return value(await driver.send('WebDriver:ExecuteScript', {script, args, newSandbox: false})); } finally { await driver.send('Marionette:SetContext', {value: 'content'}); } };
     const dir = await privileged('return Services.prefs.getStringPref("browser.download.dir");');
     if (dir !== downloads) throw Error('The profile must download to the approved directory.');
+    for (const pem of trustCertificates) await privileged('Cc["@mozilla.org/security/x509certdb;1"].getService(Ci.nsIX509CertDB).addCertFromBase64(arguments[0], "CTu,,"); return true;', [String(pem).replace(/-----[A-Z ]+-----|\s+/gu, '')]);
     s.extensionId = value(await driver.send('Addon:Install', {path: extension, temporary: true}));
-    await privileged(`const w = Services.wm.getMostRecentWindow(null); const g = w.__hbGuard = {requests: [], restarts: 0};
-      Services.obs.addObserver({observe(subject) { try { g.requests.push(subject.QueryInterface(Ci.nsIHttpChannel).URI.spec); } catch {} }}, 'http-on-modify-request');
+    // Every request, and (for classified traffic) which of the add-on's scripts opened it.
+    // - Content scripts: Firefox gives a content script's fetch the page's own principal, so the load
+    //   cannot tell it from the page's requests. A process script in every content process watches
+    //   requests being opened and reads the JavaScript stack that opened them: the add-on file on
+    //   that stack (a moz-extension:// frame), as Chrome's initiator stack shows it.
+    // - Extension pages: the add-on's principal.
+    // Attribution arrives asynchronously; a request waits for it up to ATTRIBUTION_WAIT_MS, and is
+    // page traffic without one. A redirect is a new channel whose load records the redirect chain.
+    const base = await privileged('return "moz-extension://" + WebExtensionPolicy.getByID(arguments[0]).mozExtensionHostname + "/";', [s.extensionId]);
+    const processScript = `(() => { const base = ${JSON.stringify(base)};
+      Services.obs.addObserver({observe(subject) { try { const ch = subject.QueryInterface(Ci.nsIHttpChannel); let script = null;
+        for (let st = Components.stack, i = 0; st && i < 200; i++, st = st.caller) if (st.filename && st.filename.startsWith(base)) { script = st.filename.slice(base.length).split(/[?#]/u)[0]; break; }
+        Services.cpmm.sendAsyncMessage('hb-guard-opened', {channel: String(ch.channelId), script}); } catch {} }}, 'http-on-opening-request'); })();`;
+    await privileged(`const w = Services.wm.getMostRecentWindow(null); const g = w.__hbGuard = {requests: [], net: [], opened: new Map(), resolved: new Map(), restarts: 0}, addon = arguments[0];
+      Services.ppmm.addMessageListener('hb-guard-opened', m => { g.opened.set(m.data.channel, m.data.script ?? null); });
+      Services.ppmm.loadProcessScript('data:,' + encodeURIComponent(arguments[1]), true);
+      const byPrincipal = ch => { const p = ch.loadInfo?.triggeringPrincipal; try { if (p && p.addonId === addon) return '(extension page)'; } catch {} return null; };
+      const header = (ch, name) => { try { return ch.getRequestHeader(name); } catch { return null; } };
+      const respHeader = (ch, name) => { try { return ch.getResponseHeader(name); } catch { return null; } };
+      const meta = new WeakMap();
+      Services.obs.addObserver({observe(subject) { try { const ch = subject.QueryInterface(Ci.nsIHttpChannel), url = ch.URI.spec, id = 'ff:' + ch.channelId;
+        g.requests.push(url); meta.set(ch, id);
+        g.net.push({kind: 'request', id, channel: String(ch.channelId), url, method: ch.requestMethod, principalScript: byPrincipal(ch), hop: (ch.loadInfo?.redirectChain?.length ?? 0) > 0, nextAction: header(ch, 'next-action') !== null, at: Date.now()}); } catch {} }}, 'http-on-modify-request');
+      const response = subject => { try { const ch = subject.QueryInterface(Ci.nsIHttpChannel), id = meta.get(ch); if (!id) return;
+        g.net.push({kind: 'response', id, url: ch.URI.spec, status: ch.responseStatus, location: respHeader(ch, 'location')}); } catch {} };
+      Services.obs.addObserver({observe: response}, 'http-on-examine-response');
+      Services.obs.addObserver({observe: response}, 'http-on-examine-cached-response');
+      Services.obs.addObserver({observe(subject) { try { const id = meta.get(subject.QueryInterface(Ci.nsIHttpChannel)); if (id) g.net.push({kind: 'done', id}); } catch {} }}, 'http-on-stop-request');
       const id = arguments[0], {AddonManager} = ChromeUtils.importESModule('resource://gre/modules/AddonManager.sys.mjs');
       AddonManager.addAddonListener({onDisabled(a) { if (a.id === id) g.restarts++; }, onInstalled(a) { if (a.id === id) g.restarts++; }});
-      return true;`, [s.extensionId]);
+      return true;`, [s.extensionId, processScript]);
     const page = await privileged('return WebExtensionPolicy.getByID(arguments[0]).getURL("downloads.html");', [s.extensionId]);
     await driver.send('WebDriver:Navigate', {url: page});
     s.extensionEval = async expression => {
       const r = value(await driver.send('WebDriver:ExecuteAsyncScript', {script: `const done = arguments[arguments.length - 1]; Promise.resolve().then(async () => (${expression})).then(v => done({v}), e => done({e: String(e && e.message || e)}));`, args: [], newSandbox: false}));
       if (r?.e) throw Error(r.e); return r?.v;
     };
-    s.drainPrivileged = async () => privileged('const g = Services.wm.getMostRecentWindow(null).__hbGuard; const out = {requests: g.requests.splice(0), restarts: g.restarts}; g.restarts = 0; return out;');
+    // Events in order; a request still waiting for its attribution holds back the events after it.
+    const ATTRIBUTION_WAIT_MS = 1500;
+    s.drainPrivileged = async () => privileged(`const g = Services.wm.getMostRecentWindow(null).__hbGuard, net = [];
+      while (g.net.length) {
+        const e = g.net[0];
+        if (e.kind === 'request') {
+          const opened = g.opened.has(e.channel) ? g.opened.get(e.channel) : undefined;
+          if (opened === undefined && e.principalScript === null && Date.now() - e.at < arguments[0]) break;
+          const script = e.principalScript ?? opened ?? null; g.resolved.set(e.id, script); g.opened.delete(e.channel);
+          const {channel, principalScript, ...rest} = e; net.push({...rest, script, automated: script !== null});
+        } else net.push({...e, automated: (g.resolved.get(e.id) ?? null) !== null});
+        g.net.shift();
+      }
+      const out = {requests: g.requests.splice(0), net, restarts: g.restarts}; g.restarts = 0; return out;`, [ATTRIBUTION_WAIT_MS]);
+    // Pages: a tab per page; scripts run in the page itself (its DOM, its fetch).
+    const extensionWindow = await driver.send('WebDriver:GetWindowHandle').then(value);
+    s.openPage = async url => { await driver.send('WebDriver:SwitchToWindow', {handle: extensionWindow}); const h = value(await driver.send('WebDriver:NewWindow', {type: 'tab'})).handle; await driver.send('WebDriver:SwitchToWindow', {handle: h}); await driver.send('WebDriver:Navigate', {url}).catch(() => {}); return {session: h}; };
+    s.pageEval = async (handle, expression) => { await driver.send('WebDriver:SwitchToWindow', {handle}); try { const r = value(await driver.send('WebDriver:ExecuteAsyncScript', {script: `const done = arguments[arguments.length - 1]; Promise.resolve().then(async () => (${expression})).then(v => done({v}), e => done({e: String(e && e.message || e)}));`, args: [], newSandbox: false})); if (r?.e) throw Error(r.e); return r?.v; } finally { await driver.send('WebDriver:SwitchToWindow', {handle: extensionWindow}); } };
+    s.observerEval = expression => s.extensionEval(expression);
     s.stopBackground = async () => privileged('const id = arguments[0]; return (async () => { const {AddonManager} = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs"); const a = await AddonManager.getAddonByID(id); await a.reload(); return true; })();', [s.extensionId]).catch(e => { if (!/unloaded/u.test(String(e))) throw e; }).then(async () => {
       // The add-on's pages unload with it; open the page again once the add-on is back.
       for (let n = 0; n < 50; n++) { await pause(200); try { const url = await privileged('return WebExtensionPolicy.getByID(arguments[0])?.getURL("downloads.html") ?? null;', [s.extensionId]); if (!url) continue; await driver.send('WebDriver:Navigate', {url}); if (value(await driver.send('WebDriver:ExecuteScript', {script: 'return typeof chrome?.downloads === "object";', args: []})) === true) return; } catch {} }
@@ -225,6 +274,18 @@ export async function enforce(session, guard, {destinations, revoke = true, stop
       for (const n of session.net.splice(0)) { if (n.kind === 'request') guard.providerRequest(n); else if (n.kind === 'response') guard.providerResponse(n); else guard.providerDone(n.id); onNet(n); }
       for (const e of session.events.splice(0)) if (e.type === 'restart') guard.restart(e.what); else log(e.type);
     } else if (session.browser === 'chrome') { session.net.splice(0); for (const url of session.requests.splice(0)) guard.request(url); for (const e of session.events.splice(0)) if (e.type === 'restart') guard.restart(e.what); }
+    else if (traffic) {
+      // Firefox, classified by the triggering principal (see openSession).
+      const p = await session.drainPrivileged().catch(e => { log('request observer unavailable: ' + String(e.message ?? e).slice(0, 200)); return {requests: [], net: [], restarts: 0}; });
+      const path = (u, base) => { try { return new URL(u, base).pathname; } catch { return null; } };
+      for (const n of p.net) {
+        // A signed-link request: Humble's signing server action posted to a purchase detail route.
+        if (n.kind === 'request') { const x = {...n, signing: n.method === 'POST' && n.nextAction === true && /^\/home\/library\/[^/]+\/?$/u.test(path(n.url) ?? '')}; delete x.nextAction; guard.providerRequest(x); onNet(x); }
+        else if (n.kind === 'response') { const x = {...n, location: n.location ? path(n.location, n.url) : null}; guard.providerResponse(x); onNet(x); }
+        else { guard.providerDone(n.id); onNet(n); }
+      }
+      if (p.restarts) guard.restart('add-on reloaded');
+    }
     else { const p = await session.drainPrivileged().catch(e => { log('request observer unavailable: ' + String(e.message ?? e).slice(0, 200)); return {requests: [], restarts: 0}; }); if (p.requests.length) log('requests observed: ' + p.requests.length + ' (' + [...new Set(p.requests.map(u => { try { return new URL(u).host; } catch { return '?'; } }))].join(', ') + ')'); for (const url of p.requests) guard.request(url); if (p.restarts) guard.restart('add-on reloaded'); }
     const r = guard.tick();
     if (r.stop && !stopped) await stop(r.violations.map(v => v.code).join(', '));
