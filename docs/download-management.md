@@ -468,12 +468,27 @@ file. For one provider file and one local file, in decreasing strength:
    counts only after a checksum match.
 3. **Name and size elsewhere**, unique among provider files and local files: probable. It counts
    only after a checksum match or a person's choice.
+4. **Checksum only** (full check only): a local file whose name matches no provider file, of
+   exactly the size of a provider file that has no other candidate. It is read, and it identifies
+   that file only if its published checksum matches; a different checksum leaves the earlier
+   result. Sizes shared by more than three local files or more than three such provider files are
+   not read.
 
 A name alone, a size alone or a similar title never identifies a file. A file of another format
 with the same stem is another file. A name and size shared by several provider files is
 ambiguous; the review lists the candidates, and a person can choose one. Identical published
 contents at another purchase's path are reported as equivalent contents, not as this purchase's
 copy. `.part`, `.crdownload` and similar files never count; an empty file is a mismatch.
+
+A matching checksum proves the content. It makes a local file a purchase's own copy only when no
+other provider file claims that local file. Identical content belonging to several purchases
+(repeat or overlapping bundles) stays ambiguous, marked as confirmed content
+(`content-confirmed-shared`), so one copy is never assigned to a particular purchase.
+
+When a provider file is not found but the folder holds a file of the same name at another size
+(`older-version`: usually a version the provider has since replaced) or the same name in another
+format (`other-format`: possibly one the provider no longer offers), the result's reason says so.
+Its state does not change, and such a file is never read for checksums.
 
 The selected folder's place in the library is inferred from aligned paths. At least 90% must agree,
 and the place must be shown by at least a tenth of the files expected there (up to three), so one
