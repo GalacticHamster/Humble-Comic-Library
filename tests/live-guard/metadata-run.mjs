@@ -245,6 +245,17 @@ const OPS = {
   },
   // The review of a check, as counts (no file or folder names except recognized-folder date shapes).
   async 'backup-review'() { return ext(REVIEW); },
+  // Read-only: the account's provider file records (name, size, published checksums, content type,
+  // purchase and item titles) written to the evidence directory for local backup analysis. Kept
+  // out of version control: it lists a personal library.
+  async 'backup-expected-files'({file = 'expected-files.json'}) {
+    const rows = await ext(`(async () => {
+      const db = await LibraryDownloadStore.indexedDB(indexedDB, 'hcl-downloads-humble'), { humbleAccountId: account } = await chrome.storage.local.get({ humbleAccountId: null });
+      return db.tx(['files'], 'readonly', async t => (await t.query('files', { prefix: [account] })).map(f => [f.fileKey, f.purchaseId, f.purchaseTitle, f.itemTitle, f.contentType, f.format, f.fileName, f.expectedSize, f.checksums?.md5 ?? null, f.checksums?.sha1 ?? null, f.supplemental === true]));
+    })()`);
+    await writeFile(join(evidence, file.replace(/[^\w.-]/gu, '_')), JSON.stringify(rows));
+    return { files: rows.length, withMd5: rows.filter(r => r[8]).length, withSize: rows.filter(r => r[7] != null).length };
+  },
   // Read-only: how the saved results of all backup locations together cover the account's
   // purchases and files (counts only; nothing is written).
   async 'backup-union'() {
@@ -323,7 +334,7 @@ const REVIEW = `(() => {
     scope: r.scope ? { place: r.scope.prefix ? 'folder of the library (' + r.scope.prefix.split('/').length + ' levels)' : 'whole library', offsetLevels: r.scope.offset ? r.scope.offset.split('/').length : 0 } : null, coverage: r.coverage,
     expectedFiles: found.length, preferredFiles: wanted.length, purchases: new Set(found.map(x => x.purchaseId)).size, purchasesWithFileFound: new Set(found.filter(x => ['located', 'probable', 'needs-checksum', 'ambiguous', 'mismatch'].includes(x.state)).map(x => x.purchaseId)).size,
     states: tally(found, x => x.state), preferredStates: tally(wanted, x => x.state), reasons: tally(found.filter(x => x.state !== 'located'), x => x.state + ': ' + x.reason),
-    locatedBy: tally(located, x => x.match), expectedPathFolderDate: tally(located.filter(x => x.match === 'expected-path'), x => x.folderExact ? 'same name and date' : 'date differs or absent'),
+    locatedBy: tally(located, x => x.match), checksums: tally(found.filter(x => x.checksum), x => x.state + ': ' + x.reason + ': ' + x.checksum.result), reasonsAll: tally(found, x => x.state + ': ' + x.reason), expectedPathFolderDate: tally(located.filter(x => x.match === 'expected-path'), x => x.folderExact ? 'same name and date' : 'date differs or absent'),
     localFolderDateShapes: tally(located.filter(x => x.folder), x => shape(x.folder.name)), sizes: tally(found.filter(x => x.state !== 'unknown' && x.state !== 'missing'), x => x.size),
     nameKinds: tally(found.filter(x => x.nameKind), x => x.nameKind), equivalentContent: found.filter(x => x.equivalent).length, providerEmptyFiles: found.filter(x => x.expectedSize === 0).length,
     byType: tally(wanted, x => x.contentType + ': ' + x.state), recognizedPurchaseFolders: folders.length, recognizedFolderDateShapes: tally(folders, f => shape(f.folder)), recognizedLayouts: Object.keys(tally(folders, f => f.layout)).length,

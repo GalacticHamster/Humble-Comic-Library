@@ -17,7 +17,8 @@
   const STATE = { located: 'Found', probable: 'Probably found (same name and size elsewhere)', 'needs-checksum': 'Found under another file extension; needs a checksum',
     ambiguous: 'Several possible files', mismatch: 'Found, but size or checksum differs', missing: 'Not in the checked folder', unknown: 'Not checked (outside the selected folder)' };
   const REASON = { 'expected-path': 'at its expected place', 'several-copies': 'several copies found', 'name-and-size-elsewhere': 'same name and size in another folder', 'extension-differs': 'saved with a different extension',
-    'several-candidates': 'more than one file could be this one', 'weak-evidence': 'not enough evidence', 'size-differs': 'the size differs from Humble’s', 'checksum-differs': 'the checksum differs from Humble’s',
+    'several-candidates': 'more than one file could be this one', 'checksum-only': 'identified by its checksum under another name', 'size-only': 'only the size matches; needs a checksum',
+    'content-confirmed-shared': 'the checksum matches, but the same file belongs to more than one purchase', 'weak-evidence': 'not enough evidence', 'size-differs': 'the size differs from Humble’s', 'checksum-differs': 'the checksum differs from Humble’s',
     'not-in-selected-folder': 'not in the selected folder', 'outside-selected-scope': 'outside the selected folder', 'listing-incomplete': 'the folder could not be read completely', 'scope-undetermined': 'the folder’s place in your backup could not be determined',
     'user-associated': 'chosen by you', 'outside-confirmed-coverage': 'not found; this folder is not confirmed to hold it', 'provider-empty-file': 'Humble lists this file as empty (0 bytes)' };
   let locations = [], source = null, review = null, controller = null, pool = null, reviewPage = 0, lastHandle = null;
@@ -129,14 +130,15 @@
       say('dl-backup-progress', 'Reading your library: ' + plural(files.length, 'file') + '…');
     }
     if (M.account() !== scope) { running(false); say('dl-backup-progress', 'The saved account changed. Check again.'); return; }
-    const result = B.match(index, files, { complete: source.complete });
+    // A full check also offers files under other names that have a provider file's exact size.
+    const result = B.match(index, files, { complete: source.complete, bySize: level === 'full' || level === 'force' });
     const byId = new Map(index.files.map(e => [e.id, e])), computed = new Map(), notes = { changed: 0, unreadable: 0, reused: 0, epub: 0, reuseRefused: false };
     // Which files to read, by level. A requested full check never reuses earlier results.
     const force = level === 'force', wantHash = r => level === 'full' || level === 'force' ? ['located', 'probable', 'needs-checksum', 'ambiguous'].includes(r.state) : level === 'uncertain' ? ['probable', 'needs-checksum', 'ambiguous'].includes(r.state) : false;
     const saved = force || !continuous ? new Map() : await checkpoint.load(locationId, selection.key), jobs = [], reuse = [];
     for (const r of result.results.values()) {
       if (!wantHash(r) || !(r.file.checksums.md5 || r.file.checksums.sha1)) continue;
-      for (const c of (r.state === 'ambiguous' ? r.candidates.slice(0, 5) : [r.chosen])) {
+      for (const c of (r.state === 'ambiguous' || r.reason === 'size-only' ? r.candidates.slice(0, 5) : [r.chosen])) {
         const prev = r.file.previous;
         if (!force && continuous && prev && B.reusable(prev, c.entry, r.file, { selectionKey: selection.key })) { if (!reuse.some(x => x.entry.id === c.entry.id)) reuse.push({ entry: c.entry, file: r.file, algorithm: prev.checksum.algorithm }); continue; }
         const cp = saved.get(c.entry.path);

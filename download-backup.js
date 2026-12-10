@@ -100,8 +100,11 @@
 
   // ---------------------------------------------------------------- matching
   // Matches every expected file against the index with lookups only (no all-pairs comparison).
-  // complete: the directory listing finished without errors. Returns per-file results and the scope.
-  function match(index, rawFiles, { complete = true } = {}) {
+  // complete: the directory listing finished without errors. bySize: also offer local files that
+  // match no expected name but have a provider file's exact size, as candidates for a checksum
+  // (checksum-only recognition; only for a check that reads checksums, since an equal size alone
+  // proves nothing). Returns per-file results and the scope.
+  function match(index, rawFiles, { complete = true, bySize = false } = {}) {
     const files = prepare(rawFiles), results = new Map(), claims = new Map(), scopeVotes = new Map();
     // How many provider files share a name and size: a shared pair can never identify a file by itself.
     const pairCount = new Map();
@@ -169,6 +172,9 @@
       else if (complete && inScope(f)) { state = 'missing'; reason = 'not-in-selected-folder'; }
       else { state = 'unknown'; reason = scope === null ? 'scope-undetermined' : complete ? 'outside-selected-scope' : 'listing-incomplete'; }
       r.state = state; r.reason = reason; r.chosen = chosen; r.inScope = inScope(f);
+      // Local files another provider file also claims: identical content found there is not this
+      // purchase's own copy (see resolve).
+      r.shared = new Set(list.filter(c => (claims.get(c.entry.id) ?? []).some(o => o.fileKey !== fileKey)).map(c => c.entry.id));
       if (r.inScope) { coverage.expected++; if (!['missing', 'unknown'].includes(state)) coverage.found++; }
       // Identical published content claimed by another file's expected path: equivalent content,
       // not this file's own copy.
@@ -177,9 +183,31 @@
         if (o.fileKey !== fileKey && o.rank === 'path' && other?.checksums?.md5 === f.checksums.md5) r.equivalentContent = { fileKey: o.fileKey, path: c.entry.path };
       }
     }
+    if (bySize) sizeCandidates(index, results, claims);
     return { results, scope, coverage, complete, partial: index.partial, ignored: index.ignored, ignoredFolders: index.ignoredFolders, rejected: index.rejected, truncated: index.truncated };
   }
-  const RANK = { path: 0, 'path-renamed': 1, 'name-size': 2, 'name-size-renamed': 3, 'path-size-mismatch': 4 };
+  // Checksum-only recognition: a provider file with no candidate at all, and local files that no
+  // provider file claims by name, of exactly its size. Sizes shared by more than three local files
+  // or more than three such provider files are skipped (a checksum read for every coincidence would
+  // be unbounded). The result needs a checksum; a local file offered to several provider files is
+  // shared, so identical content there is never assigned to one of them.
+  const SIZE_LIMIT = 3;
+  function sizeCandidates(index, results, claims) {
+    const local = new Map(), wanted = new Map();
+    for (const e of index.files) if (!claims.has(e.id) && e.size > 0 && !incomplete(e.name, e.size, e.size)) (local.get(e.size) ?? local.set(e.size, []).get(e.size)).push(e);
+    for (const r of results.values()) if (!r.candidates.length && r.file.expectedSize > 0 && (r.file.checksums?.md5 || r.file.checksums?.sha1)) (wanted.get(r.file.expectedSize) ?? wanted.set(r.file.expectedSize, []).get(r.file.expectedSize)).push(r);
+    for (const [size, rs] of wanted) {
+      const entries = local.get(size) ?? [];
+      if (!entries.length || entries.length > SIZE_LIMIT || rs.length > SIZE_LIMIT) continue;
+      for (const r of rs) {
+        r.withoutSize = { state: r.state, reason: r.reason };
+        r.candidates = entries.map(entry => ({ entry, rank: 'size-only', size: 'match', nameKind: 'other-name', alignment: 0, exact: false, folder: null, layout: null, scope: null }));
+        r.state = 'needs-checksum'; r.reason = 'size-only'; r.chosen = r.candidates[0];
+        r.shared = rs.length > 1 ? new Set(entries.map(e => e.id)) : new Set();
+      }
+    }
+  }
+  const RANK = { path: 0, 'path-renamed': 1, 'name-size': 2, 'name-size-renamed': 3, 'path-size-mismatch': 4, 'size-only': 5 };
   // An aligned folder whose date differs (or is absent on one side) is weaker than one that agrees.
   const score = c => RANK[c.rank] + (['path', 'path-renamed'].includes(c.rank) && !c.exact ? 0.5 : 0);
 
@@ -196,12 +224,19 @@
     return { algorithm: null, result: 'unavailable' };
   }
   // Resolves a result after checksums were computed for some of its candidates (entryId -> digests).
+  // A matching checksum proves the content. It makes the file this purchase's own copy only when no
+  // other provider file claims that local file; identical content shared with another purchase (a
+  // repeat or overlapping bundle) stays ambiguous, marked as confirmed content.
   function resolve(r, computed) {
-    const verified = r.candidates.filter(c => computed.has(c.entry.id) && checksumResult(r.file, computed.get(c.entry.id)).result === 'match');
-    if (verified.length) {
-      const c = verified.sort((a, b) => RANK[a.rank] - RANK[b.rank])[0];
-      return { ...r, state: 'located', chosen: c, reason: c.rank === 'path' ? 'expected-path' : c.nameKind === 'extension-changed' ? 'extension-differs' : 'name-and-size-elsewhere', checksum: { ...checksumResult(r.file, computed.get(c.entry.id)), path: c.entry.path } };
+    const verified = r.candidates.filter(c => computed.has(c.entry.id) && checksumResult(r.file, computed.get(c.entry.id)).result === 'match').sort((a, b) => RANK[a.rank] - RANK[b.rank]);
+    const own = verified.filter(c => !r.shared?.has(c.entry.id));
+    if (own.length) {
+      const c = own[0];
+      return { ...r, state: 'located', chosen: c, reason: c.rank === 'path' ? 'expected-path' : c.rank === 'size-only' ? 'checksum-only' : c.nameKind === 'extension-changed' ? 'extension-differs' : 'name-and-size-elsewhere', checksum: { ...checksumResult(r.file, computed.get(c.entry.id)), path: c.entry.path } };
     }
+    if (verified.length) { const c = verified[0]; return { ...r, state: 'ambiguous', chosen: c, reason: 'content-confirmed-shared', checksum: { ...checksumResult(r.file, computed.get(c.entry.id)), path: c.entry.path } }; }
+    // An equal size alone proved nothing: a different checksum there is another file, not a damaged copy.
+    if (r.reason === 'size-only') return r.candidates.every(c => computed.has(c.entry.id)) ? { ...r, ...r.withoutSize, chosen: null } : r;
     const tested = r.chosen && computed.has(r.chosen.entry.id) ? checksumResult(r.file, computed.get(r.chosen.entry.id)) : null;
     if (tested?.result === 'mismatch') return { ...r, state: 'mismatch', reason: 'checksum-differs', checksum: { ...tested, path: r.chosen.entry.path } };
     return r;

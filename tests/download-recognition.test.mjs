@@ -133,3 +133,45 @@ test('negative control: without the reconciliation, historical dates would be lo
   const broken = load(['library-entitlements.js', 'library-browser.js', 'download-paths.js', 'download-core.js'], {}, {'download-humble.js': s.replace(from, 'return out;')}).HumbleDownloads;
   assert.deepEqual(copy(datesOf(broken.inventory(state([['n1', 'Humble Comics Bundle: Astro City']], [order('ORDER1', 'Humble Comics Bundle: Astro City', '2026-10-28T14:52:08.000Z')])))), {n1: [null, null, null]});
 });
+
+// ------------------------------------------------------------ checksum-only recognition and shared content
+const resolved = (r, digests) => Object.fromEntries([...r.results].map(([k, x]) => { const y = B.resolve(x, digests); return [k, [y.state, y.reason]]; }));
+const digestsFor = (r, md5ByPath) => new Map([...new Set([...r.results.values()].flatMap(x => x.candidates.map(c => c.entry)))].filter(e => md5ByPath[e.path]).map(e => [e.id, {md5: md5ByPath[e.path]}]));
+test('a full check identifies a renamed file by size and published checksum; a quick check does not', () => {
+  const files = [pf('a', 'p1', 'AstroCity', 'astro1.cbz', 1234, {md5: 'a'.repeat(32)})];
+  const index = B.buildIndex([local('Backup/My Comics/Astro City #1 (2026).cbz', 1234), local('Backup/Other/unrelated.cbz', 999)]);
+  assert.equal(B.match(index, files).results.get('a').state, 'unknown', 'quick: an equal size proves nothing');
+  const r = B.match(index, files, {bySize: true});
+  assert.deepEqual([r.results.get('a').state, r.results.get('a').reason], ['needs-checksum', 'size-only']);
+  assert.deepEqual(copy(resolved(r, digestsFor(r, {'Backup/My Comics/Astro City #1 (2026).cbz': 'a'.repeat(32)}))), {a: ['located', 'checksum-only']});
+  // Another file of that size: not a damaged copy, just not this file.
+  assert.deepEqual(copy(resolved(r, digestsFor(r, {'Backup/My Comics/Astro City #1 (2026).cbz': 'b'.repeat(32)}))), {a: ['unknown', 'scope-undetermined']});
+});
+test('checksum-only recognition skips files already claimed by name and sizes shared too widely', () => {
+  const files = [pf('a', 'p1', 'AstroCity', 'astro1.cbz', 1234), pf('b', 'p1', 'AstroCity', 'astro2.cbz', 1234)];
+  // The only local file of that size is astro2.cbz itself: it is never offered to astro1.
+  let r = B.match(B.buildIndex([local('Backup/x/astro2.cbz', 1234)]), files, {bySize: true});
+  assert.notEqual(r.results.get('a').reason, 'size-only');
+  const many = [1, 2, 3, 4].map(i => local(`Backup/x/renamed${i}.cbz`, 777));
+  r = B.match(B.buildIndex(many), [pf('c', 'p1', 'AstroCity', 'astro3.cbz', 777)], {bySize: true});
+  assert.equal(r.results.get('c').state, 'unknown', 'four local files of one size: not read');
+});
+test('identical content of two purchases confirmed by checksum stays ambiguous: neither purchase owns the copy', () => {
+  const md5 = 'c'.repeat(32), files = [pf('a', 'p1', '200101_ValiantFree', 'xo1.cbz', 500, {md5}), pf('b', 'p2', '210101_ValiantFree', 'xo1.cbz', 500, {md5})];
+  const r = B.match(B.buildIndex([local('Backup/Elsewhere/xo1.cbz', 500)]), files);
+  assert.deepEqual(copy(states(r)), {a: 'ambiguous', b: 'ambiguous'});
+  assert.deepEqual(copy(resolved(r, digestsFor(r, {'Backup/Elsewhere/xo1.cbz': md5}))), {a: ['ambiguous', 'content-confirmed-shared'], b: ['ambiguous', 'content-confirmed-shared']});
+  // Size-only: one renamed copy offered to two provider files with the same content.
+  const r2 = B.match(B.buildIndex([local('Backup/Elsewhere/renamed.cbz', 500)]), [pf('c', 'p1', 'A', 'one.cbz', 500, {md5}), pf('d', 'p2', 'B', 'two.cbz', 500, {md5})], {bySize: true});
+  assert.deepEqual(copy(resolved(r2, digestsFor(r2, {'Backup/Elsewhere/renamed.cbz': md5}))), {c: ['ambiguous', 'content-confirmed-shared'], d: ['ambiguous', 'content-confirmed-shared']});
+  // Two local copies of one purchase's file: confirmed, and that purchase's own.
+  const r3 = B.match(B.buildIndex([local('Backup/A/solo.cbz', 400), local('Backup/B/solo.cbz', 400)]), [pf('e', 'p3', 'Solo', 'solo.cbz', 400, {md5: 'e'.repeat(32)})]);
+  assert.deepEqual(copy(resolved(r3, digestsFor(r3, {'Backup/A/solo.cbz': 'e'.repeat(32), 'Backup/B/solo.cbz': 'e'.repeat(32)}))), {e: ['located', 'name-and-size-elsewhere']});
+});
+test('negative control: without the shared-content rule, one copy would be assigned to both purchases', () => {
+  const broken = altered('download-backup.js', 'const own = verified.filter(c => !r.shared?.has(c.entry.id));', 'const own = verified;');
+  const md5 = 'c'.repeat(32), files = [pf('a', 'p1', '200101_ValiantFree', 'xo1.cbz', 500, {md5}), pf('b', 'p2', '210101_ValiantFree', 'xo1.cbz', 500, {md5})];
+  const r = broken.match(broken.buildIndex([local('Backup/Elsewhere/xo1.cbz', 500)]), files);
+  const out = Object.fromEntries([...r.results].map(([k, x]) => [k, broken.resolve(x, new Map([...new Set([...r.results.values()].flatMap(y => y.candidates.map(c => c.entry)))].map(e => [e.id, {md5}]))).state]));
+  assert.deepEqual(copy(out), {a: 'located', b: 'located'});
+});
