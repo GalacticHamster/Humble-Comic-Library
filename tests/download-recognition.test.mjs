@@ -175,3 +175,11 @@ test('negative control: without the shared-content rule, one copy would be assig
   const out = Object.fromEntries([...r.results].map(([k, x]) => [k, broken.resolve(x, new Map([...new Set([...r.results.values()].flatMap(y => y.candidates.map(c => c.entry)))].map(e => [e.id, {md5}]))).state]));
   assert.deepEqual(copy(out), {a: 'located', b: 'located'});
 });
+test('an older version or another format of a file is named in the reason but never counts as the file', () => {
+  const files = [pf('a', 'p1', 'TheBoys', 'theboys_vol8.cbz', 1000), pf('b', 'p1', 'TheBoys', 'electronics.pdf', 2000)];
+  const r = B.match(B.buildIndex([local('Old/Comics/TheBoys/EPUB/theboys_vol8.epub', 900), local('Old/Books/electronics.pdf', 1999)]), files);
+  assert.deepEqual(copy(Object.fromEntries([...r.results].map(([k, x]) => [k, [x.state, x.reason]]))), {a: ['unknown', 'other-format'], b: ['unknown', 'older-version']});
+  // A full check does not read them either: they are never candidates.
+  const full = B.match(B.buildIndex([local('Old/Comics/TheBoys/EPUB/theboys_vol8.epub', 900), local('Old/Books/electronics.pdf', 1999)]), files, {bySize: true});
+  assert.deepEqual(copy([...full.results.values()].map(x => x.candidates.length)), [0, 0]);
+});

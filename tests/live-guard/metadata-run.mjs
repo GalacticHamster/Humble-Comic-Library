@@ -268,6 +268,23 @@ const OPS = {
     await writeFile(join(evidence, file.replace(/[^\w.-]/gu, '_')), JSON.stringify(rows));
     return { files: rows.length, withMd5: rows.filter(r => r[8]).length, withSize: rows.filter(r => r[7] != null).length };
   },
+  // Read-only: the saved per-file results of every selected backup location (state, reason, local
+  // path, checksum result) written to the evidence directory for local analysis. Kept out of version
+  // control: it names a personal library's files.
+  async 'backup-results'({file = 'backup-results.json'}) {
+    const rows = await ext(`(async () => {
+      const db = await LibraryDownloadStore.indexedDB(indexedDB, 'hcl-downloads-humble'), { humbleAccountId: account } = await chrome.storage.local.get({ humbleAccountId: null });
+      return db.tx(['locations', 'verifications'], 'readonly', async t => {
+        const out = [];
+        for (const l of (await t.query('locations', {})).filter(l => l.kind === 'selected-folder'))
+          for (const v of await t.query('verifications', { prefix: [account, l.id] })) out.push([l.label, v.fileKey, v.state, v.reason, v.relativePath, v.localSize, v.checksum?.result ?? null, v.method ?? null]);
+        return out;
+      });
+    })()`);
+    await writeFile(join(evidence, file.replace(/[^\w.-]/gu, '_')), JSON.stringify(rows));
+    const tally = {}; for (const r of rows) { const k = r[0] + ': ' + r[2] + (r[6] ? ' (checksum ' + r[6] + ')' : ''); tally[k] = (tally[k] ?? 0) + 1; }
+    return tally;
+  },
   // Read-only: how the saved results of all backup locations together cover the account's
   // purchases and files (counts only; nothing is written).
   async 'backup-union'() {

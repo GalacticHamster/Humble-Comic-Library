@@ -171,6 +171,14 @@
       else if (mismatched.length) { state = 'mismatch'; chosen = mismatched[0]; reason = 'size-differs'; }
       else if (complete && inScope(f)) { state = 'missing'; reason = 'not-in-selected-folder'; }
       else { state = 'unknown'; reason = scope === null ? 'scope-undetermined' : complete ? 'outside-selected-scope' : 'listing-incomplete'; }
+      // Not found, but the folder holds the same name at another size (an older version the provider
+      // has since replaced) or the same name in another format (one the provider may no longer
+      // offer). Said in the reason only: such a file is never this provider file.
+      if (state === 'missing' || state === 'unknown') {
+        const same = index.byName.get(f.lowerName) ?? [], stem = (index.byStem.get(norm(stemOf(f.fileName))) ?? []).filter(e => extOf(e.name) !== extOf(f.fileName));
+        if (same.some(e => f.expectedSize != null && e.size !== f.expectedSize && !incomplete(e.name, e.size, f.expectedSize))) reason = 'older-version';
+        else if (stem.length) reason = 'other-format';
+      }
       r.state = state; r.reason = reason; r.chosen = chosen; r.inScope = inScope(f);
       // Local files another provider file also claims: identical content found there is not this
       // purchase's own copy (see resolve).

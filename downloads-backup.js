@@ -19,7 +19,7 @@
   const REASON = { 'expected-path': 'at its expected place', 'several-copies': 'several copies found', 'name-and-size-elsewhere': 'same name and size in another folder', 'extension-differs': 'saved with a different extension',
     'several-candidates': 'more than one file could be this one', 'checksum-only': 'identified by its checksum under another name', 'size-only': 'only the size matches; needs a checksum',
     'content-confirmed-shared': 'the checksum matches, but the same file belongs to more than one purchase', 'weak-evidence': 'not enough evidence', 'size-differs': 'the size differs from Humble’s', 'checksum-differs': 'the checksum differs from Humble’s',
-    'not-in-selected-folder': 'not in the selected folder', 'outside-selected-scope': 'outside the selected folder', 'listing-incomplete': 'the folder could not be read completely', 'scope-undetermined': 'the folder’s place in your backup could not be determined',
+    'not-in-selected-folder': 'not in the selected folder', 'older-version': 'this folder has a file of the same name but another size, probably an older version', 'other-format': 'this folder has the same title in another format', 'outside-selected-scope': 'outside the selected folder', 'listing-incomplete': 'the folder could not be read completely', 'scope-undetermined': 'the folder’s place in your backup could not be determined',
     'user-associated': 'chosen by you', 'outside-confirmed-coverage': 'not found; this folder is not confirmed to hold it', 'provider-empty-file': 'Humble lists this file as empty (0 bytes)' };
   let locations = [], source = null, review = null, controller = null, pool = null, reviewPage = 0, lastHandle = null;
 
