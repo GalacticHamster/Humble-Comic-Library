@@ -217,7 +217,7 @@
       const v = verifications.get(f.fileKey) ?? null;
       const category = D.incrementalCategory({ file: { ...D.normalizeFile(f), firstListedAt: f.firstListedAt ?? null }, history: h, imported, verification: v, open: open.has(f.fileKey), failed: failed.has(f.fileKey),
         purchasedAt: purchased.get(f.purchaseId) ?? null, lastBackupAt, mode: locationId ? 'location' : mode, trustImported, equivalent: !h && completedContent.has(D.signature(D.normalizeFile(f))) });
-      out.set(f.fileKey, { category, include: selected.has(category), newCopy: Boolean(h) && ['missing', 'changed'].includes(category), history: h, imported, verification: v });
+      out.set(f.fileKey, { category, include: selected.has(category), newCopy: Boolean(h) && ['missing', 'differs', 'changed'].includes(category), history: h, imported, verification: v });
     }
     return out;
   }

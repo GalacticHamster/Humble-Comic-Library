@@ -347,7 +347,7 @@
   const categoryNames = { 'completed-before': 'Downloaded before', 'already-queued': 'Already queued', 'changed-since-download': 'Changed at Humble',
     'new-purchase': 'Purchased since the last backup', 'newly-listed': 'Listed since the last backup', 'not-recorded': 'No completion recorded', missing: 'Missing from the checked folder',
     changed: 'Changed at Humble since your copy', 'needs-verification': 'Recorded elsewhere; not found in a check yet', uncertain: 'Uncertain match in the checked folder',
-    satisfied: 'Already in the backup', 'equivalent-present': 'Identical content already in the backup under another purchase', 'equivalent-downloaded': 'Identical content already downloaded for another purchase', 'satisfied-imported': 'Recorded in imported history', 'failed-before': 'Previously unsuccessful', queued: 'Already queued' };
+    satisfied: 'Already in the backup', differs: 'Present, but different from Humble’s listing', 'equivalent-present': 'Identical content already in the backup under another purchase', 'equivalent-downloaded': 'Identical content already downloaded for another purchase', 'satisfied-imported': 'Recorded in imported history', 'failed-before': 'Previously unsuccessful', queued: 'Already queued' };
   function planSummary() {
     if (!plan) return;
     const { response } = plan, rows = chosenRows();

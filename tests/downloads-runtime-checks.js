@@ -579,6 +579,13 @@ async function installedDownloadChecks(phase, config) {
     // Nothing is missing until the person says what the folder should contain.
     check(!document.getElementById('dl-backup-coverage').hidden && review.rows.every(r => r.state !== 'missing') && row('comic vol 2.cbz').reason === 'outside-confirmed-coverage', 'default coverage marks nothing missing: ' + JSON.stringify(row('comic vol 2.cbz')));
     check(/not counted as missing/u.test(document.getElementById('dl-backup-review-summary').textContent), 'the review says why files not found are not missing');
+    // The review keeps apart a verified current file, a name-and-size find, identical shared content, and an older version or another format.
+    const say = r => backupView().describe(r), md5 = { algorithm: 'md5', result: 'match' };
+    check(/^Verified: this purchase’s copy/u.test(say({ state: 'located', reason: 'expected-path', checksum: md5 })), 'verified current file: ' + say({ state: 'located', reason: 'expected-path', checksum: md5 }));
+    check(/not verified by checksum/u.test(say({ state: 'located', reason: 'expected-path' })), 'name and size only');
+    check(/^Identical content found.*not counted as this purchase’s own copy/u.test(say({ state: 'ambiguous', reason: 'content-confirmed-shared', checksum: md5 })), 'shared content');
+    check(/older version/u.test(say({ state: 'unknown', reason: 'older-version' })) && /another format/u.test(say({ state: 'missing', reason: 'other-format' })) && /^Not found/u.test(say({ state: 'unknown', reason: 'older-version' })), 'older version and other format are not the file');
+    checks.push('the backup review tells apart a verified current file, a name-and-size find, identical shared content, and an older version or another format');
     document.querySelector('input[name="dl-backup-coverage"][value="complete"]').click();
     await until('coverage applied', async () => backupView().review.rows.some(r => r.state === 'missing'), 10000);
     checks.push('files not found count as missing only after the person confirms the folder holds the whole recognized place');

@@ -190,3 +190,10 @@ test('an older version or another format of a file is named in the reason but ne
   const full = B.match(B.buildIndex([local('Old/Comics/TheBoys/EPUB/theboys_vol8.epub', 900), local('Old/Books/electronics.pdf', 1999)]), files, {bySize: true});
   assert.deepEqual(copy([...full.results.values()].map(x => x.candidates.length)), [0, 0]);
 });
+test('a full check confirms a copy whose size differs from an out-of-date provider size by its checksum', () => {
+  const md5 = '7'.repeat(32), files = [pf('a', 'p1', 'AstroCity', 'astro1.cbz', 1000, {md5})];
+  const r = B.match(B.buildIndex([local('Backup/Books/Comics/AstroCity/astro1.cbz', 1010)]), files);
+  assert.deepEqual([r.results.get('a').state, r.results.get('a').reason], ['mismatch', 'size-differs']);
+  assert.deepEqual(copy(resolved(r, digestsFor(r, {'Backup/Books/Comics/AstroCity/astro1.cbz': md5}))), {a: ['located', 'provider-size-outdated']});
+  assert.deepEqual(copy(resolved(r, digestsFor(r, {'Backup/Books/Comics/AstroCity/astro1.cbz': '8'.repeat(32)}))), {a: ['mismatch', 'checksum-differs']});
+});

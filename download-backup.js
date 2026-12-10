@@ -242,7 +242,7 @@
     const own = verified.filter(c => !r.shared?.has(c.entry.id));
     if (own.length) {
       const c = own[0];
-      return { ...r, state: 'located', chosen: c, reason: c.rank === 'path' ? 'expected-path' : c.rank === 'size-only' ? 'checksum-only' : c.nameKind === 'extension-changed' ? 'extension-differs' : 'name-and-size-elsewhere', checksum: { ...checksumResult(r.file, computed.get(c.entry.id)), path: c.entry.path } };
+      return { ...r, state: 'located', chosen: c, reason: c.rank === 'path' ? 'expected-path' : c.rank === 'path-size-mismatch' ? 'provider-size-outdated' : c.rank === 'size-only' ? 'checksum-only' : c.nameKind === 'extension-changed' ? 'extension-differs' : 'name-and-size-elsewhere', checksum: { ...checksumResult(r.file, computed.get(c.entry.id)), path: c.entry.path } };
     }
     if (verified.length) { const c = verified[0]; return { ...r, state: 'ambiguous', chosen: c, reason: 'content-confirmed-shared', checksum: { ...checksumResult(r.file, computed.get(c.entry.id)), path: c.entry.path } }; }
     // An equal size alone proved nothing: a different checksum there is another file, not a damaged copy.

@@ -18,7 +18,7 @@
     ambiguous: 'Several possible files', mismatch: 'Found, but size or checksum differs', missing: 'Not in the checked folder', unknown: 'Not checked (outside the selected folder)' };
   const REASON = { 'expected-path': 'at its expected place', 'several-copies': 'several copies found', 'name-and-size-elsewhere': 'same name and size in another folder', 'extension-differs': 'saved with a different extension',
     'several-candidates': 'more than one file could be this one', 'checksum-only': 'identified by its checksum under another name', 'size-only': 'only the size matches; needs a checksum',
-    'content-confirmed-shared': 'the checksum matches, but the same file belongs to more than one purchase', 'weak-evidence': 'not enough evidence', 'size-differs': 'the size differs from Humble’s', 'checksum-differs': 'the checksum differs from Humble’s',
+    'provider-size-outdated': 'Humble’s listed size is out of date: the checksum matches Humble’s', 'content-confirmed-shared': 'the checksum matches, but the same file belongs to more than one purchase', 'weak-evidence': 'not enough evidence', 'size-differs': 'the size differs from Humble’s', 'checksum-differs': 'the checksum differs from Humble’s',
     'not-in-selected-folder': 'not in the selected folder', 'older-version': 'this folder has a file of the same name but another size, probably an older version', 'other-format': 'this folder has the same title in another format', 'outside-selected-scope': 'outside the selected folder', 'listing-incomplete': 'the folder could not be read completely', 'scope-undetermined': 'the folder’s place in your backup could not be determined',
     'user-associated': 'chosen by you', 'outside-confirmed-coverage': 'not found; this folder is not confirmed to hold it', 'provider-empty-file': 'Humble lists this file as empty (0 bytes)' };
   let locations = [], source = null, review = null, controller = null, pool = null, reviewPage = 0, lastHandle = null;
@@ -134,7 +134,7 @@
     const result = B.match(index, files, { complete: source.complete, bySize: level === 'full' || level === 'force' });
     const byId = new Map(index.files.map(e => [e.id, e])), computed = new Map(), notes = { changed: 0, unreadable: 0, reused: 0, epub: 0, reuseRefused: false };
     // Which files to read, by level. A requested full check never reuses earlier results.
-    const force = level === 'force', wantHash = r => level === 'full' || level === 'force' ? ['located', 'probable', 'needs-checksum', 'ambiguous'].includes(r.state) : level === 'uncertain' ? ['probable', 'needs-checksum', 'ambiguous'].includes(r.state) : false;
+    const force = level === 'force', wantHash = r => level === 'full' || level === 'force' ? ['located', 'probable', 'needs-checksum', 'ambiguous'].includes(r.state) || r.state === 'mismatch' && r.reason === 'size-differs' : level === 'uncertain' ? ['probable', 'needs-checksum', 'ambiguous'].includes(r.state) : false;
     const saved = force || !continuous ? new Map() : await checkpoint.load(locationId, selection.key), jobs = [], reuse = [];
     for (const r of result.results.values()) {
       if (!wantHash(r) || !(r.file.checksums.md5 || r.file.checksums.sha1)) continue;
@@ -252,11 +252,12 @@
     $('dl-backup-destination').hidden = !hint || hint.relation === 'contains-browser-downloads';
     say('dl-backup-destination', 'This folder could not be confirmed as your browser’s download directory. Downloads from a plan go to the browser’s download directory; change it in your browser first if repairs should land in this folder.');
     const order = { ambiguous: 0, 'needs-checksum': 1, probable: 2, mismatch: 3, missing: 4, located: 5, unknown: 6 };
-    const list = r.rows.filter(x => x.state !== 'unknown').sort((a, b) => order[a.state] - order[b.state] || String(a.title).localeCompare(String(b.title)));
+    // Not found, but an older version or another format is here: listed so the person can see it.
+    const list = r.rows.filter(x => x.state !== 'unknown' || ['older-version', 'other-format'].includes(x.reason)).sort((a, b) => order[a.state] - order[b.state] || String(a.title).localeCompare(String(b.title)));
     const host = $('dl-backup-review-list'), start = reviewPage * 25;
     host.replaceChildren(...list.slice(start, start + 25).map(row => {
       const node = make('article', { className: 'dl-row' }, make('strong', { textContent: row.title + ' · ' + row.fileName }), make('p', { textContent: row.purchase ?? '' }),
-        make('p', { textContent: STATE[row.state] + (REASON[row.reason] ? ' — ' + REASON[row.reason] : '') + (row.checksum?.result === 'match' ? ' · checksum ' + row.checksum.algorithm.toUpperCase() + ' matches' + (row.method === 'reused' ? ' (earlier result reused: same folder, size and time; not read again)' : '') : row.checksum?.result === 'mismatch' ? ' · checksum differs' : '') }),
+        make('p', { textContent: describe(row) }),
         row.relativePath ? make('p', { className: 'dl-path', textContent: row.relativePath }) : '',
         row.nameKind === 'extension-changed' ? make('p', { className: 'dl-warning', textContent: 'Saved with a different extension than Humble’s name. ' + (row.checksum?.result === 'match' ? 'The checksum shows it is the same file; you may rename it yourself.' : 'A checksum is needed before it counts.') }) : '',
         row.equivalent ? make('p', { textContent: 'The same contents are at another purchase’s place in this folder (' + row.equivalent.path + '); this purchase’s own copy is not there.' }) : '');
@@ -271,6 +272,18 @@
     prev.addEventListener('click', () => { reviewPage--; renderReview(); }); next.addEventListener('click', () => { reviewPage++; renderReview(); });
     pages.replaceChildren(prev, make('span', { textContent: 'Page ' + (reviewPage + 1) + ' of ' + Math.max(1, Math.ceil(list.length / 25)) }), next);
     $('dl-backup-review').hidden = false;
+  }
+  // One plain description per result, keeping apart: Humble's current file verified as this purchase's
+  // copy; a file found by name and size only; identical content shared with another purchase; and an
+  // older version or another format that is not the file.
+  function describe(row) {
+    const sum = row.checksum?.result === 'match' ? ' · checksum ' + row.checksum.algorithm.toUpperCase() + ' matches' + (row.method === 'reused' ? ' (earlier result reused: same folder, size and time; not read again)' : '') : '';
+    if (row.state === 'located' && row.checksum?.result === 'match') return 'Verified: this purchase’s copy of Humble’s current file' + (REASON[row.reason] ? ' — ' + REASON[row.reason] : '') + sum;
+    if (row.state === 'located') return 'Found by name and size (not verified by checksum)' + (REASON[row.reason] ? ' — ' + REASON[row.reason] : '');
+    if (row.reason === 'content-confirmed-shared') return 'Identical content found: the checksum matches, but the same file belongs to more than one purchase, so it is not counted as this purchase’s own copy' + sum;
+    if (row.reason === 'older-version') return 'Not found — this folder has an older version (same name, different size)';
+    if (row.reason === 'other-format') return 'Not found — this folder has the same title in another format';
+    return STATE[row.state] + (REASON[row.reason] ? ' — ' + REASON[row.reason] : '') + (row.checksum?.result === 'mismatch' ? ' · checksum differs' : '');
   }
   async function apply() {
     const r = review; if (!r) return;
@@ -370,6 +383,6 @@
   $('dl-history-import-cancel').addEventListener('click', () => { pendingImport = null; $('dl-history-import-review').hidden = true; say('dl-history-port-status', 'Nothing was imported.'); });
   document.querySelector('[data-view="backup"]').addEventListener('click', () => { loadLocations().then(summary).catch(e => say('dl-backup-progress', e.message)); });
   // For installed-browser tests: run a check over a source with the same shape as a selection.
-  globalThis.HumbleBackupView = Object.freeze({ get review() { return review; }, get source() { return source; }, loadLocations, summary, selectionFor,
+  globalThis.HumbleBackupView = Object.freeze({ get review() { return review; }, get source() { return source; }, loadLocations, summary, selectionFor, describe,
     runWith(s, locationId, selection) { source = s; controller = new AbortController(); running(true); return check(locationId, selection ?? newSelection('unknown')).catch(e => { running(false); say('dl-backup-progress', e.message); }); } });
 })();

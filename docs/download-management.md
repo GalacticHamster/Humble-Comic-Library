@@ -544,11 +544,14 @@ Each preferred file is in one category:
 
 | Category | Meaning | Selected by |
 |---|---|---|
-| `satisfied` | In the checked location, or recorded here when no location is used | — |
+| `satisfied` | In the checked location, or recorded here when no location is used. A copy whose size differs from Humble's listing but equals the size Humble served when this browser downloaded it is the served version | — |
 | `satisfied-imported` | Recorded in imported history, when the person trusts it | — |
-| `missing` | Downloaded before (here or elsewhere) and absent from the checked folder within its confirmed coverage, or present but different | Repair |
+| `missing` | Downloaded before (here or elsewhere) and absent from the checked folder within its confirmed coverage | Repair |
+| `differs` | Present in the checked folder, but its size or checksum differs from Humble's listing (an older copy, or a listing that is out of date) | Replace |
 | `changed` | Humble's contents differ from the recorded version | Updates |
 | `needs-verification` | Recorded as downloaded (here, or in imported history that is not trusted), but not confirmed in the location | — |
+| `equivalent-present` | Content confirmed by checksum in the checked folder, but the same file belongs to more than one purchase; never this purchase's own copy | — |
+| `equivalent-downloaded` | Never downloaded itself, but content with the same published checksum was downloaded for another purchase of this account | — |
 | `uncertain` | Ambiguous or unconfirmed match in the checked folder | — |
 | `new-purchase` | Purchased after the last backup activity (verified purchase date) | New |
 | `newly-listed` | First listed after the last backup activity | New |
@@ -558,7 +561,12 @@ Each preferred file is in one category:
 
 The last backup activity is the newest recorded completion or the location's last check. A
 missing date never becomes "new". A changed file is downloaded as a new copy beside the old one;
-a repair is a new copy of the missing file. Incremental options and each file's latest recorded
+a repair is a new copy of the missing file, and a replacement a new copy beside a differing one.
+Categories without a group are never selected by default, so identical content is not
+downloaded again unnecessarily; any file can still be chosen in the plan, and a new copy can
+always be requested. A full check also reads a copy at its expected place whose size differs: if
+its checksum matches Humble's, Humble's listed size is out of date and the copy is verified
+(`provider-size-outdated`). Incremental options and each file's latest recorded
 completion are part of the plan's review stamp: a plan reviewed for one selection cannot start
 another, and a reviewed new copy cannot run again once that copy has finished.
 

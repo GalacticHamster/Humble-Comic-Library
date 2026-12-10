@@ -135,7 +135,7 @@
   // One category per file for incremental backup planning, from all evidence. mode: 'record' (this
   // browser's history, and imported history when trusted) or 'location' (a checked backup location).
   // Imported history and history alone never establish that a file is in a checked location.
-  const INCLUDE = Object.freeze({ new: ['new-purchase', 'newly-listed', 'not-recorded'], repair: ['missing'], updates: ['changed'], retry: ['failed-before'] });
+  const INCLUDE = Object.freeze({ new: ['new-purchase', 'newly-listed', 'not-recorded'], repair: ['missing'], replace: ['differs'], updates: ['changed'], retry: ['failed-before'] });
   // equivalent: content with this file's published checksum was completed for another file (another
   // purchase) of this account. Identical content is never this purchase's own copy, but it need not be
   // downloaded again: these categories are not selected by default, and can be chosen like any other.
@@ -147,10 +147,14 @@
       const v = verification;
       if (v?.state === 'located' && v.providerSignature && v.providerSignature !== signature(file) && providerChange({ signature: v.providerSignature, expectedSize: v.expectedSize }, file) === 'content-changed') return 'changed';
       if (v?.state === 'located') return 'satisfied';
+      // A copy whose size differs from Humble's listing. If it has exactly the size Humble served when
+      // this browser downloaded the file, it is that served version (Humble's listed size is out of
+      // date); otherwise it differs, which is not the same as missing.
+      if (v?.state === 'mismatch') return history?.sizeCheck === 'differs-from-expected' && history.bytes != null && v.localSize === history.bytes ? 'satisfied' : 'differs';
       // Missing means downloaded before (here or elsewhere) and not in the folder now; a file never
-      // downloaded is simply not in the backup yet. A different copy needs replacing either way.
+      // downloaded is simply not in the backup yet.
       // A missing result counts only inside coverage the person confirmed; an older result without it is no evidence.
-      if (v?.state === 'mismatch' || v?.state === 'missing' && v.coverage === 'confirmed' && (history || imported)) return 'missing';
+      if (v?.state === 'missing' && v.coverage === 'confirmed' && (history || imported)) return 'missing';
       // The same content, confirmed by checksum, belongs to several purchases in this folder.
       if (v?.state === 'ambiguous' && v.reason === 'content-confirmed-shared' && v.checksum?.result === 'match') return 'equivalent-present';
       if (v && ['ambiguous', 'probable', 'needs-checksum'].includes(v.state)) return 'uncertain';

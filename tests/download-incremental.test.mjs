@@ -33,7 +33,12 @@ test('incremental categories come from evidence; imported history never establis
   // evidence of absence: the file is only recorded as downloaded, never a repair.
   assert.equal(cat({mode: 'location', verification: {state: 'missing'}, history: done}), 'needs-verification');
   assert.equal(cat({mode: 'location', verification: {state: 'missing'}}), 'not-recorded', 'never downloaded: not in the backup yet, not a repair');
-  assert.equal(cat({mode: 'location', verification: {state: 'mismatch'}}), 'missing', 'a different copy needs replacing');
+  assert.equal(cat({mode: 'location', verification: {state: 'mismatch', localSize: 90}}), 'differs', 'present but different: not missing');
+  // The size Humble actually served when this browser downloaded it: the served version is present.
+  const served = {...done, sizeCheck: 'differs-from-expected', bytes: 90};
+  assert.equal(cat({mode: 'location', verification: {state: 'mismatch', localSize: 90}, history: served}), 'satisfied');
+  assert.equal(cat({mode: 'location', verification: {state: 'mismatch', localSize: 91}, history: served}), 'differs');
+  assert(L.INCLUDE.replace.includes('differs') && !L.INCLUDE.repair.includes('differs'));
   assert.equal(cat({mode: 'location', verification: {state: 'ambiguous'}}), 'uncertain');
   assert.equal(cat({mode: 'location', verification: {state: 'located', providerSignature: 'md5:' + 'f'.repeat(32), expectedSize: x.expectedSize}}), 'changed');
   assert.equal(cat({history: {...done, signature: 'md5:' + 'f'.repeat(32)}}), 'changed');
