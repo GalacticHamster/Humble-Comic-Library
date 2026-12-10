@@ -127,6 +127,23 @@ node scripts/campaign-index/build.mjs --reextract  # re-read kept unrecognized p
   rebuild changes only affected lines.
 - **Options.** `--source all|cc|ia`, `--since <date>` (default 2012-09-01), `--step <days>`, `--max <requests>`,
   `--cache <dir>`, `--out <file>`.
+- **The output file.** Every run, including an interrupted one, rewrites `campaign-index.js` from
+  its cache. Before packaging, confirm that the working copy is the intended version
+  (`git status`, `git diff --stat campaign-index.js`); restore it from Git if a run should not
+  change it.
+
+## Release preparation
+
+Each release that ships the index includes:
+1. **An incremental update**: run the builder (without a VPN), review the change in campaign count
+   and per-year capture coverage, and commit `campaign-index.js` on its own.
+2. **An evaluation** against a library export with known purchase dates when one is available:
+   no rise in wrong campaigns or ambiguous matches.
+3. **A terms review** of the Internet Archive's and Common Crawl's terms of use (see Source and
+   attribution), recorded with the release assessment. Release validation of a version that
+   first ships the index is pending this review.
+4. The packaged-index test in `tests/campaign-dates.test.mjs` (shape, columns, size, no personal
+   fields) and the installed Chrome and Firefox checks.
 
 ## Evaluation
 
