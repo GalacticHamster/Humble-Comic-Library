@@ -30,6 +30,7 @@
 //     stopStatuses       response statuses that stop the run (for example 401, 403, 429, 503)
 //     maxServerErrors    5xx responses to automated requests before the run stops
 //   blockedHosts         hosts no request may reach (download hosts in a run that downloads nothing)
+//   signing              a single explicit POST allowance for a purchase path and phase
 
 const REQUIRED =['maxStarts', 'maxDistinctFiles', 'maxTotalBytes', 'maxFileBytes', 'maxElapsedMs', 'maxConcurrent', 'maxRetriesPerFile', 'maxRequestsPerMinute', 'stallMs'];
 
@@ -45,6 +46,9 @@ export function validatePolicy(raw) {
   if (!hosts(raw.providerHosts)) errors.push('providerHosts must list host names.');
   if (raw.blockedHosts !== undefined && !hosts(raw.blockedHosts)) errors.push('blockedHosts must list host names.');
   for (const k of ['countUnrelated', 'stopOnRestart']) if (raw[k] !== undefined && typeof raw[k] !== 'boolean') errors.push(`${k} must be true or false.`);
+  const signing = raw.signing;
+  if (signing !== undefined && (!signing || typeof signing.phase !== 'string' || !signing.phase ||
+      !/^https:\/\/www\.humblebundle\.com\/home\/library\/[A-Za-z0-9_-]+$/u.test(signing.url))) errors.push('Invalid signing allowance.');
   const a = raw.automated;
   if (a !== undefined) {
     if (!a || typeof a !== 'object') errors.push('automated must be an object.');
@@ -56,6 +60,7 @@ export function validatePolicy(raw) {
   if (errors.length) return { ok: false, errors };
   return { ok: true, policy: { ...Object.fromEntries(REQUIRED.map(k => [k, raw[k]])), destinations: raw.destinations.map(normDir), files: raw.files.map(f => ({ name: f.name, maxBytes: f.maxBytes ?? null })), providerHosts: raw.providerHosts.map(h => h.toLowerCase()),
     blockedHosts: (raw.blockedHosts ?? []).map(h => h.toLowerCase()), countUnrelated: raw.countUnrelated === true, stopOnRestart: raw.stopOnRestart !== false,
+    signing: signing ? { phase: signing.phase, url: signing.url } : null,
     automated: a ? { budget: a.budget, minSpacingMs: a.minSpacingMs, maxInFlight: a.maxInFlight, maxServerErrors: a.maxServerErrors, stopStatuses: [...a.stopStatuses] } : null } };
 }
 const hostOf = url => { try { return new URL(url).hostname.toLowerCase(); } catch { return null; } };
@@ -149,7 +154,12 @@ export function createGuard(policy, { now = () => Date.now() } = {}) {
     providerRequest({ id, url, method = 'GET', automated = false, script = null, hop = false, signing = false, at = now() }) {
       const host = hostOf(url), path = sanitizeUrl(url);
       if (blocked(policy, host)) { traffic.blockedHosts++; violate('blocked-host', { host, automated, path }); }
-      if (signing) { traffic.signing++; violate('signing-attempt', { automated, method, path }); }
+      if (signing) {
+        traffic.signing++;
+        const allowed = policy.signing;
+        if (traffic.signing !== 1 || !allowed || !automated || hop || method !== 'POST' || url !== allowed.url || traffic.phase !== allowed.phase)
+          violate('signing-attempt', { automated, method, path });
+      }
       if (!host || !policy.providerHosts.includes(host)) return evaluate();
       const p = phaseTally();
       if (!automated) { p.page++; return evaluate(); }

@@ -693,8 +693,12 @@ Residual risks:
   another one. The extension cannot rename the saved file through the browser download API.
   Firefox retained the requested extension in the synthetic probe. Live Firefox provider
   transfers remain unverified. Live Firefox ownership and file-metadata reads are separately
-  validated on a bounded sample. Firefox can report a request after it starts, and budget
-  enforcement overshot by one request in an earlier classification run. Allow headroom for
-  that request and for the ownership scheduler to finish its current step when pausing.
+  validated on a bounded sample. A later smoke-test preflight stopped before signing because
+  the purchase-detail check could not verify the saved account. The cause of that rejection
+  remains unverified.
+- Firefox can report a request after it starts. Budget enforcement overshot by one request
+  in an earlier classification run. Live validation requires limits before the HTTP signing
+  and native download calls in addition to the browser observer. Keep the observer active
+  long enough to drain delayed attribution after a stop.
 - Provider markup changes break metadata reading until the parser is updated. Such failures are
   reported as `incompatible` and never guessed.

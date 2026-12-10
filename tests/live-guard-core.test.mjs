@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {validatePolicy, createGuard, sanitizeUrl} from './live-guard/core.mjs';
+import {enforce} from './live-guard/session.mjs';
 
 const DEST = process.platform === 'win32' ? 'C:/validation/downloads' : '/validation/downloads';
 const base = {maxStarts: 3, maxDistinctFiles: 2, maxTotalBytes: 10000, maxFileBytes: 6000, maxElapsedMs: 60000, maxConcurrent: 1, maxRetriesPerFile: 1, maxRequestsPerMinute: 5, stallMs: 5000,
@@ -13,6 +14,38 @@ function guard(overrides = {}) {
   return {g, advance: ms => { t += ms; }};
 }
 const codes = r => r.violations.map(v => v.code);
+
+test('an explicit signing allowance permits one POST at the approved path and phase only', () => {
+  const url = 'https://www.humblebundle.com/home/library/fixture-id';
+  const signing = { phase: 'approved-transfer', url };
+  const request = {id: 'one', url, method: 'POST', automated: true, signing: true};
+  const {g} = guard({signing});
+  g.phase(signing.phase);
+  assert.equal(g.providerRequest(request).stop, false);
+  assert.deepEqual(codes(g.providerRequest({...request,id:'two'})), ['signing-attempt']);
+  for (const [phase, change] of [['metadata', {}], [signing.phase,{automated:false}], [signing.phase,{hop:true}], [signing.phase,{url:url+'/other'}]]) {
+    const {g: refused} = guard({signing});
+    refused.phase(phase);
+    assert.deepEqual(codes(refused.providerRequest({...request,...change})), ['signing-attempt']);
+  }
+  assert.equal(validatePolicy({...base,signing:{...signing,url:url+'?secret'}}).ok,false);
+});
+
+test('the browser guard records delayed Firefox attribution after closing the run', async () => {
+  const {g} = guard({blockedHosts:['cdn.humble.com']});
+  let polls = 0, actions = 0;
+  const session = {browser:'firefox', extensionEval:async()=>[], drainPrivileged:async()=>{
+    polls++;
+    const net = polls === 1 ? [{kind:'request',id:'blocked',url:'https://cdn.humble.com/file'}] :
+      polls === 2 ? [{kind:'request',id:'delayed',url:'https://www.humblebundle.com/home/library',automated:true,script:'download-humble.js'}] : [];
+    return {net,restarts:0};
+  }};
+  const result = await enforce(session,g,{destinations:[],traffic:true,revoke:false,drainAfterStopMs:300,
+    onStop:()=>{actions++;},until:({stopped})=>stopped});
+  assert.equal(actions,1);
+  assert.equal(result.traffic.phases.initial.automated,1);
+  assert.deepEqual(codes(result),['blocked-host']);
+});
 
 test('a policy without every limit, destination and approved file is refused', () => {
   for (const drop of ['maxStarts', 'maxTotalBytes', 'stallMs', 'destinations', 'files', 'providerHosts']) { const p = {...base}; delete p[drop]; assert.equal(validatePolicy(p).ok, false, drop); }

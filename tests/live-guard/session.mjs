@@ -152,7 +152,7 @@ export async function openSession({browser, profile, extension, downloads, headl
     // Marionette listens on the loopback interface only.
     await writeFile(join(profile, 'user.js'), [['marionette.port', mport], ['browser.shell.checkDefaultBrowser', false], ['toolkit.telemetry.enabled', false], ['datareporting.healthreport.uploadEnabled', false], ['browser.download.folderList', 2],
       ['browser.download.dir', JSON.stringify(downloads)], ['browser.download.useDownloadDir', true], ['browser.download.always_ask_before_handling_new_types', false], ['browser.download.start_downloads_in_tmp_dir', false], ['extensions.webextOptionalPermissionPrompts', false], ...Object.entries(firefoxPrefs).map(([k, v]) => [k, JSON.stringify(v)])].map(([k, v]) => `user_pref("${k}", ${v});`).join('\n') + '\n');
-    const child = spawn(binary, [...(headless ? ['--headless'] : []), '--no-remote', '--profile', profile, '--marionette', '--remote-allow-system-access', 'about:blank'], {windowsHide: true, env: {...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1'}, stdio: ['ignore', 'pipe', 'pipe']}); child.on('error', () => {});
+    const child = spawn(binary, [...(headless ? ['--headless'] : []), '--no-remote', '--profile', profile, '--marionette', '--remote-allow-system-access', ...args, 'about:blank'], {windowsHide: true, env: {...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1'}, stdio: ['ignore', 'pipe', 'pipe']}); child.on('error', () => {});
     const driver = await firefoxMarionette(mport); s.child = child; s.driver = driver;
     await driver.send('WebDriver:NewSession', {capabilities: {alwaysMatch: {browserName: 'firefox', ...(acceptInsecureCerts ? {acceptInsecureCerts: true} : {})}}});
     const value = r => r && typeof r === 'object' && 'value' in r ? r.value : r;
@@ -238,7 +238,14 @@ export async function openSession({browser, profile, extension, downloads, headl
       const out = {requests: g.requests.splice(0), net, restarts: g.restarts}; g.restarts = 0; return out;`, [ATTRIBUTION_WAIT_MS, INTERCEPT_PAIR_MS, INTERCEPT_CLOSE_MS]);
     // Pages: a tab per page; scripts run in the page itself (its DOM, its fetch).
     const extensionWindow = await driver.send('WebDriver:GetWindowHandle').then(value);
-    s.openPage = async url => { await driver.send('WebDriver:SwitchToWindow', {handle: extensionWindow, focus: false}); const h = value(await driver.send('WebDriver:NewWindow', {type: 'tab'})).handle; await driver.send('WebDriver:SwitchToWindow', {handle: h}); await driver.send('WebDriver:Navigate', {url}).catch(() => {}); return {session: h}; };
+    s.openPage = async url => {
+      await driver.send('WebDriver:SwitchToWindow', {handle: extensionWindow, focus: false});
+      const h = value(await driver.send('WebDriver:NewWindow', {type: 'tab'})).handle;
+      await driver.send('WebDriver:SwitchToWindow', {handle: h});
+      try { await driver.send('WebDriver:Navigate', {url}).catch(() => {}); }
+      finally { await driver.send('WebDriver:SwitchToWindow', {handle: extensionWindow, focus: false}); }
+      return {session: h};
+    };
     s.pageEval = async (handle, expression) => { await driver.send('WebDriver:SwitchToWindow', {handle, focus: false}); try { const r = value(await driver.send('WebDriver:ExecuteAsyncScript', {script: `const done = arguments[arguments.length - 1]; Promise.resolve().then(async () => (${expression})).then(v => done({v}), e => done({e: String(e && e.message || e)}));`, args: [], newSandbox: false})); if (r?.e) throw Error(r.e); return r?.v; } finally { await driver.send('WebDriver:SwitchToWindow', {handle: extensionWindow, focus: false}); } };
     s.observerEval = expression => s.extensionEval(expression);
     // The address of every open tab, read without switching tabs (nothing visible happens).
@@ -260,15 +267,17 @@ export const LIST = `(await chrome.downloads.search({})).map(d => ({ id: d.id, u
 // Runs the limits against a session until stop or until done() returns true. Returns the guard summary.
 // traffic: count requests as automated or page traffic (guard.providerRequest) instead of all alike;
 // onNet receives each classified network event (for a run's own accounting).
-export async function enforce(session, guard, {destinations, revoke = true, stopFile = null, until = async () => false, onStop = async () => {}, log = () => {}, traffic = false, onNet = () => {}} = {}) {
+// drainAfterStopMs keeps the observers on after stop actions, so delayed attribution can
+// reach the report without allowing the acquisition driver to take another step.
+export async function enforce(session, guard, {destinations, revoke = true, stopFile = null, until = async () => false, onStop = async () => {}, log = () => {}, traffic = false, onNet = () => {}, drainAfterStopMs = 0} = {}) {
   // Downloads the browser listed before the run began are not part of it: recorded, never counted.
   const seen = new Map(), baseline = await session.extensionEval(LIST).catch(() => []);
   for (const d of baseline) seen.set(d.id, d);
   // Files already in the destinations (an existing backup, earlier runs) count only by growth.
   const diskBefore = await diskSnapshot(destinations);
-  let stopped = false, revocation = null;
+  let stopped = false, stoppedAt = 0, revocation = null;
   const stop = async reason => {
-    if (stopped) return; stopped = true; log('STOP: ' + reason);
+    if (stopped) return; stopped = true; stoppedAt = Date.now(); log('STOP: ' + reason);
     // 1. Cancel every in-progress download this extension started.
     await cancelOwned();
     // 2. No further starts: remove the optional downloads permission where the package allows it.
@@ -318,7 +327,7 @@ export async function enforce(session, guard, {destinations, revoke = true, stop
     if (r.stop && !stopped) await stop(r.violations.map(v => v.code).join(', '));
     if (!stopped && stopFile && await exists(stopFile)) { guard.emergency('stop file'); await stop('emergency stop file'); }
     if (stopped) await cancelOwned();
-    if (await until({stopped, list})) break;
+    if ((!stopped || Date.now() - stoppedAt >= drainAfterStopMs) && await until({stopped, list})) break;
     await pause(POLL);
   }
   return {...guard.summary(), revocation, baseline: baseline.length};
