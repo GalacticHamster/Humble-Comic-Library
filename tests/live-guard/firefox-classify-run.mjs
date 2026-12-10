@@ -9,7 +9,8 @@
 //
 //   node tests/live-guard/firefox-classify-run.mjs <config.json>
 // config: { profile, extension, downloads, control, evidence, stopFile, packageZip, packageSha256,
-//           packageDigest, budget (automated requests of the classification phase), pauseAfter }
+//           packageDigest, budget (automated requests of the classification phase), pauseAfter,
+//           startFirefox (true only for the first launch) }
 // The person signs in in the window; the phase starts when the sign-in tab reaches the Library (a
 // signed-in profile is sent there at once) or when <control>/signed-in exists.
 import {readFile, writeFile, mkdir} from 'node:fs/promises';
@@ -47,7 +48,9 @@ await writeFile(join(evidence, 'firefox-policy.json'), JSON.stringify(v.policy, 
 const guard = createGuard(v.policy);
 guard.phase('sign-in', 0);
 
-const session = await openSession({browser: 'firefox', profile, extension, downloads, headless: false, log});
+const recordedPrefs = config.startFirefox === true ? null : await readFile(join(profile, 'user.js'), 'utf8');
+const firefoxAttachPort = recordedPrefs === null ? null : Number(/^user_pref\("marionette\.port", (\d+)\);\r?$/mu.exec(recordedPrefs)?.[1]);
+const session = await openSession({browser: 'firefox', profile, extension, downloads, headless: false, log, firefoxAttachPort});
 log('browser open; add-on ' + session.extensionId);
 // Paths only: purchase identifiers in Library routes are replaced.
 const scrub = u => { try { return new URL(u).pathname.replace(/\/home\/library\/[^/?#]+/gu, '/home/library/:id'); } catch { return '?'; } };
@@ -60,8 +63,10 @@ const onNet = n => {
   if (n.automated) { const k = n.script + ' ' + scrub(n.url); p.automated[k] = (p.automated[k] ?? 0) + 1; } else p.page++;
   if (n.hop) p.hops++;
 };
-const signIn = await session.openPage('https://www.humblebundle.com/login?goto=%2Fhome%2Flibrary');
-log('sign-in page opened; waiting for ' + join(control, 'signed-in'));
+const libraryPage = url => /^https:\/\/www\.humblebundle\.com\/home\/library(?:[/?#]|$)/u.test(url);
+if (!(await session.tabUrls()).some(libraryPage))
+  await session.openPage('https://www.humblebundle.com/login?goto=%2Fhome%2Flibrary');
+log('waiting for an authenticated Library tab');
 
 let lastLook = null, stage = 'sign-in', library = null, startedAt = null, pausedAt = null, stopped = null;
 const automatedCount = () => Object.values(tally.byPhase.classification?.automated ?? {}).reduce((a, b) => a + b, 0);
@@ -72,10 +77,10 @@ const summary = await enforce(session, guard, {destinations: [downloads], revoke
     if (s) return true;
     // Signed in: a tab shows the Library (read without switching tabs, at most every 2 s).
     let atLibrary = false;
-    if (stage === 'sign-in' && Date.now() - (lastLook ?? 0) > 2000) { lastLook = Date.now(); atLibrary = (await session.tabUrls().catch(() => [])).some(u => /^https:\/\/www\.humblebundle\.com\/home\/library(?:[/?#]|$)/u.test(u)); }
+    if (stage === 'sign-in' && Date.now() - (lastLook ?? 0) > 2000) { lastLook = Date.now(); atLibrary = (await session.tabUrls().catch(() => [])).some(libraryPage); }
     if (stage === 'sign-in' && (atLibrary || fs.existsSync(join(control, 'signed-in')))) {
       stage = 'open'; guard.phase('classification', budget); log('classification phase: budget ' + budget);
-      library = await session.openPage('https://www.humblebundle.com/home/library');
+      library = await session.findPage(libraryPage) ?? await session.openPage('https://www.humblebundle.com/home/library');
     }
     if (stage === 'open') {
       const ready = await panel(`const b = p.querySelector('[data-action="full"]'); return Boolean(b && !b.hidden);`).catch(() => null);
@@ -93,5 +98,5 @@ const summary = await enforce(session, guard, {destinations: [downloads], revoke
 const result = {at: new Date().toISOString(), stopped, budget, pauseAfter, attributed: automatedCount(), tally, guard: {starts: summary.starts, totalBytes: summary.totalBytes, violations: summary.violations, traffic: summary.traffic}};
 await writeFile(join(evidence, 'firefox-classification.json'), JSON.stringify(result, null, 1));
 log('result: ' + JSON.stringify({stopped, attributed: result.attributed, phases: summary.traffic?.phases}));
-await session.close();
+await session.detach();
 process.exit(stopped ? 1 : 0);

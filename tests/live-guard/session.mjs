@@ -17,7 +17,7 @@
 import {spawn, execFileSync} from 'node:child_process';
 import {readdir, stat, mkdir, writeFile, readFile, access} from 'node:fs/promises';
 import fs from 'node:fs';
-import {join} from 'node:path';
+import {join, resolve} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {chromePipe, firefoxMarionette, freePort} from '../native-protocol.mjs';
 
@@ -47,7 +47,7 @@ export async function diskSnapshot(dirs) {
 // proxy); acceptInsecureCerts: accept insecure certificates (Firefox); trustCertificates: PEM
 // certificates trusted in this (disposable) Firefox profile only, for a synthetic provider whose
 // host Firefox treats strictly (HSTS preload).
-export async function openSession({browser, profile, extension, downloads, headless = true, chromeBinary = 'C:/Program Files/Google/Chrome/Application/chrome.exe', log = () => {}, args = [], firefoxPrefs = {}, acceptInsecureCerts = false, trustCertificates = []}) {
+export async function openSession({browser, profile, extension, downloads, headless = true, chromeBinary = 'C:/Program Files/Google/Chrome/Application/chrome.exe', log = () => {}, args = [], firefoxPrefs = {}, acceptInsecureCerts = false, trustCertificates = [], firefoxAttachPort = null, firefoxRefreshExtension = false}) {
   await mkdir(profile, {recursive: true}); await mkdir(downloads, {recursive: true});
   const s = {browser, events: [], restarts: 0, requests: [], net: []};
   if (browser === 'chrome') {
@@ -117,8 +117,23 @@ export async function openSession({browser, profile, extension, downloads, headl
     // The observer runs in an extension page of its own (only extension contexts see the browser's
     // list of extension downloads). It reads the browser's records, never the extension's own data,
     // and keeps working while the background worker is stopped or restarting.
-    const observer = await attachPage((await driver.send('Target.createTarget', {url: swUrl + 'downloads.html'})).targetId); extensionSessions.add(observer);
-    for (let n = 0; n < 200; n++) { const r = await driver.send('Runtime.evaluate', {expression: 'document.readyState === "complete" && typeof chrome.runtime?.id === "string"', returnByValue: true}, observer).catch(() => null); if (r?.result?.value) break; await pause(50); }
+    let observer;
+    const openObserver = async () => {
+      observer = await attachPage((await driver.send('Target.createTarget', {url: swUrl + 'downloads.html'})).targetId);
+      extensionSessions.add(observer);
+      for (let n = 0; n < 200; n++) {
+        const r = await driver.send('Runtime.evaluate', {expression: 'document.readyState === "complete" && typeof chrome.runtime?.id === "string"', returnByValue: true}, observer).catch(() => null);
+        if (r?.result?.value) return;
+        await pause(50);
+      }
+      throw Error('Could not open the Chrome download manager.');
+    };
+    await openObserver();
+    s.reloadExtension = async () => {
+      const {id} = await driver.send('Extensions.loadUnpacked', {path: extension});
+      if (id !== s.extensionId) throw Error('The reloaded Chrome add-on has a different identity.');
+      await openObserver();
+    };
     s.extensionEval = async expression => {
       const r = await driver.send('Runtime.evaluate', {expression: '(async () => (' + expression + '))()', awaitPromise: true, returnByValue: true}, observer);
       if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? 'evaluation failed');
@@ -148,19 +163,41 @@ export async function openSession({browser, profile, extension, downloads, headl
     await attachSw();
   } else {
     const binary = firefoxBinary(); if (!binary) throw Error('Firefox not found.');
-    const mport = await freePort();
+    const mport = firefoxAttachPort ?? await freePort();
     // Marionette listens on the loopback interface only.
-    await writeFile(join(profile, 'user.js'), [['marionette.port', mport], ['browser.shell.checkDefaultBrowser', false], ['toolkit.telemetry.enabled', false], ['datareporting.healthreport.uploadEnabled', false], ['browser.download.folderList', 2],
+    if (firefoxAttachPort !== null && (!Number.isInteger(mport) || mport <= 1024 || !/[/\\]HB-validation-6[/\\]firefox-profile$/iu.test(resolve(profile))))
+      throw Error('Attachments require the dedicated Firefox validation profile and its existing Marionette port.');
+    if (firefoxAttachPort !== null && !new RegExp(`^user_pref\\("marionette\\.port", ${mport}\\);$`, 'mu').test(await readFile(join(profile, 'user.js'), 'utf8')))
+      throw Error('The Marionette port does not match the dedicated profile.');
+    if (firefoxAttachPort === null) await writeFile(join(profile, 'user.js'), [['marionette.port', mport], ['browser.shell.checkDefaultBrowser', false], ['toolkit.telemetry.enabled', false], ['datareporting.healthreport.uploadEnabled', false], ['browser.download.folderList', 2],
       ['browser.download.dir', JSON.stringify(downloads)], ['browser.download.useDownloadDir', true], ['browser.download.always_ask_before_handling_new_types', false], ['browser.download.start_downloads_in_tmp_dir', false], ['extensions.webextOptionalPermissionPrompts', false], ...Object.entries(firefoxPrefs).map(([k, v]) => [k, JSON.stringify(v)])].map(([k, v]) => `user_pref("${k}", ${v});`).join('\n') + '\n');
-    const child = spawn(binary, [...(headless ? ['--headless'] : []), '--no-remote', '--profile', profile, '--marionette', '--remote-allow-system-access', ...args, 'about:blank'], {windowsHide: true, env: {...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1'}, stdio: ['ignore', 'pipe', 'pipe']}); child.on('error', () => {});
+    const child = firefoxAttachPort === null ? spawn(binary, [...(headless ? ['--headless'] : []), '--no-remote', '--profile', profile, '--marionette', '--remote-allow-system-access', ...args, 'about:blank'], {windowsHide: true, env: {...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1'}, stdio: ['ignore', 'pipe', 'pipe']}) : null;
+    child?.on('error', () => {});
     const driver = await firefoxMarionette(mport); s.child = child; s.driver = driver;
     await driver.send('WebDriver:NewSession', {capabilities: {alwaysMatch: {browserName: 'firefox', ...(acceptInsecureCerts ? {acceptInsecureCerts: true} : {})}}});
     const value = r => r && typeof r === 'object' && 'value' in r ? r.value : r;
     const privileged = async (script, args = []) => { await driver.send('Marionette:SetContext', {value: 'chrome'}); try { return value(await driver.send('WebDriver:ExecuteScript', {script, args, newSandbox: false})); } finally { await driver.send('Marionette:SetContext', {value: 'content'}); } };
     const dir = await privileged('return Services.prefs.getStringPref("browser.download.dir");');
-    if (dir !== downloads) throw Error('The profile must download to the approved directory.');
+    if (firefoxAttachPort !== null) {
+      const runningProfile = await privileged('return Services.dirsvc.get("ProfD", Ci.nsIFile).path;');
+      if (resolve(runningProfile).toLowerCase() !== resolve(profile).toLowerCase()) {
+        await driver.send('WebDriver:DeleteSession').catch(() => {});
+        driver.close();
+        throw Error('The running Firefox profile does not match the dedicated validation profile.');
+      }
+    }
+    if (dir !== downloads) {
+      if (firefoxAttachPort !== null) {
+        await driver.send('WebDriver:DeleteSession').catch(() => {});
+        driver.close();
+      }
+      throw Error('The profile must download to the approved directory.');
+    }
     for (const pem of trustCertificates) await privileged('Cc["@mozilla.org/security/x509certdb;1"].getService(Ci.nsIX509CertDB).addCertFromBase64(arguments[0], "CTu,,"); return true;', [String(pem).replace(/-----[A-Z ]+-----|\s+/gu, '')]);
-    s.extensionId = value(await driver.send('Addon:Install', {path: extension, temporary: true}));
+    const configuredId = JSON.parse(await readFile(join(extension, 'manifest.json'), 'utf8')).browser_specific_settings.gecko.id;
+    s.extensionId = firefoxAttachPort === null || firefoxRefreshExtension
+      ? value(await driver.send('Addon:Install', {path: extension, temporary: true})) : configuredId;
+    if (s.extensionId !== configuredId) throw Error('The Firefox add-on does not match the validation package.');
     // Every request, and (for classified traffic) which of the add-on's scripts opened it.
     // - Content scripts: Firefox gives a content script's fetch the page's own principal, so the load
     //   cannot tell it from the page's requests. A process script in every content process watches
@@ -174,14 +211,18 @@ export async function openSession({browser, profile, extension, downloads, headl
       Services.obs.addObserver({observe(subject) { try { const ch = subject.QueryInterface(Ci.nsIHttpChannel); let script = null;
         for (let st = Components.stack, i = 0; st && i < 200; i++, st = st.caller) if (st.filename && st.filename.startsWith(base)) { script = st.filename.slice(base.length).split(/[?#]/u)[0]; break; }
         Services.cpmm.sendAsyncMessage('hb-guard-opened', {channel: String(ch.channelId), script}); } catch {} }}, 'http-on-opening-request'); })();`;
-    await privileged(`const w = Services.wm.getMostRecentWindow(null); const g = w.__hbGuard = {requests: [], net: [], opened: new Map(), resolved: new Map(), restarts: 0}, addon = arguments[0];
-      Services.ppmm.addMessageListener('hb-guard-opened', m => { g.opened.set(m.data.channel, m.data.script ?? null); });
+    await privileged(`const w = Services.wm.getMostRecentWindow(null); const addon = arguments[0];
+      if (w.__hbGuard?.addon === addon && w.__hbGuard.pauseCapture) { w.__hbGuard.capture = true; return true; }
+      const g = w.__hbGuard = {addon, capture: true, requests: [], net: [], opened: new Map(), resolved: new Map(), restarts: 0};
+      Services.ppmm.addMessageListener('hb-guard-opened', m => { if (g.capture) g.opened.set(m.data.channel, m.data.script ?? null); });
       Services.ppmm.loadProcessScript('data:,' + encodeURIComponent(arguments[1]), true);
       const byPrincipal = ch => { const p = ch.loadInfo?.triggeringPrincipal; try { if (p && p.addonId === addon) return '(extension page)'; } catch {} return null; };
       const header = (ch, name) => { try { return ch.getRequestHeader(name); } catch { return null; } };
       const respHeader = (ch, name) => { try { return ch.getResponseHeader(name); } catch { return null; } };
       const ids = new Map();
-      Services.obs.addObserver({observe(subject) { try { const ch = subject.QueryInterface(Ci.nsIHttpChannel), url = ch.URI.spec, id = 'ff:' + ch.channelId;
+      g.pauseCapture = () => { g.capture = false; g.requests.length = 0; g.net.length = 0; g.restarts = 0;
+        ids.clear(); g.opened.clear(); g.resolved.clear(); g.waiting?.clear(); g.legOf?.clear(); };
+      Services.obs.addObserver({observe(subject) { if (!g.capture) return; try { const ch = subject.QueryInterface(Ci.nsIHttpChannel), url = ch.URI.spec, id = 'ff:' + ch.channelId;
         g.requests.push(url); ids.set(String(ch.channelId), id);
         g.net.push({kind: 'request', id, channel: String(ch.channelId), url, method: ch.requestMethod, principalScript: byPrincipal(ch), hop: (ch.loadInfo?.redirectChain?.length ?? 0) > 0, nextAction: header(ch, 'next-action') !== null, at: Date.now()}); } catch {} }}, 'http-on-modify-request');
       const response = subject => { try { const ch = subject.QueryInterface(Ci.nsIHttpChannel), id = ids.get(String(ch.channelId)); if (!id) return;
@@ -190,9 +231,13 @@ export async function openSession({browser, profile, extension, downloads, headl
       Services.obs.addObserver({observe: response}, 'http-on-examine-cached-response');
       Services.obs.addObserver({observe(subject) { try { const key = String(subject.QueryInterface(Ci.nsIHttpChannel).channelId), id = ids.get(key); if (id) { ids.delete(key); g.net.push({kind: 'done', id}); } } catch {} }}, 'http-on-stop-request');
       const id = arguments[0], {AddonManager} = ChromeUtils.importESModule('resource://gre/modules/AddonManager.sys.mjs');
-      AddonManager.addAddonListener({onDisabled(a) { if (a.id === id) g.restarts++; }, onInstalled(a) { if (a.id === id) g.restarts++; }});
+      AddonManager.addAddonListener({onDisabled(a) { if (g.capture && a.id === id) g.restarts++; }, onInstalled(a) { if (g.capture && a.id === id) g.restarts++; }});
       return true;`, [s.extensionId, processScript]);
     const page = await privileged('return WebExtensionPolicy.getByID(arguments[0]).getURL("downloads.html");', [s.extensionId]);
+    if (firefoxAttachPort !== null) {
+      const tab = value(await driver.send('WebDriver:NewWindow', {type: 'tab', focus:false})).handle;
+      await driver.send('WebDriver:SwitchToWindow', {handle: tab, focus:false});
+    }
     await driver.send('WebDriver:Navigate', {url: page});
     s.extensionEval = async expression => {
       const r = value(await driver.send('WebDriver:ExecuteAsyncScript', {script: `const done = arguments[arguments.length - 1]; Promise.resolve().then(async () => (${expression})).then(v => done({v}), e => done({e: String(e && e.message || e)}));`, args: [], newSandbox: false}));
@@ -237,7 +282,7 @@ export async function openSession({browser, profile, extension, downloads, headl
       for (const w of [...g.waiting.values()]) if (Date.now() - w.at > CLOSE) { g.waiting.delete(w.id); net.push({kind: 'note', note: 'extension request closed after ' + CLOSE + ' ms without completion', id: w.id, url: w.url}); net.push({kind: 'done', id: w.id, automated: true}); }
       const out = {requests: g.requests.splice(0), net, restarts: g.restarts}; g.restarts = 0; return out;`, [ATTRIBUTION_WAIT_MS, INTERCEPT_PAIR_MS, INTERCEPT_CLOSE_MS]);
     // Pages: a tab per page; scripts run in the page itself (its DOM, its fetch).
-    const extensionWindow = await driver.send('WebDriver:GetWindowHandle').then(value);
+    let extensionWindow = await driver.send('WebDriver:GetWindowHandle').then(value);
     s.openPage = async url => {
       await driver.send('WebDriver:SwitchToWindow', {handle: extensionWindow, focus: false});
       const h = value(await driver.send('WebDriver:NewWindow', {type: 'tab'})).handle;
@@ -250,12 +295,48 @@ export async function openSession({browser, profile, extension, downloads, headl
     s.observerEval = expression => s.extensionEval(expression);
     // The address of every open tab, read without switching tabs (nothing visible happens).
     s.tabUrls = () => privileged('const w = Services.wm.getMostRecentWindow("navigator:browser"); return w ? w.gBrowser.tabs.map(t => t.linkedBrowser.currentURI.spec) : [];');
-    s.stopBackground = async () => privileged('const id = arguments[0]; return (async () => { const {AddonManager} = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs"); const a = await AddonManager.getAddonByID(id); await a.reload(); return true; })();', [s.extensionId]).catch(e => { if (!/unloaded/u.test(String(e))) throw e; }).then(async () => {
-      // The add-on's pages unload with it; open the page again once the add-on is back.
-      for (let n = 0; n < 50; n++) { await pause(200); try { const url = await privileged('return WebExtensionPolicy.getByID(arguments[0])?.getURL("downloads.html") ?? null;', [s.extensionId]); if (!url) continue; await driver.send('WebDriver:Navigate', {url}); if (value(await driver.send('WebDriver:ExecuteScript', {script: 'return typeof chrome?.downloads === "object";', args: []})) === true) return; } catch {} }
-    });
+    s.findPage = async matches => {
+      try {
+        for (const handle of value(await driver.send('WebDriver:GetWindowHandles'))) {
+          if (handle === extensionWindow) continue;
+          await driver.send('WebDriver:SwitchToWindow', {handle, focus: false});
+          if (matches(value(await driver.send('WebDriver:GetCurrentURL')))) return {session: handle};
+        }
+        return null;
+      } finally { await driver.send('WebDriver:SwitchToWindow', {handle: extensionWindow, focus: false}); }
+    };
+    s.reloadPage = async handle => {
+      await driver.send('WebDriver:SwitchToWindow', {handle, focus: false});
+      try { await driver.send('WebDriver:Refresh'); }
+      finally { await driver.send('WebDriver:SwitchToWindow', {handle: extensionWindow, focus: false}); }
+    };
+    s.stopBackground = async () => {
+      await privileged('const id = arguments[0]; return (async () => { const {AddonManager} = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs"); const a = await AddonManager.getAddonByID(id); await a.reload(); return true; })();', [s.extensionId])
+        .catch(e => { if (!/unloaded|browsing context has been discarded/iu.test(String(e))) throw e; });
+      for (let n = 0; n < 50; n++) {
+        await pause(200);
+        try {
+          const tabs = value(await driver.send('WebDriver:GetWindowHandles'));
+          if (!tabs.length) continue;
+          await driver.send('WebDriver:SwitchToWindow', {handle: tabs[0], focus: false});
+          const url = await privileged('return WebExtensionPolicy.getByID(arguments[0])?.getURL("downloads.html") ?? null;', [s.extensionId]);
+          if (!url) continue;
+          const tab = value(await driver.send('WebDriver:NewWindow', {type: 'tab'})).handle;
+          await driver.send('WebDriver:SwitchToWindow', {handle: tab, focus: false});
+          await driver.send('WebDriver:Navigate', {url});
+          const ready = value(await driver.send('WebDriver:ExecuteScript', {script: 'return typeof chrome?.downloads === "object";', args: []}));
+          if (ready === true) { extensionWindow = tab; return; }
+        } catch {}
+      }
+      throw Error('Could not reopen the Firefox download manager after reloading the add-on.');
+    };
     s.pageDownload = async url => { await driver.send('WebDriver:NewWindow', {type: 'tab'}).catch(() => {}); };
-    s.close = async () => { try { await driver.send('Marionette:Quit', {flags: ['eForceQuit']}); } catch {} child.kill(); };
+    s.detach = async () => {
+      await privileged('Services.wm.getMostRecentWindow("navigator:browser")?.__hbGuard?.pauseCapture?.();').catch(() => {});
+      await driver.send('WebDriver:DeleteSession').catch(() => {});
+      driver.close(); child?.stdout?.destroy(); child?.stderr?.destroy(); child?.unref();
+    };
+    s.close = child ? async () => { try { await driver.send('Marionette:Quit', {flags: ['eForceQuit']}); } catch {} child.kill(); } : s.detach;
   }
   return s;
 }
@@ -300,7 +381,8 @@ export async function enforce(session, guard, {destinations, revoke = true, stop
       seen.set(d.id, d);
     }
     // Bytes on disk in the approved destinations, from the file system.
-    for (const [path, bytes] of await diskSnapshot(destinations)) guard.disk(path, Math.max(0, bytes - (diskBefore.get(path) ?? 0)));
+    const currentFiles = await diskSnapshot(destinations);
+    guard.diskSnapshot([...currentFiles].map(([path, bytes]) => [path, Math.max(0, bytes - (diskBefore.get(path) ?? 0))]));
     // Provider requests and restarts.
     // With classified traffic (Chrome), each request is counted as automated (the extension's own) or
     // page traffic; otherwise every provider request counts.

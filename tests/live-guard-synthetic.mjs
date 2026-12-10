@@ -33,7 +33,7 @@ const server = createServer((req, res) => {
 });
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}`;
-const temporary = await mkdtemp(join(tmpdir(), 'hb-live-guard-')), profile = join(temporary, 'profile'), downloads = join(temporary, 'downloads'), extension = join(temporary, 'extension'), stage = join(temporary, 'package');
+const temporary = await mkdtemp(join(tmpdir(), 'hb-live-guard-')), profile = firefox ? join(temporary, 'HB-validation-6', 'firefox-profile') : join(temporary, 'profile'), downloads = join(temporary, 'downloads'), extension = join(temporary, 'extension'), stage = join(temporary, 'package');
 // The development package, as the release script builds it (Chrome: downloads required so a
 // headless profile can use it; Firefox: optional, granted through the page's own button).
 execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(root, 'scripts/package-release.ps1'), '-Target', firefox ? 'Firefox' : 'Chrome', '-OutputDirectory', stage], {windowsHide: true, stdio: 'pipe'});
@@ -42,7 +42,7 @@ execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Expand-Archive -Liter
 if (!firefox) { const m = JSON.parse(await readFile(join(extension, 'manifest.json'), 'utf8')); m.permissions.push('downloads'); delete m.optional_permissions; await writeFile(join(extension, 'manifest.json'), JSON.stringify(m)); }
 
 const results = [], log = m => console.log('  ' + m);
-let session;
+let session, disposableFirefox;
 try {
   session = await openSession({browser: firefox ? 'firefox' : 'chrome', profile, extension, downloads});
   if (firefox) {
@@ -105,11 +105,20 @@ try {
   await scenario('a stalled transfer', {expect: 'stalled', overrides: {stallMs: 2500}, act: async ({folder, start}) => { await start(`${base}/stall/slow.bin`, folder + '/slow.bin'); }});
   await scenario('more transfers at once than allowed', {expect: 'concurrent', overrides: {maxConcurrent: 1}, act: async ({folder, start}) => { await start(`${base}/slow/slow.bin`, folder + '/slow.bin'); await start(`${base}/slow/b.pdf`, folder + '/b.pdf'); }});
   await scenario('a download outside the approved destination', {expect: 'destination', overrides: {destinationsUnder: 'Approved'}, act: async ({folder, start}) => { await start(`${base}/ok/a.epub?size=1000`, folder + '/Elsewhere/a.epub'); }});
-  // Chrome only: a Firefox event page suspends as part of normal operation, and reloading a temporary
-  // add-on ends the automation session, so a background restart is not a Firefox stop signal here.
+  // Chrome observes worker shutdown. Firefox reports a controlled add-on reload rather than
+  // ordinary event-page suspension.
   if (!firefox) await scenario('the extension background restarted during the run', {expect: 'restart', settle: 3000, act: async ({folder, start}) => { await start(`${base}/slow/slow.bin`, folder + '/slow.bin'); await pause(800); await session.stopBackground(); }});
   await scenario('too many provider requests', {expect: 'request-rate', overrides: {maxRequestsPerMinute: 5}, act: async () => { await session.extensionEval(`Promise.all(Array.from({ length: 8 }, (_, i) => fetch('${base}/ping?i=' + i).catch(() => null))).then(() => true)`); }});
-  if (!firefox) await scenario('a server-chosen extension (.zip) on an approved EPUB', {expect: 'unexpected-file', act: async ({folder, start}) => { await start(`${base}/zip/book.epub`, folder + '/book.epub'); }});
+  if (!firefox) {
+    const renamed = async ({folder, start}) => { await start(`${base}/zip/Book.epub`, folder + '/Book.epub'); };
+    await scenario('a browser-assigned ZIP name outside the precise allowance', {expect: 'unexpected-file', overrides: {files: [{name: 'Book.epub'}]}, act: renamed});
+    const matching = await scenario('a browser-assigned mixed-case ZIP name explicitly allowed for one start', {
+      expect: null, overrides: {maxStarts: 1, maxDistinctFiles: 1, files: [{name: 'Book.epub'}, {name: 'Book.zip'}]}, act: renamed,
+      extra: async ({after}) => ({completedWithAlias: after.some(d => d.state === 'complete' && d.filename.endsWith('Book.zip'))}),
+    });
+    assert.equal(matching.completedWithAlias, true);
+    assert.equal(matching.starts, 1);
+  }
   // Emergency stop: a stop file; the person's own download in the same profile is not touched; a
   // start after the stop is cancelled at once; the optional permission is removed where allowed.
   await scenario('emergency stop, with an unrelated download running and a start after the stop', {expect: 'emergency-stop', revoke: true, stopFile: true, settle: 4000,
@@ -126,8 +135,35 @@ try {
       const permission = await session.extensionEval('chrome.permissions.contains({ permissions: ["downloads"] })').catch(() => null);
       return {unrelated: user.map(d => ({state: d.state, error: d.error})), afterStop: after ? after.state + (after.error ? ' ' + after.error : '') : 'not started (permission removed)', permissionAfterStop: permission};
     }});
+  const pageUrl = 'data:text/html,<title>persistent validation fixture</title>';
+  const page = await session.openPage(pageUrl);
+  await session.pageEval(page.session, 'document.body.dataset.guardFixture = "retained"');
+  const extensionId = session.extensionId;
+  if (firefox) {
+    disposableFirefox = session.child;
+    const prefs = await readFile(join(profile, 'user.js'), 'utf8');
+    const port = Number(/^user_pref\("marionette\.port", (\d+)\);$/mu.exec(prefs)?.[1]);
+    await session.detach();
+    assert.equal(disposableFirefox.exitCode, null);
+    session = await openSession({browser: 'firefox', profile, extension, downloads, firefoxAttachPort: port, firefoxRefreshExtension: true});
+    const retained = await session.findPage(url => new URL(url).protocol === 'data:');
+    assert(retained, 'the existing validation tab can be found after reconnecting');
+    assert.equal(await session.pageEval(retained.session, 'document.body.dataset.guardFixture'), 'retained');
+  } else {
+    await session.reloadExtension();
+    assert.equal(await session.pageEval(page.session, 'document.body.dataset.guardFixture'), 'retained');
+  }
+  assert.equal(session.extensionId, extensionId);
+  assert.equal(await session.observerEval('chrome.runtime.id'), extensionId);
+  console.log('PASS in-place extension reload preserves the existing browser and page');
 } finally {
-  await session?.close(); server.close(); await pause(800);
+  if (disposableFirefox) {
+    // This is the fresh, disposable browser created by this test.
+    await session?.driver.send('Marionette:Quit', {flags: ['eForceQuit']}).catch(() => {});
+    session?.driver.close();
+    if (disposableFirefox.exitCode === null) disposableFirefox.kill();
+  } else await session?.close();
+  server.close(); await pause(800);
   await rm(temporary, {recursive: true, force: true, maxRetries: 5, retryDelay: 200}).catch(() => {});
 }
 if (OUT) await writeFile(OUT, JSON.stringify({browser: firefox ? 'firefox' : 'chrome', results}, null, 2));

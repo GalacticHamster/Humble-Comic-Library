@@ -15,6 +15,13 @@ function guard(overrides = {}) {
 }
 const codes = r => r.violations.map(v => v.code);
 
+test('renaming a partial file does not count its bytes a second time', () => {
+  const {g} = guard({maxTotalBytes:6000});
+  assert.equal(g.diskSnapshot([[DEST+'/a.epub.part',4000]]).stop,false);
+  assert.equal(g.diskSnapshot([[DEST+'/a.epub',6000]]).stop,false);
+  assert.equal(g.summary().totalBytes,6000);
+});
+
 test('an explicit signing allowance permits one POST at the approved path and phase only', () => {
   const url = 'https://www.humblebundle.com/home/library/fixture-id';
   const signing = { phase: 'approved-transfer', url };
@@ -76,6 +83,12 @@ test('an unexpected file, a browser-renamed duplicate and a misnamed save stop t
   assert(codes(guard().g.start({id: 1, filename: 'a (1).epub'})).includes('unexpected-file'));
   const {g} = guard(); g.start({id: 1, filename: 'a.epub'});
   assert(codes(g.destination(1, DEST + '/a.zip')).includes('unexpected-file'), 'saved under another name');
+});
+test('the initial native path retains its exact filename when checking an approved ZIP alias', () => {
+  const {g} = guard({files:[{name:'Book.epub'},{name:'Book.zip'}]});
+  assert.equal(g.start({id:1, filename:'Book.zip', path:DEST+'/Book.zip'}).stop, false);
+  assert.equal(g.summary().log.some(e=>e.type==='renamed'), false);
+  assert.deepEqual(codes(g.destination(1, DEST+'/book.zip')), ['unexpected-file']);
 });
 test('distinct files, concurrency and destinations', () => {
   const one = guard({maxDistinctFiles: 1, maxConcurrent: 5});

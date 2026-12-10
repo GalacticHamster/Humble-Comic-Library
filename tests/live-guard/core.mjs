@@ -108,7 +108,7 @@ export function createGuard(policy, { now = () => Date.now() } = {}) {
       if (!owned) { record('unrelated', { id: String(id), name: baseName(filename || path), url: sanitizeUrl(url) }); if (!policy.countUnrelated) return evaluate(); }
       firstAt ??= now(); starts++;
       const name = baseName(filename || path), file = policy.files.find(f => f.name === name) ?? null;
-      const x = { id: String(id), url: sanitizeUrl(url), name, path: path ? normPath(path) : null, file, state: 'in_progress', bytes: 0, totalBytes: null, startedAt: now(), lastProgressAt: now(), owned };
+      const x = { id: String(id), url: sanitizeUrl(url), name, path: null, file, state: 'in_progress', bytes: 0, totalBytes: null, startedAt: now(), lastProgressAt: now(), owned };
       transfers.set(x.id, x); record('start', { id: x.id, name, url: x.url, owned });
       if (starts > policy.maxStarts) violate('starts', { starts, limit: policy.maxStarts });
       // Anything not approved stops the run: another name, or a browser-renamed duplicate ("x (1).epub").
@@ -118,7 +118,7 @@ export function createGuard(policy, { now = () => Date.now() } = {}) {
         if (n - 1 > policy.maxRetriesPerFile) violate('retries', { name: file.name, starts: n, limit: policy.maxRetriesPerFile });
         if (startsByFile.size > policy.maxDistinctFiles) violate('distinct-files', { files: startsByFile.size, limit: policy.maxDistinctFiles });
       }
-      if (x.path) this.destination(x.id, x.path);
+      if (path) this.destination(x.id, path);
       return evaluate();
     },
     // The final path the browser chose (known at start in Firefox, later in Chrome).
@@ -139,6 +139,13 @@ export function createGuard(policy, { now = () => Date.now() } = {}) {
     },
     // Bytes on disk for a file in an approved destination (including partial files), from the file system.
     disk(path, bytes) { disk.set(normPath(path), bytes); return evaluate(); },
+    // A browser often renames its temporary file at completion. Count the current directory
+    // snapshot, so a vanished temporary name is not added to the same file's final size.
+    diskSnapshot(files) {
+      disk.clear();
+      for (const [path, bytes] of files) disk.set(normPath(path), bytes);
+      return evaluate();
+    },
     request(url) {
       let host = null; try { host = new URL(url).hostname.toLowerCase(); } catch {}
       if (host && policy.providerHosts.includes(host)) { requests.push(now()); record('request', { host }); }

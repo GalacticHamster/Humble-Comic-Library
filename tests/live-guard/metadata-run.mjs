@@ -11,6 +11,9 @@
 // config: { profile, extension, downloads, control, evidence, stopFile, packageZip, packageSha256,
 //           packageDigest, budgets: { authentication, ownership, metadata }, phaseMinutes }
 // Commands: write <control>/cmd-<n>.json ({ op, ...args }); the result appears as res-<n>.json.
+// Use "idle" between guarded operations to retain the pipe and authenticated Chrome window.
+// Use "reload-extension" from idle to load revised code into the running browser.
+// "close" shuts down the browser and is reserved for explicit browser-shutdown validation.
 import {readFile, writeFile, readdir, mkdir, rename} from 'node:fs/promises';
 import fs from 'node:fs';
 import {createHash} from 'node:crypto';
@@ -53,6 +56,7 @@ const policy = validatePolicy({maxStarts: 0, maxDistinctFiles: 0, maxTotalBytes:
   destinations: [downloads], files: [], providerHosts: ['www.humblebundle.com'], blockedHosts: ['humble.com'], countUnrelated: true, stopOnRestart: false,
   automated: {budget: config.budgets.authentication, minSpacingMs: 950, maxInFlight: 1, maxServerErrors: 3, stopStatuses: [401, 403, 429, 503]}});
 if (!policy.ok) throw Error(policy.errors.join(' '));
+if (config.upgradeOnly && !config.headless) throw Error('Use reload-extension in the running Chrome controller for live validation.');
 fs.writeFileSync(join(evidence, 'policy.json'), JSON.stringify(policy.policy, null, 2));
 const guard = createGuard(policy.policy);
 // config.args: only for a synthetic dry run (provider hosts mapped to a local server).
@@ -344,6 +348,22 @@ const OPS = {
   // An expression in the Humble tab's own page context (a bounded investigation the driver paces;
   // the guard counts its requests as page traffic, so the driver's caller reports them).
   async 'humble-eval'({expression}) { return panelEval(expression); },
+  async idle() {
+    await haltOperations('waiting for the next validation step');
+    operation = null;
+    phase = {name: 'idle', startedAt: Date.now(), budget: 0};
+    guard.phase(phase.name, phase.budget);
+    return {idle: true};
+  },
+  async 'reload-extension'() {
+    if (phase.name !== 'idle' || operation || stopped) throw Error('The guard must be idle before reloading the extension.');
+    const active = await ext(LIST);
+    if (active.some(d => d.owned && d.state === 'in_progress')) throw Error('A download is still running.');
+    await session.reloadExtension();
+    const r = await hbState();
+    if (r.error) throw Error(r.error);
+    return r;
+  },
   async close() { closing = true; return {closing: true}; }
 };
 let pilot = [], closing = false;

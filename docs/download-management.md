@@ -696,11 +696,14 @@ Residual risks:
   links, no signed links).
 - On Windows, Chrome can save a file with the server's extension even when the plan requests
   another one. The extension cannot rename the saved file through the browser download API.
-  Firefox retained the requested extension in the synthetic probe. Live Firefox provider
-  transfers remain unverified. Live Firefox ownership and file-metadata reads are separately
-  validated on a bounded sample. A later smoke-test preflight stopped before signing because
-  the purchase-detail check could not verify the saved account. The cause of that rejection
-  remains unverified.
+  The live smoke test verified two Firefox copies of the same comic PDF, including the
+  original file's integrity, the browser's unique name for the second copy, and exclusion
+  from ordinary plans after add-on reload. The Chrome EPUB attempt was cancelled because
+  the validation guard case-folded the browser's path before comparing the filename.
+  The corrected guard preserves the browser's filename and checks approved names exactly.
+  Completion and subsequent planning for a live renamed EPUB remain unverified.
+  A separate read-only Firefox sample matched Chrome's recorded file identities, sizes,
+  formats, and available provider checksums for EPUB, audio, and DRM-free software.
 - Firefox can report a request after it starts. Budget enforcement overshot by one request
   in an earlier classification run. Live validation requires limits before the HTTP signing
   and native download calls in addition to the browser observer. Keep the observer active
