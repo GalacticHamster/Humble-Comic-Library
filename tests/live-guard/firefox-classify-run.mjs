@@ -10,7 +10,8 @@
 //   node tests/live-guard/firefox-classify-run.mjs <config.json>
 // config: { profile, extension, downloads, control, evidence, stopFile, packageZip, packageSha256,
 //           packageDigest, budget (automated requests of the classification phase), pauseAfter }
-// The person signs in in the window, then creates <control>/signed-in to start the phase.
+// The person signs in in the window; the phase starts when the sign-in tab reaches the Library (a
+// signed-in profile is sent there at once) or when <control>/signed-in exists.
 import {readFile, writeFile, mkdir} from 'node:fs/promises';
 import fs from 'node:fs';
 import {createHash} from 'node:crypto';
@@ -69,7 +70,8 @@ const summary = await enforce(session, guard, {destinations: [downloads], revoke
   onStop: async () => { stopped = guard.summary().violations.map(x => x.code).join(', ') || 'stop'; log('limits stopped the run: ' + stopped); },
   until: async ({stopped: s}) => {
     if (s) return true;
-    if (stage === 'sign-in' && fs.existsSync(join(control, 'signed-in'))) {
+    const atLibrary = stage === 'sign-in' && await session.pageEval(signIn.session, "location.hostname === 'www.humblebundle.com' && location.pathname.startsWith('/home/library')").catch(() => false);
+    if (stage === 'sign-in' && (atLibrary || fs.existsSync(join(control, 'signed-in')))) {
       stage = 'open'; guard.phase('classification', budget); log('classification phase: budget ' + budget);
       library = await session.openPage('https://www.humblebundle.com/home/library');
     }

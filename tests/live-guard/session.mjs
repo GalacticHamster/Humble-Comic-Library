@@ -180,15 +180,15 @@ export async function openSession({browser, profile, extension, downloads, headl
       const byPrincipal = ch => { const p = ch.loadInfo?.triggeringPrincipal; try { if (p && p.addonId === addon) return '(extension page)'; } catch {} return null; };
       const header = (ch, name) => { try { return ch.getRequestHeader(name); } catch { return null; } };
       const respHeader = (ch, name) => { try { return ch.getResponseHeader(name); } catch { return null; } };
-      const meta = new WeakMap();
+      const ids = new Map();
       Services.obs.addObserver({observe(subject) { try { const ch = subject.QueryInterface(Ci.nsIHttpChannel), url = ch.URI.spec, id = 'ff:' + ch.channelId;
-        g.requests.push(url); meta.set(ch, id);
+        g.requests.push(url); ids.set(String(ch.channelId), id);
         g.net.push({kind: 'request', id, channel: String(ch.channelId), url, method: ch.requestMethod, principalScript: byPrincipal(ch), hop: (ch.loadInfo?.redirectChain?.length ?? 0) > 0, nextAction: header(ch, 'next-action') !== null, at: Date.now()}); } catch {} }}, 'http-on-modify-request');
-      const response = subject => { try { const ch = subject.QueryInterface(Ci.nsIHttpChannel), id = meta.get(ch); if (!id) return;
+      const response = subject => { try { const ch = subject.QueryInterface(Ci.nsIHttpChannel), id = ids.get(String(ch.channelId)); if (!id) return;
         g.net.push({kind: 'response', id, url: ch.URI.spec, status: ch.responseStatus, location: respHeader(ch, 'location')}); } catch {} };
       Services.obs.addObserver({observe: response}, 'http-on-examine-response');
       Services.obs.addObserver({observe: response}, 'http-on-examine-cached-response');
-      Services.obs.addObserver({observe(subject) { try { const id = meta.get(subject.QueryInterface(Ci.nsIHttpChannel)); if (id) g.net.push({kind: 'done', id}); } catch {} }}, 'http-on-stop-request');
+      Services.obs.addObserver({observe(subject) { try { const key = String(subject.QueryInterface(Ci.nsIHttpChannel).channelId), id = ids.get(key); if (id) { ids.delete(key); g.net.push({kind: 'done', id}); } } catch {} }}, 'http-on-stop-request');
       const id = arguments[0], {AddonManager} = ChromeUtils.importESModule('resource://gre/modules/AddonManager.sys.mjs');
       AddonManager.addAddonListener({onDisabled(a) { if (a.id === id) g.restarts++; }, onInstalled(a) { if (a.id === id) g.restarts++; }});
       return true;`, [s.extensionId, processScript]);
@@ -200,13 +200,13 @@ export async function openSession({browser, profile, extension, downloads, headl
     };
     // Events in order; a request still waiting for its attribution holds back the events after it.
     const ATTRIBUTION_WAIT_MS = 1500;
-    // A service worker on the page intercepts a content script's request: that request never gets a
-    // response of its own, and the worker makes the network request itself (page context, no
-    // extension script on its stack). A page request with the same method and URL within
-    // INTERCEPT_PAIR_MS of a waiting extension request is that request's network leg: it is not
-    // counted again, and its response and completion are the extension request's. An extension
-    // request left waiting INTERCEPT_CLOSE_MS without a network leg (answered from the worker's
-    // cache) is closed and logged.
+    // A service worker on the page intercepts a content script's request: the worker makes the
+    // network request itself (page context, no extension script on its stack), and that network leg
+    // may outlive the intercepted request (an aborted request's leg keeps loading). A page request
+    // with the same method and URL within INTERCEPT_PAIR_MS of a waiting extension request is that
+    // request's network leg: it is not counted again, its response is the extension request's, and
+    // the extension request is finished only when both the intercepted request and its leg are. An
+    // extension request still unfinished after INTERCEPT_CLOSE_MS is closed and logged.
     const INTERCEPT_PAIR_MS = 5000, INTERCEPT_CLOSE_MS = 20000;
     s.drainPrivileged = async () => privileged(`const g = Services.wm.getMostRecentWindow(null).__hbGuard, net = [], [WAIT, PAIR, CLOSE] = arguments;
       g.waiting ??= new Map(); g.legOf ??= new Map();
@@ -224,14 +224,17 @@ export async function openSession({browser, profile, extension, downloads, headl
           g.resolved.set(e.id, script);
           if (script !== null) g.waiting.set(e.id, {id: e.id, url: e.url, method: e.method, script, at: e.at});
           net.push({...rest, script, automated: script !== null});
+        } else if (e.kind === 'response') {
+          net.push({...e, id: g.legOf.get(e.id) ?? e.id, automated: (g.resolved.get(e.id) ?? null) !== null});
         } else {
-          const id = g.legOf.get(e.id) ?? e.id;
-          if (e.kind === 'done' || e.kind === 'response') g.waiting.delete(id);
-          net.push({...e, id, automated: (g.resolved.get(e.id) ?? null) !== null});
+          const owner = g.legOf.get(e.id), w = g.waiting.get(owner ?? e.id);
+          if (owner) { if (w) { w.legDone = true; if (w.selfDone) { g.waiting.delete(owner); net.push({kind: 'done', id: owner, automated: true}); } } }
+          else if (w) { w.selfDone = true; if (!w.leg || w.legDone) { g.waiting.delete(e.id); net.push({...e, automated: true}); } }
+          else net.push({...e, automated: (g.resolved.get(e.id) ?? null) !== null});
         }
         g.net.shift();
       }
-      for (const w of [...g.waiting.values()]) if (!w.leg && Date.now() - w.at > CLOSE) { g.waiting.delete(w.id); net.push({kind: 'note', note: 'intercepted extension request closed without a network request', id: w.id, url: w.url}); net.push({kind: 'done', id: w.id, automated: true}); }
+      for (const w of [...g.waiting.values()]) if (Date.now() - w.at > CLOSE) { g.waiting.delete(w.id); net.push({kind: 'note', note: 'extension request closed after ' + CLOSE + ' ms without completion', id: w.id, url: w.url}); net.push({kind: 'done', id: w.id, automated: true}); }
       const out = {requests: g.requests.splice(0), net, restarts: g.restarts}; g.restarts = 0; return out;`, [ATTRIBUTION_WAIT_MS, INTERCEPT_PAIR_MS, INTERCEPT_CLOSE_MS]);
     // Pages: a tab per page; scripts run in the page itself (its DOM, its fetch).
     const extensionWindow = await driver.send('WebDriver:GetWindowHandle').then(value);
