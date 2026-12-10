@@ -147,14 +147,21 @@ test('a full check identifies a renamed file by size and published checksum; a q
   // Another file of that size: not a damaged copy, just not this file.
   assert.deepEqual(copy(resolved(r, digestsFor(r, {'Backup/My Comics/Astro City #1 (2026).cbz': 'b'.repeat(32)}))), {a: ['unknown', 'scope-undetermined']});
 });
-test('checksum-only recognition skips files already claimed by name and sizes shared too widely', () => {
+test('checksum-only recognition: claimed files are never offered, every file of a size is a candidate once, and digests tell provider files apart', () => {
   const files = [pf('a', 'p1', 'AstroCity', 'astro1.cbz', 1234), pf('b', 'p1', 'AstroCity', 'astro2.cbz', 1234)];
   // The only local file of that size is astro2.cbz itself: it is never offered to astro1.
   let r = B.match(B.buildIndex([local('Backup/x/astro2.cbz', 1234)]), files, {bySize: true});
   assert.notEqual(r.results.get('a').reason, 'size-only');
+  // Four local files of one size: all are candidates; the digest picks the right one.
   const many = [1, 2, 3, 4].map(i => local(`Backup/x/renamed${i}.cbz`, 777));
-  r = B.match(B.buildIndex(many), [pf('c', 'p1', 'AstroCity', 'astro3.cbz', 777)], {bySize: true});
-  assert.equal(r.results.get('c').state, 'unknown', 'four local files of one size: not read');
+  r = B.match(B.buildIndex(many), [pf('c', 'p1', 'AstroCity', 'astro3.cbz', 777, {md5: 'd'.repeat(32)})], {bySize: true});
+  assert.equal(r.results.get('c').candidates.length, 4);
+  assert.deepEqual(copy(resolved(r, digestsFor(r, {'Backup/x/renamed3.cbz': 'd'.repeat(32), 'Backup/x/renamed1.cbz': 'e'.repeat(32)}))), {c: ['located', 'checksum-only']});
+  // Two provider files of one size with different checksums: each gets its own local file.
+  const two = [pf('x', 'p1', 'A', 'one.cbz', 555, {md5: '1'.repeat(32)}), pf('y', 'p2', 'B', 'two.cbz', 555, {md5: '2'.repeat(32)})];
+  r = B.match(B.buildIndex([local('Backup/q/first.cbz', 555), local('Backup/q/second.cbz', 555)]), two, {bySize: true});
+  const got = Object.fromEntries([...r.results].map(([k, x]) => { const y = B.resolve(x, digestsFor(r, {'Backup/q/first.cbz': '1'.repeat(32), 'Backup/q/second.cbz': '2'.repeat(32)})); return [k, [y.state, y.reason, y.chosen?.entry.path]]; }));
+  assert.deepEqual(copy(got), {x: ['located', 'checksum-only', 'Backup/q/first.cbz'], y: ['located', 'checksum-only', 'Backup/q/second.cbz']});
 });
 test('identical content of two purchases confirmed by checksum stays ambiguous: neither purchase owns the copy', () => {
   const md5 = 'c'.repeat(32), files = [pf('a', 'p1', '200101_ValiantFree', 'xo1.cbz', 500, {md5}), pf('b', 'p2', '210101_ValiantFree', 'xo1.cbz', 500, {md5})];

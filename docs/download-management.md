@@ -471,8 +471,9 @@ file. For one provider file and one local file, in decreasing strength:
 4. **Checksum only** (full check only): a local file whose name matches no provider file, of
    exactly the size of a provider file that has no other candidate. It is read, and it identifies
    that file only if its published checksum matches; a different checksum leaves the earlier
-   result. Sizes shared by more than three local files or more than three such provider files are
-   not read.
+   result. Each local file is read at most once, however many provider files share its size; its
+   digest decides among them. Provider files of one size with the same published checksum are
+   identical content, so a match there stays shared (see below).
 
 A name alone, a size alone or a similar title never identifies a file. A file of another format
 with the same stem is another file. A name and size shared by several provider files is

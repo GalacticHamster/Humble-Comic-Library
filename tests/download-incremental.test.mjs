@@ -61,3 +61,13 @@ test('a categorized plan selects by category, and a repair re-downloads only the
   const again = await engine.enqueue([{file: files[1], target: paths.get(files[1].fileKey)}]);
   assert.equal(again.skipped[0].reason, 'already-queued');
 });
+test('identical content belonging to another purchase is its own category, never selected by default and never the purchase\'s copy', () => {
+  const x = f(1), cat = o => L.incrementalCategory({file: x, ...o});
+  const shared = {state: 'ambiguous', reason: 'content-confirmed-shared', checksum: {result: 'match'}};
+  assert.equal(cat({mode: 'location', verification: shared}), 'equivalent-present');
+  assert.equal(cat({mode: 'location', verification: {...shared, checksum: null}}), 'uncertain', 'not read: still uncertain');
+  assert.equal(cat({mode: 'location', verification: {state: 'ambiguous', reason: 'several-candidates'}}), 'uncertain');
+  assert.equal(cat({equivalent: true}), 'equivalent-downloaded');
+  assert.equal(cat({equivalent: true, history: {signature: sig(x), intendedName: x.fileName}}), 'satisfied', 'its own completion comes first');
+  for (const group of Object.values(L.INCLUDE)) assert(!group.includes('equivalent-present') && !group.includes('equivalent-downloaded'));
+});

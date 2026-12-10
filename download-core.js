@@ -136,7 +136,10 @@
   // browser's history, and imported history when trusted) or 'location' (a checked backup location).
   // Imported history and history alone never establish that a file is in a checked location.
   const INCLUDE = Object.freeze({ new: ['new-purchase', 'newly-listed', 'not-recorded'], repair: ['missing'], updates: ['changed'], retry: ['failed-before'] });
-  function incrementalCategory({ file, history = null, imported = null, verification = null, open = false, failed = false, purchasedAt = null, lastBackupAt = null, mode = 'record', trustImported = false }) {
+  // equivalent: content with this file's published checksum was completed for another file (another
+  // purchase) of this account. Identical content is never this purchase's own copy, but it need not be
+  // downloaded again: these categories are not selected by default, and can be chosen like any other.
+  function incrementalCategory({ file, history = null, imported = null, verification = null, open = false, failed = false, purchasedAt = null, lastBackupAt = null, mode = 'record', trustImported = false, equivalent = false }) {
     if (open) return 'queued';
     const prior = history ?? (imported?.completion ? { signature: imported.completion.signature, intendedName: imported.fileName, expectedSize: imported.expectedSize } : null);
     if (providerChange(prior, file) === 'content-changed') return 'changed';
@@ -148,11 +151,14 @@
       // downloaded is simply not in the backup yet. A different copy needs replacing either way.
       // A missing result counts only inside coverage the person confirmed; an older result without it is no evidence.
       if (v?.state === 'mismatch' || v?.state === 'missing' && v.coverage === 'confirmed' && (history || imported)) return 'missing';
+      // The same content, confirmed by checksum, belongs to several purchases in this folder.
+      if (v?.state === 'ambiguous' && v.reason === 'content-confirmed-shared' && v.checksum?.result === 'match') return 'equivalent-present';
       if (v && ['ambiguous', 'probable', 'needs-checksum'].includes(v.state)) return 'uncertain';
       if (history || imported) return 'needs-verification';
     } else {
       if (history) return 'satisfied';
       if (imported) return trustImported && !imported.conflict ? 'satisfied-imported' : 'needs-verification';
+      if (equivalent) return 'equivalent-downloaded';
     }
     if (failed) return 'failed-before';
     // New since the last backup activity, by the purchase's verified date or else by when the file

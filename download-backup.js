@@ -194,24 +194,26 @@
     if (bySize) sizeCandidates(index, results, claims);
     return { results, scope, coverage, complete, partial: index.partial, ignored: index.ignored, ignoredFolders: index.ignoredFolders, rejected: index.rejected, truncated: index.truncated };
   }
-  // Checksum-only recognition: a provider file with no candidate at all, and local files that no
-  // provider file claims by name, of exactly its size. Sizes shared by more than three local files
-  // or more than three such provider files are skipped (a checksum read for every coincidence would
-  // be unbounded). The result needs a checksum; a local file offered to several provider files is
-  // shared, so identical content there is never assigned to one of them.
-  const SIZE_LIMIT = 3;
+  // Checksum-only recognition: a provider file with no candidate at all, and every local file that no
+  // provider file claims by name, of exactly its size. An indexed lookup: each local file is read at
+  // most once whatever the number of provider files of its size, and its digest decides among them.
+  // Provider files of one size with the same published checksum are identical content, so a local
+  // file matching it is shared and never assigned to one of them; different checksums are told apart
+  // by the digest itself.
   function sizeCandidates(index, results, claims) {
     const local = new Map(), wanted = new Map();
     for (const e of index.files) if (!claims.has(e.id) && e.size > 0 && !incomplete(e.name, e.size, e.size)) (local.get(e.size) ?? local.set(e.size, []).get(e.size)).push(e);
     for (const r of results.values()) if (!r.candidates.length && r.file.expectedSize > 0 && (r.file.checksums?.md5 || r.file.checksums?.sha1)) (wanted.get(r.file.expectedSize) ?? wanted.set(r.file.expectedSize, []).get(r.file.expectedSize)).push(r);
     for (const [size, rs] of wanted) {
       const entries = local.get(size) ?? [];
-      if (!entries.length || entries.length > SIZE_LIMIT || rs.length > SIZE_LIMIT) continue;
+      if (!entries.length) continue;
+      const sum = r => r.file.checksums.md5 ? 'md5:' + r.file.checksums.md5.toLowerCase() : 'sha1:' + r.file.checksums.sha1.toLowerCase();
+      const same = new Map(); for (const r of rs) same.set(sum(r), (same.get(sum(r)) ?? 0) + 1);
       for (const r of rs) {
         r.withoutSize = { state: r.state, reason: r.reason };
         r.candidates = entries.map(entry => ({ entry, rank: 'size-only', size: 'match', nameKind: 'other-name', alignment: 0, exact: false, folder: null, layout: null, scope: null }));
         r.state = 'needs-checksum'; r.reason = 'size-only'; r.chosen = r.candidates[0];
-        r.shared = rs.length > 1 ? new Set(entries.map(e => e.id)) : new Set();
+        r.shared = same.get(sum(r)) > 1 ? new Set(entries.map(e => e.id)) : new Set();
       }
     }
   }

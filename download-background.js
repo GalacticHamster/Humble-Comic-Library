@@ -206,12 +206,17 @@
     const newest = (await engine.history(inv.accountId, { limit: 1 }))[0]?.completedAt ?? null;
     const lastBackupAt = [newest, lastCheck].filter(Boolean).sort().at(-1) ?? null;
     const selected = new Set(include.flatMap(k => D.INCLUDE[k] ?? []));
+    // Published checksums of every completed download of this account, for identical content
+    // completed for another purchase (browser-download plans only; a folder check decides for a
+    // backup location).
+    const completedContent = new Set();
+    if (!locationId) await db.tx(['history'], 'readonly', async t => { for (const r of await t.query('history', { prefix: [inv.accountId] })) if (/^(md5|sha1):/u.test(r.signature ?? '')) completedContent.add(r.signature); });
     const out = new Map();
     for (const f of files) {
       const h = history.get(f.fileKey) ?? null, imported = imports.get(f.fileKey)?.record ? { ...imports.get(f.fileKey).record, conflict: imports.get(f.fileKey).conflict } : null;
       const v = verifications.get(f.fileKey) ?? null;
       const category = D.incrementalCategory({ file: { ...D.normalizeFile(f), firstListedAt: f.firstListedAt ?? null }, history: h, imported, verification: v, open: open.has(f.fileKey), failed: failed.has(f.fileKey),
-        purchasedAt: purchased.get(f.purchaseId) ?? null, lastBackupAt, mode: locationId ? 'location' : mode, trustImported });
+        purchasedAt: purchased.get(f.purchaseId) ?? null, lastBackupAt, mode: locationId ? 'location' : mode, trustImported, equivalent: !h && completedContent.has(D.signature(D.normalizeFile(f))) });
       out.set(f.fileKey, { category, include: selected.has(category), newCopy: Boolean(h) && ['missing', 'changed'].includes(category), history: h, imported, verification: v });
     }
     return out;

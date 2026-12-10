@@ -387,3 +387,16 @@ test('negative control: deriving the year from the current folder date would mov
   const plan = await b.request('plan', {purchaseIds: ['purchase-1'], policy: {mode: 'all'}, organization: YEARS, expectedAccount: ACCOUNT});
   assert.equal(targetsOf(plan)['purchase-1'], '2019/Books/Shelf');
 });
+test('identical content downloaded for another purchase is recognized, not selected by default, and still downloadable on request', async () => {
+  const b = await background(), [a, , c] = b.files, D = b.context.LibraryDownloads;
+  // purchase-2's file has the same published content as purchase-1's first file, which was downloaded.
+  await b.db.tx(['files', 'history'], 'readwrite', async t => {
+    await t.put('files', {...await t.get('files', [ACCOUNT, c.fileKey]), checksums: a.checksums, expectedSize: a.expectedSize});
+    await t.put('history', {accountId: ACCOUNT, fileKey: a.fileKey, purchaseId: a.purchaseId, intendedPath: 'x/' + a.fileName, intendedName: a.fileName, actualName: a.fileName, completedAt: '2026-11-02T00:00:00.000Z', evidence: 'browser-reported-complete', signature: D.signature(a)});
+  });
+  const ask = {purchaseIds: ['purchase-2'], policy: {mode: 'all'}, incremental: {include: ['new']}, expectedAccount: ACCOUNT}, plan = await b.request('plan', ask);
+  const entry = plan.entries.find(e => e.fileKey === c.fileKey);
+  assert.deepEqual([entry.status, entry.include, entry.selectable], ['equivalent-downloaded', false, true]);
+  const queued = await b.request('enqueue', {...ask, fileKeys: [c.fileKey], stamp: plan.stamp});
+  assert.equal(queued.added, 1, 'an explicit choice downloads it');
+});
