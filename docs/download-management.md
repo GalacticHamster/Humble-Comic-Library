@@ -702,6 +702,11 @@ Residual risks:
   the validation guard case-folded the browser's path before comparing the filename.
   The corrected guard preserves the browser's filename and checks approved names exactly.
   Completion and subsequent planning for a live renamed EPUB remain unverified.
+  The follow-up stopped before arming because the original Chrome controller could
+  only inspect status or restart the worker. Chrome's startup debugging pipe
+  prevents a second connection through its interactive debugging option. Start
+  future validation sessions with a controller that can run subsequent guarded
+  cases in the same browser after sign-in.
   A separate read-only Firefox sample matched Chrome's recorded file identities, sizes,
   formats, and available provider checksums for EPUB, audio, and DRM-free software.
 - Firefox can report a request after it starts. Budget enforcement overshot by one request
