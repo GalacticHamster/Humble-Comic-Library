@@ -200,18 +200,39 @@ export async function openSession({browser, profile, extension, downloads, headl
     };
     // Events in order; a request still waiting for its attribution holds back the events after it.
     const ATTRIBUTION_WAIT_MS = 1500;
-    s.drainPrivileged = async () => privileged(`const g = Services.wm.getMostRecentWindow(null).__hbGuard, net = [];
+    // A service worker on the page intercepts a content script's request: that request never gets a
+    // response of its own, and the worker makes the network request itself (page context, no
+    // extension script on its stack). A page request with the same method and URL within
+    // INTERCEPT_PAIR_MS of a waiting extension request is that request's network leg: it is not
+    // counted again, and its response and completion are the extension request's. An extension
+    // request left waiting INTERCEPT_CLOSE_MS without a network leg (answered from the worker's
+    // cache) is closed and logged.
+    const INTERCEPT_PAIR_MS = 5000, INTERCEPT_CLOSE_MS = 20000;
+    s.drainPrivileged = async () => privileged(`const g = Services.wm.getMostRecentWindow(null).__hbGuard, net = [], [WAIT, PAIR, CLOSE] = arguments;
+      g.waiting ??= new Map(); g.legOf ??= new Map();
       while (g.net.length) {
         const e = g.net[0];
         if (e.kind === 'request') {
           const opened = g.opened.has(e.channel) ? g.opened.get(e.channel) : undefined;
-          if (opened === undefined && e.principalScript === null && Date.now() - e.at < arguments[0]) break;
-          const script = e.principalScript ?? opened ?? null; g.resolved.set(e.id, script); g.opened.delete(e.channel);
-          const {channel, principalScript, ...rest} = e; net.push({...rest, script, automated: script !== null});
-        } else net.push({...e, automated: (g.resolved.get(e.id) ?? null) !== null});
+          if (opened === undefined && e.principalScript === null && Date.now() - e.at < WAIT) break;
+          const script = e.principalScript ?? opened ?? null; g.opened.delete(e.channel);
+          const {channel, principalScript, ...rest} = e;
+          if (script === null) {
+            const leg = [...g.waiting.values()].find(w => w.method === e.method && w.url === e.url && e.at - w.at <= PAIR && !w.leg);
+            if (leg) { leg.leg = e.id; g.legOf.set(e.id, leg.id); g.resolved.set(e.id, leg.script); net.push({kind: 'note', note: 'network leg of an intercepted extension request', id: leg.id, url: e.url}); g.net.shift(); continue; }
+          }
+          g.resolved.set(e.id, script);
+          if (script !== null) g.waiting.set(e.id, {id: e.id, url: e.url, method: e.method, script, at: e.at});
+          net.push({...rest, script, automated: script !== null});
+        } else {
+          const id = g.legOf.get(e.id) ?? e.id;
+          if (e.kind === 'done' || e.kind === 'response') g.waiting.delete(id);
+          net.push({...e, id, automated: (g.resolved.get(e.id) ?? null) !== null});
+        }
         g.net.shift();
       }
-      const out = {requests: g.requests.splice(0), net, restarts: g.restarts}; g.restarts = 0; return out;`, [ATTRIBUTION_WAIT_MS]);
+      for (const w of [...g.waiting.values()]) if (!w.leg && Date.now() - w.at > CLOSE) { g.waiting.delete(w.id); net.push({kind: 'note', note: 'intercepted extension request closed without a network request', id: w.id, url: w.url}); net.push({kind: 'done', id: w.id, automated: true}); }
+      const out = {requests: g.requests.splice(0), net, restarts: g.restarts}; g.restarts = 0; return out;`, [ATTRIBUTION_WAIT_MS, INTERCEPT_PAIR_MS, INTERCEPT_CLOSE_MS]);
     // Pages: a tab per page; scripts run in the page itself (its DOM, its fetch).
     const extensionWindow = await driver.send('WebDriver:GetWindowHandle').then(value);
     s.openPage = async url => { await driver.send('WebDriver:SwitchToWindow', {handle: extensionWindow}); const h = value(await driver.send('WebDriver:NewWindow', {type: 'tab'})).handle; await driver.send('WebDriver:SwitchToWindow', {handle: h}); await driver.send('WebDriver:Navigate', {url}).catch(() => {}); return {session: h}; };
@@ -282,6 +303,7 @@ export async function enforce(session, guard, {destinations, revoke = true, stop
         // A signed-link request: Humble's signing server action posted to a purchase detail route.
         if (n.kind === 'request') { const x = {...n, signing: n.method === 'POST' && n.nextAction === true && /^\/home\/library\/[^/]+\/?$/u.test(path(n.url) ?? '')}; delete x.nextAction; guard.providerRequest(x); onNet(x); }
         else if (n.kind === 'response') { const x = {...n, location: n.location ? path(n.location, n.url) : null}; guard.providerResponse(x); onNet(x); }
+        else if (n.kind === 'note') log(n.note + ': ' + (path(n.url) ?? '?'));
         else { guard.providerDone(n.id); onNet(n); }
       }
       if (p.restarts) guard.restart('add-on reloaded');

@@ -43,9 +43,16 @@ await writeFile(join(temporary, 'leaf.ext'), 'basicConstraints=CA:FALSE\nsubject
 ssl(['x509', '-req', '-in', join(temporary, 'leaf.csr'), '-CA', join(temporary, 'ca.pem'), '-CAkey', join(temporary, 'ca-key.pem'), '-CAcreateserial', '-days', '1', '-out', join(temporary, 'cert.pem'), '-extfile', join(temporary, 'leaf.ext')]);
 
 const seen = [];
+let serviceWorker = false;
 const server = createServer({key: await readFile(join(temporary, 'key.pem')), cert: await readFile(join(temporary, 'cert.pem'))}, (req, res) => {
   const u = new URL(req.url, 'https://x');
   seen.push({method: req.method, path: u.pathname, host: req.headers.host});
+  // A pass-through service worker, registered by the Library page when the run asks for one.
+  if (u.pathname === '/sw.js') { res.writeHead(200, {'Content-Type': 'text/javascript'}); res.end("self.addEventListener('install', e => self.skipWaiting()); self.addEventListener('activate', e => e.waitUntil(self.clients.claim())); self.addEventListener('fetch', e => e.respondWith(fetch(e.request)));"); return; }
+  if (u.pathname === '/home/library' && serviceWorker) {
+    res.writeHead(200, {'Content-Type': 'text/html'});
+    res.end('<!doctype html><title>Library</title><body><main>Library</main><script>navigator.serviceWorker.register("/sw.js")</script></body>'); return;
+  }
   if (u.pathname === '/home/library') {
     // A page with its own script traffic. The extension's Library panel installs itself here.
     res.writeHead(200, {'Content-Type': 'text/html'});
@@ -123,6 +130,24 @@ try {
       const extraOk = own.some(o => o.path === '/home/library' && o.script === 'library-entitlements.js') && page.includes('/home/library') && page.includes('/page-own') && !own.some(o => o.path === '/page-own') && p.page >= 2;
       return {extraOk, detail: {automated: own, page: [...new Set(page)], initiators: session.initiators ?? null}};
     }});
+  // 1b. A service worker on the page intercepts the content script's request and makes the network
+  //     request itself: still one automated request, answered and finished (no request left in flight).
+  serviceWorker = true;
+  let swPage;
+  await scenario('a content-script request intercepted by the page\'s service worker stays attributed and finishes', {expect: null, settle: 9000, phase: ['ownership-sync', 50],
+    act: async () => {
+      swPage = await session.openPage('https://www.humblebundle.com/home/library');
+      for (let n = 0; n < 50; n++) { if (await session.pageEval(swPage.session, 'Boolean(navigator.serviceWorker && navigator.serviceWorker.controller)').catch(() => false)) break; await pause(200); if (n === 20) await session.pageEval(swPage.session, 'location.reload()').catch(() => {}); }
+      for (let n = 0; n < 100; n++) { if (await session.pageEval(swPage.session, `Boolean(document.querySelector('#hcl-library-sync [data-action="full"]') && !document.querySelector('#hcl-library-sync [data-action="full"]').hidden)`).catch(() => false)) break; await pause(200); }
+      await session.pageEval(swPage.session, `(() => { const p = document.querySelector('#hcl-library-sync'); const c = p.querySelector('.hcl-sync-confirm input'); if (c && !c.checked) c.click(); p.querySelector('[data-action="full"]').click(); return true; })()`);
+    },
+    extra: async ({summary, net}) => {
+      const p = summary.traffic.phases['ownership-sync'] ?? {}, controlled = await session.pageEval(swPage.session, 'Boolean(navigator.serviceWorker.controller)').catch(() => null);
+      const own = net.filter(n => n.kind === 'request' && n.automated).map(n => ({path: new URL(n.url).pathname, script: n.script}));
+      const extraOk = controlled === true && own.some(o => o.path === '/home/library' && o.script === 'library-entitlements.js') && own.every(o => o.script === 'library-entitlements.js') && (p.statuses?.['200'] ?? 0) === own.length && summary.traffic.inFlight === 0;
+      return {extraOk, detail: {controlled, automated: own, statuses: p.statuses, inFlight: summary.traffic.inFlight}};
+    }});
+  serviceWorker = false;
   // 2. Page traffic alone (reloads, a 403 on a page resource) never stops a run.
   await scenario('page traffic alone, including a page 403, does not stop', {expect: null, settle: 4000, act: async () => { for (let i = 0; i < 4; i++) { await session.pageEval(library.session, 'fetch("/page-own?b=" + Math.random()).then(r => r.status)'); } await session.pageEval(library.session, 'fetch("/page-forbidden").then(r => r.status)'); }});
   // 3. Automated requests closer than the spacing, and two at once.
