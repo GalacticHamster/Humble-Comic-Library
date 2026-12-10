@@ -63,14 +63,16 @@ const onNet = n => {
 const signIn = await session.openPage('https://www.humblebundle.com/login?goto=%2Fhome%2Flibrary');
 log('sign-in page opened; waiting for ' + join(control, 'signed-in'));
 
-let stage = 'sign-in', library = null, startedAt = null, pausedAt = null, stopped = null;
+let lastLook = null, stage = 'sign-in', library = null, startedAt = null, pausedAt = null, stopped = null;
 const automatedCount = () => Object.values(tally.byPhase.classification?.automated ?? {}).reduce((a, b) => a + b, 0);
 const panel = js => session.pageEval(library.session, `(() => { const p = document.querySelector('#hcl-library-sync'); if (!p) return null; ${js} })()`);
 const summary = await enforce(session, guard, {destinations: [downloads], revoke: false, stopFile, traffic: true, log, onNet,
   onStop: async () => { stopped = guard.summary().violations.map(x => x.code).join(', ') || 'stop'; log('limits stopped the run: ' + stopped); },
   until: async ({stopped: s}) => {
     if (s) return true;
-    const atLibrary = stage === 'sign-in' && await session.pageEval(signIn.session, "location.hostname === 'www.humblebundle.com' && location.pathname.startsWith('/home/library')").catch(() => false);
+    // Signed in: a tab shows the Library (read without switching tabs, at most every 2 s).
+    let atLibrary = false;
+    if (stage === 'sign-in' && Date.now() - (lastLook ?? 0) > 2000) { lastLook = Date.now(); atLibrary = (await session.tabUrls().catch(() => [])).some(u => /^https:\/\/www\.humblebundle\.com\/home\/library(?:[/?#]|$)/u.test(u)); }
     if (stage === 'sign-in' && (atLibrary || fs.existsSync(join(control, 'signed-in')))) {
       stage = 'open'; guard.phase('classification', budget); log('classification phase: budget ' + budget);
       library = await session.openPage('https://www.humblebundle.com/home/library');
