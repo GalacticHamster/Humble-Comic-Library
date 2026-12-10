@@ -698,15 +698,13 @@ Residual risks:
   another one. The extension cannot rename the saved file through the browser download API.
   The live smoke test verified two Firefox copies of the same comic PDF, including the
   original file's integrity, the browser's unique name for the second copy, and exclusion
-  from ordinary plans after add-on reload. The Chrome EPUB attempt was cancelled because
-  the validation guard case-folded the browser's path before comparing the filename.
-  The corrected guard preserves the browser's filename and checks approved names exactly.
-  Completion and subsequent planning for a live renamed EPUB remain unverified.
-  The follow-up stopped before arming because the original Chrome controller could
-  only inspect status or restart the worker. Chrome's startup debugging pipe
-  prevents a second connection through its interactive debugging option. Start
-  future validation sessions with a controller that can run subsequent guarded
-  cases in the same browser after sign-in.
+  from ordinary plans after add-on reload. The first Chrome EPUB attempt exposed a
+  validation-guard filename comparison error. The corrected guard keeps the
+  browser's exact filename. The subsequent authorized Chrome run saved a
+  558,249-byte EPUB under a ZIP filename. The provider MD5, EPUB container and
+  package document, and archive CRCs all matched. The app recorded one completion
+  with the intended and actual names. Ordinary plans excluded the file before
+  and after a worker restart, with one total native start and no automatic retries.
   A separate read-only Firefox sample matched Chrome's recorded file identities, sizes,
   formats, and available provider checksums for EPUB, audio, and DRM-free software.
 - Firefox can report a request after it starts. Budget enforcement overshot by one request
@@ -715,3 +713,28 @@ Residual risks:
   long enough to drain delayed attribution after a stop.
 - Provider markup changes break metadata reading until the parser is updated. Such failures are
   reported as `incompatible` and never guessed.
+
+## Dedicated Chrome validation controller
+
+Launch the dedicated Chrome profile once through
+[`serveChrome`](../tests/live-guard/chrome-controller.mjs), with the approved unpacked
+validation add-on, download destination and named case functions supplied by the launch
+script. Each case supplies its own scope, limits, single-use signing and transfer
+authorizations, and reconciliation checks. The controller uses a local debugging pipe.
+It handles consecutive cases in the same browser process.
+
+Write each command atomically as `in-<id>.json` in the configured command directory.
+Use a new ID for every command. Responses appear as `out-<id>.json`.
+
+| Command | Behavior |
+| --- | --- |
+| `status` | Shows the browser and add-on identities, authorization state and activity counts. |
+| `arm` with `case` | Selects a registered case for up to 60 seconds. It makes no provider requests. |
+| `run` with `case` | Consumes the selection and starts the case. The terminal response appears as `out-<id>-result.json`. |
+| `disarm` | Cancels the current case through its guard and clears temporary permissions. |
+| `restart-worker` | Restarts the extension worker in the existing browser while idle. |
+| `reload-extension` with `digest` | Reloads a verified unpacked tree at the existing path while idle. The add-on identity must stay the same. |
+
+Keep the controller running after a case. Confirm that it reports disarmed with no
+active transfers before leaving the validation browser open. The installed controller
+test uses a separate disposable profile.

@@ -350,7 +350,7 @@ export const LIST = `(await chrome.downloads.search({})).map(d => ({ id: d.id, u
 // onNet receives each classified network event (for a run's own accounting).
 // drainAfterStopMs keeps the observers on after stop actions, so delayed attribution can
 // reach the report without allowing the acquisition driver to take another step.
-export async function enforce(session, guard, {destinations, revoke = true, stopFile = null, until = async () => false, onStop = async () => {}, log = () => {}, traffic = false, onNet = () => {}, drainAfterStopMs = 0} = {}) {
+export async function enforce(session, guard, {destinations, revoke = true, stopFile = null, signal, until = async () => false, onStop = async () => {}, log = () => {}, traffic = false, onNet = () => {}, drainAfterStopMs = 0} = {}) {
   // Downloads the browser listed before the run began are not part of it: recorded, never counted.
   const seen = new Map(), baseline = await session.extensionEval(LIST).catch(() => []);
   for (const d of baseline) seen.set(d.id, d);
@@ -407,7 +407,10 @@ export async function enforce(session, guard, {destinations, revoke = true, stop
     else { const p = await session.drainPrivileged().catch(e => { log('request observer unavailable: ' + String(e.message ?? e).slice(0, 200)); return {requests: [], restarts: 0}; }); if (p.requests.length) log('requests observed: ' + p.requests.length + ' (' + [...new Set(p.requests.map(u => { try { return new URL(u).host; } catch { return '?'; } }))].join(', ') + ')'); for (const url of p.requests) guard.request(url); if (p.restarts) guard.restart('add-on reloaded'); }
     const r = guard.tick();
     if (r.stop && !stopped) await stop(r.violations.map(v => v.code).join(', '));
-    if (!stopped && stopFile && await exists(stopFile)) { guard.emergency('stop file'); await stop('emergency stop file'); }
+    if (!stopped && (signal?.aborted || stopFile && await exists(stopFile))) {
+      const reason = signal?.aborted ? 'controller disarmed' : 'emergency stop file';
+      guard.emergency(reason); await stop(reason);
+    }
     if (stopped) await cancelOwned();
     if ((!stopped || Date.now() - stoppedAt >= drainAfterStopMs) && await until({stopped, list})) break;
     await pause(POLL);
