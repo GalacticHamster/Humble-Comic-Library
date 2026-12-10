@@ -147,7 +147,12 @@ async function haltOperations(reason) {
 const OPS = {
   async status() { return {phase, stopped, operation, guard: summary(), accounting, hb: await hbState(), panel: await panel().catch(() => null), tabs: (await session.targets()).filter(t => t.type === 'page').map(t => { try { const u = new URL(t.url); return u.protocol === 'chrome-extension:' ? 'extension:' + u.pathname : u.host + (u.host === 'www.humblebundle.com' ? scrub(u.pathname) : ''); } catch { return '?'; } }), initiators: session.initiators}; },
   // Which background code runs: the 6B.1 build reports purchase date sources in its inventory.
-  async 'code-check'() { const r = await msg('inventory'); return { reachable: r.ok, reportsDateSource: r.ok ? Object.hasOwn(r.result.purchases[0] ?? {}, 'dateSource') : null }; },
+  async 'code-check'() {
+    const r = await msg('inventory'), sources = {};
+    if (r.ok) for (const p of r.result.purchases) sources[p.dateSource ?? 'none'] = (sources[p.dateSource ?? 'none'] ?? 0) + 1;
+    const page = await ext(`({ sizeMatching: String(LibraryDownloadBackup.match).includes('bySize'), sharedContent: String(LibraryDownloadBackup.resolve).includes('content-confirmed-shared') })`);
+    return { reachable: r.ok, reportsDateSource: r.ok ? Object.hasOwn(r.result.purchases[0] ?? {}, 'dateSource') : null, dateSources: sources, ...page };
+  },
   async manifest() { return ext(`(() => { const m = chrome.runtime.getManifest(); return { name: m.name, version: m.version, version_name: m.version_name, permissions: m.permissions, optional: m.optional_permissions ?? null, hosts: m.host_permissions ?? null, id: chrome.runtime.id }; })()`); },
   async storageKeys() { return ext(`chrome.storage.local.get(null).then(v => Object.fromEntries(Object.entries(v).map(([k, x]) => [k, Array.isArray(x) ? 'array:' + x.length : x === null ? 'null' : typeof x])))`); },
   async 'pause-all'() { await ext(`document.getElementById('dl-pause-all').click(), true`, {userGesture: true}); await pause(1500); return hbState(); },
@@ -237,11 +242,18 @@ const OPS = {
     return result;
   },
   // The Backup view, ready for the person to choose a folder: Quick level, a new location.
-  async 'backup-prepare'({label = 'Backup drive'}) {
+  // existing: select the saved location whose name starts with label instead of a new one.
+  // level: quick | uncertain | full | force.
+  async 'backup-prepare'({label = 'Backup drive', level: wanted = 'quick', existing = false}) {
+    if (!['quick', 'uncertain', 'full', 'force'].includes(wanted)) throw Error('Unknown level.');
     return ext(`(async () => { document.querySelector('[data-view="backup"]').click(); await new Promise(r => setTimeout(r, 1500));
-      const level = document.getElementById('dl-backup-level'); level.value = 'quick'; level.dispatchEvent(new Event('change', { bubbles: true }));
-      const loc = document.getElementById('dl-backup-location'); loc.value = '__new'; loc.dispatchEvent(new Event('change', { bubbles: true }));
-      document.getElementById('dl-backup-label').value = ${JSON.stringify(label)}; return { level: level.value, location: loc.value }; })()`);
+      const level = document.getElementById('dl-backup-level'); level.value = ${JSON.stringify(wanted)}; level.dispatchEvent(new Event('change', { bubbles: true }));
+      const loc = document.getElementById('dl-backup-location'), label = ${JSON.stringify(label)};
+      const option = ${existing === true} ? [...loc.options].find(o => o.textContent.startsWith(label)) : null;
+      if (${existing === true} && !option) return { error: 'no saved location of that name' };
+      loc.value = option ? option.value : '__new'; loc.dispatchEvent(new Event('change', { bubbles: true }));
+      if (!option) document.getElementById('dl-backup-label').value = label;
+      return { level: level.value, location: option ? 'existing' : 'new', again: !document.getElementById('dl-backup-again').hidden }; })()`);
   },
   // The review of a check, as counts (no file or folder names except recognized-folder date shapes).
   async 'backup-review'() { return ext(REVIEW); },
