@@ -23,8 +23,13 @@
     <p id="dl-permission-help">Allow downloads to start selected files and monitor, pause, resume or cancel Humble Library transfers. The browser permission covers downloads generally. This extension manages only its own transfers.</p>
     <div class="actions"><button id="dl-enable" type="button" hidden>Allow downloads</button><button id="dl-disable" class="secondary" type="button" hidden>Turn off downloads</button></div>
     <p id="dl-provider" role="status"></p>
+    <div id="dl-account-confirmation" hidden>
+      <p>Humble could not identify the account on this purchase page. If you’re signed in to the same Humble account as this saved library, confirm it once, then resume the check.</p>
+      <button id="dl-confirm-account" type="button">Confirm same Humble account</button>
+    </div>
     <p id="dl-migration" role="status"></p>
     <details class="settings-help"><summary>How downloads work</summary><p>Keep a signed-in Humble Library tab available so the manager can request short-lived download links. File transfers continue when this manager closes. Humble Library keeps no signed links in its own records. Your browser manages its native download history separately.</p>
+      <button id="dl-forget-account" class="secondary" type="button">Forget download account confirmation</button>
       <button id="dl-report" class="secondary" type="button">Save compatibility report</button><p id="dl-report-status" role="status"></p>
     </details>
   </section>

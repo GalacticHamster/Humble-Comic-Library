@@ -12,9 +12,9 @@ const file = (name, web, size = 1000, md5 = null) => ({id: 'f-' + web, name, url
 const item = (id, title, files, extra = {}) => ({id, title, type: 'download_drm_free', giftStatus: 'unassigned', revoked: null, temporaryAccess: null,
   downloads: [{id: 'dl-' + id, platform: extra.platform ?? 'ebook', ...(extra.key ? {key: extra.key} : {}), downloadStruct: files}], ...extra.fields});
 const key = (id, title) => ({id, title, type: 'steam', redemptionData: {keyFormatted: 'SYNTHETIC_KEY_SECRET'}});
-function detailPage({purchaseId = 'purchase-1', principal = 'principal-A', items, keys = [key('k1', 'Game')], chunks = ['static/chunks/app-shell.js', 'static/chunks/product-downloads.js'], parent = {}}) {
+function detailPage({purchaseId = 'purchase-1', principal = 'principal-A', authUser = {id: principal}, items, keys = [key('k1', 'Game')], chunks = ['static/chunks/app-shell.js', 'static/chunks/product-downloads.js'], parent = {}}) {
   const modules = [`1:I${JSON.stringify(['1', chunks, 'ProductKeysDownloads'])}`, `2:I${JSON.stringify(['2', [], 'AuthProvider'])}`];
-  const models = [['$', '$L2', null, {user: {id: principal}}], ['$', '$L1', null, {productEntitlementId: purchaseId, userLibraryItem: {id: 'detail', title: 'Synthetic Book Bundle', userId: 'hub-A', entitlements: {downloads: items, keys}, ...parent}}]];
+  const models = [['$', '$L2', null, {user: authUser}], ['$', '$L1', null, {productEntitlementId: purchaseId, userLibraryItem: {id: 'detail', title: 'Synthetic Book Bundle', userId: 'hub-A', entitlements: {downloads: items, keys}, ...parent}}]];
   return modules.join('\n') + '\n0:' + JSON.stringify(models) + '\n';
 }
 const chunk = id => `self.x=1;(0,r.createServerReference)("${'b2'.repeat(20)}",r.callServer,void 0,r.findSourceMapURL,"revealKey");` +
@@ -25,13 +25,27 @@ const response = (body, {status = 200, type = 'text/x-component', headers = {}} 
 
 const BOOK = [item('item-1', 'Synthetic Prose', [file('EPUB', 'synthetic prose.epub', 500, 'a'.repeat(32)), file('PDF', 'synthetic prose (print).pdf', 900)]),
   item('item-2', 'Synthetic Audio', [file('MP3', 'synthetic_audio_mp3.zip', 9000), file('Supplement', 'synthetic_audio_extras.zip', 50)], {platform: 'audio'})];
+test('download detail resolves a Flight user reference and requires confirmation only when both identifiers are unavailable', () => {
+  const scope = {purchaseId: 'purchase-1', ...SCOPE};
+  const parse = (options, confirmed = false) => H.parseDetail(E.flight(detailPage({items: BOOK, ...options})), {...scope, confirmed});
+  assert.equal(H.parseDetail(E.flight(detailPage({items: BOOK, authUser: '$3'}) + '3:{"id":"principal-A"}\n'), scope).items.length, 2);
+  assert.equal(parse({authUser: {}}).items.length, 2, 'matching purchase owner is independent evidence');
+  const unavailable = {authUser: {}, parent: {userId: null}};
+  assert.throws(() => parse(unavailable), {code: 'account-unavailable'});
+  assert.equal(parse(unavailable, true).items.length, 2);
+  assert.throws(() => parse({...unavailable, purchaseId: 'purchase-2'}, true), {code: 'incompatible'});
+  assert.throws(() => parse({...unavailable, parent: {userId: null, entitlements: null}}, true), {code: 'incompatible'});
+  assert.throws(() => parse({...unavailable, authUser: null}, true), {code: 'signin'});
+  assert.throws(() => parse({...unavailable, principal: 'principal-B', authUser: {id: 'principal-B'}}, true), {code: 'account'});
+  assert.throws(() => parse({authUser: {}, parent: {userId: 'hub-B'}}, true), {code: 'account'});
+});
 function provider(o = {}) {
   const requests = [], state = {action: o.action ?? ACTION, items: o.items ?? BOOK, principal: o.principal ?? 'principal-A'};
   const fetcher = async (path, init = {}) => {
     requests.push({path, method: init.method ?? 'GET', headers: copy(init.headers ?? {}), body: init.body, credentials: init.credentials});
     if (path.startsWith('/_next/static/chunks/')) return response(path.endsWith('product-downloads.js') || path.includes('/page-') ? chunk(state.action) : 'self.y=2;', {type: 'application/javascript'});
     if (path.startsWith('/home/library/') && init.method !== 'POST') {
-      const frames = detailPage({purchaseId: decodeURIComponent(path.split('/').at(-1)), principal: state.principal, items: state.items, ...(o.html ? {chunks: []} : {})});
+      const frames = detailPage({purchaseId: decodeURIComponent(path.split('/').at(-1)), principal: state.principal, items: state.items, ...o.accountDetail, ...(o.html ? {chunks: []} : {})});
       // o.html: an HTML page whose module references name no chunks; its <script src> list does.
       return o.html ? response(o.html.map(src => '<script src="' + src + '" async=""></script>').join('') + '<script>self.__next_f.push(' + JSON.stringify([1, frames]) + ')</script>', {type: 'text/html; charset=utf-8'}) : response(frames);
     }
@@ -49,6 +63,20 @@ function provider(o = {}) {
   return {requests, state, fetcher, source, sleeps, clock};
 }
 const refOf = (itemId, link) => ({purchaseId: 'purchase-1', itemId, link, downloadKey: null});
+test('confirmed downloads still require current exact file evidence and a successful provider signing response', async () => {
+  const accountDetail = {authUser: {}, parent: {userId: null}};
+  const ref = refOf('item-1', 'synthetic prose.epub');
+  const p = provider({accountDetail});
+  await assert.rejects(p.source.sign({ref, scope: SCOPE}), {code: 'account-unavailable'});
+  const scope = {...SCOPE, confirmed: true};
+  await assert.rejects(p.source.sign({ref: {...ref, link: 'other.epub'}, scope}), {code: 'file-missing'});
+  assert.equal(p.requests.filter(x => x.method === 'POST').length, 0);
+  assert.equal(new URL(await p.source.sign({ref, scope})).hostname, 'dl.humble.com');
+  assert.equal(p.requests.filter(x => x.method === 'POST').length, 1);
+  accountDetail.authUser = {id: 'principal-B'};
+  await assert.rejects(p.source.sign({ref, scope}), {code: 'account'});
+  assert.equal(p.requests.filter(x => x.method === 'POST').length, 1, 'confirmed scope is rechecked before signing');
+});
 
 // ------------------------------------------------------------ saved inventory
 function observation(nativeId, title, o = {}) {

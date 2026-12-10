@@ -59,6 +59,17 @@ export async function background({sources = {}, state = {}, campaigns = []} = {}
 }
 
 const IDS = ['purchase-1', 'purchase-2'];
+test('download account confirmation persists only for the matching saved binding and can be cleared', async () => {
+  const b = await background(), H = b.context.HumbleDownloads, area = b.context.chrome.storage.local;
+  await assert.rejects(b.request('confirm-provider-account', {expectedAccount: 'other', confirmed: true}), /account changed/u);
+  assert.equal((await H.providerScope(area, ACCOUNT, SCOPE)).confirmed, undefined);
+  await b.request('confirm-provider-account', {expectedAccount: ACCOUNT, confirmed: true});
+  assert.equal((await H.providerScope(area, ACCOUNT, SCOPE)).confirmed, true);
+  assert.equal((await H.providerScope(area, 'other', SCOPE)).confirmed, undefined);
+  assert.equal((await H.providerScope(area, ACCOUNT, {...SCOPE, userId: 'changed'})).confirmed, undefined);
+  await b.request('confirm-provider-account', {expectedAccount: ACCOUNT, confirmed: false});
+  assert.equal((await H.providerScope(area, ACCOUNT, SCOPE)).confirmed, undefined);
+});
 test('an incremental plan’s review stamp covers its options: a different selection is refused', async () => {
   const b = await background();
   const plan = await b.request('plan', {purchaseIds: IDS, policy: {}, incremental: {include: ['new']}, expectedAccount: ACCOUNT});

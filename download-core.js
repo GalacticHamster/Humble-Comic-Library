@@ -517,7 +517,7 @@
         else move(it, to, { ...patch, holds: it.holds + 1, signings: Math.max(0, it.signings - 1) });
         await t.put('queue', it); await t.put('control', { ...m, ...metaPatch });
       };
-      if (code === 'signin' || code === 'account') return hold('needs-signin', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
+      if (code === 'signin' || code === 'account' || code === 'account-unavailable') return hold('needs-signin', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
       if (code === 'provider-unavailable' || code === 'incompatible' || code === 'library-sync') return hold('queued', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
       if (code === 'rate-limited') { const wait = Math.max(config.cooldownMs, int(result.retryAfterMs) ?? 0); return hold('retry-wait', { error: code, nextAttemptAt: now() + wait }, { cooldownUntil: now() + wait }); }
       if (code === 'transient') return retryOrFail(t, it, code);

@@ -671,8 +671,13 @@ backup size divided by the measured throughput and the disk's read speed, whiche
   - the content-script bridge accepts only the extension itself and no tab sender.
 - Account isolation: account-scoped records use the account in their key or indexed lookup,
   so provider identifiers are never assumed unique across accounts. Plans and history show only the active
-  account. Signing re-checks account and scope, and a change holds the queue as `needs-signin`.
-  An account change holds the other account's sessions until they are released.
+  account. A download detail page can identify the account through its signed-in principal or its
+  purchase owner. When the page exposes neither, the manager can remember an explicit account
+  confirmation for the current saved account and its native Library binding. Confirmation does
+  not override a conflicting identity, signed-out response, or missing purchase entitlement.
+  Signing still requests the exact item and file from Humble and respects Humble's access decision.
+  The manager can clear the saved confirmation. An account change holds the other account's sessions
+  until they are released.
 - Attempts keep a one-way digest of the signed URL (`fnv64:…`) to recognize the transfer, never the
   URL. The compatibility report's link scan covers `storage.local`, `storage.session` and every
   download database store.

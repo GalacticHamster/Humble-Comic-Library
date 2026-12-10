@@ -65,7 +65,7 @@
     const inv = H.inventory(await state(), { dates: false }), purchase = inv.purchases.find(p => p.purchaseId === purchaseId);
     if (!inv.scope || inv.accountId !== accountId) return { ok: false, code: 'account' };
     if (!purchase) return { ok: false, code: 'not-in-library' };
-    const reply = await remote.send({ type: H.MESSAGE, op: 'metadata', purchaseId, scope: inv.scope });
+    const reply = await remote.send({ type: H.MESSAGE, op: 'metadata', purchaseId, scope: await H.providerScope(area, inv.accountId, inv.scope) });
     if (!reply?.ok) return { ok: false, code: reply?.code ?? 'transient', retryAfterMs: reply?.retryAfterMs };
     // The account may have changed while the page was read.
     const now = H.inventory(await state(), { dates: false });
@@ -292,6 +292,14 @@
 
   // ---------------------------------------------------------------- requests from this extension's pages
   const handlers = {
+    async 'confirm-provider-account'(_, {expectedAccount, confirmed}) {
+      const inv = H.inventory(await state(), {dates: false});
+      if (!inv.scope || inv.accountId !== expectedAccount || typeof confirmed !== 'boolean') throw Error('The saved account changed. Review your account again.');
+      const key = H.confirmationKey(inv.accountId);
+      if (confirmed) await area.set({[key]: inv.scope});
+      else await area.remove(key);
+      return {confirmed};
+    },
     async state({ engine, discovery }, { page, queueStates, summaryOnly } = {}) {
       const size = Number.isInteger(page) ? 40 : 1000;
       const s = await engine.status({ states: Array.isArray(queueStates) ? queueStates.filter(v => D.STATES.includes(v)) : D.STATES, limit: summaryOnly ? 0 : size, offset: Number.isInteger(page) ? Math.max(0, Math.min(page, 2500)) * size : 0 });

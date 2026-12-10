@@ -564,14 +564,26 @@
     if (!frames) throw Error('Missing Library bootstrap.');
     return flight(frames);
   }
-  function principal(frame) {
+  function principalEvidence(frame) {
     const auth = frame.components.filter(c => c.name === 'AuthProvider');
-    if (!auth.length) throw Object.assign(Error('Could not verify the signed-in Library account.'), { fatalScope: true });
-    let ids;
-    try { ids = new Set(auth.map(c => id(frame.resolve(c.props?.user?.id)))); }
-    catch { throw Object.assign(Error('Could not verify the signed-in Library account.'), { fatalScope: true }); }
-    if (ids.size !== 1) throw Object.assign(Error('Conflicting Library accounts.'), { fatalScope: true });
-    return [...ids][0];
+    const ids = new Set();
+    let signedOut = false, unavailable = !auth.length;
+    for (const component of auth) {
+      try {
+        const user = frame.resolve(frame.resolve(component.props)?.user);
+        if (user === null) signedOut = true;
+        else ids.add(id(frame.resolve(user?.id)));
+      } catch { unavailable = true; }
+    }
+    if (ids.size > 1 || signedOut && ids.size) return { state: 'conflict' };
+    if (signedOut) return { state: 'signed-out' };
+    if (ids.size) return { state: 'known', value: [...ids][0], unavailable };
+    return { state: 'unavailable' };
+  }
+  function principal(frame) {
+    const evidence = principalEvidence(frame);
+    if (evidence.state === 'known' && !evidence.unavailable) return evidence.value;
+    throw Object.assign(Error(evidence.state === 'conflict' ? 'Conflicting Library accounts.' : 'Could not verify the signed-in Library account.'), { fatalScope: true });
   }
   function retryAfter(r) {
     const v = r.headers?.get?.('retry-after');
@@ -1221,5 +1233,5 @@
   }
   global.HumbleLibraryEntitlements = Object.freeze({ ENABLED, MAX_RECORDS, MAX_PAGES, MAX_REFRESH_PAGES, PAGE_SIZES, BATCH_ROWS, SYNC_DEFAULTS, collection, observation, refreshObservation, identity, scopeKey, admission, scan, checkpoint, syncBegin, advance, settle, syncSettings,
     matchingItems, companionRecords, sharedRecord, resolvedMedia, nativeMediaKey, historicalKinds, syncReport, providerMedia, purchaseViews, syncView, projectForGL, flight, collect, createSync, installPanel,
-    orderHistory, orderDates, readOrderHistory, ORDER_PAGES_PER_SYNC, read, principal });
+    orderHistory, orderDates, readOrderHistory, ORDER_PAGES_PER_SYNC, read, principal, principalEvidence });
 })(globalThis);

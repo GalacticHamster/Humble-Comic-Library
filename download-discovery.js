@@ -16,7 +16,7 @@
   'use strict';
   const DEFAULTS = Object.freeze({ batch: 25, spacingMs: 1500, maxAttempts: 3, backoffMs: Object.freeze([60000, 300000, 1800000]), staleMs: 30 * 24 * 3600000 });
   // Conditions that concern the provider as a whole: discovery pauses instead of failing purchases.
-  const PROVIDER_WIDE = new Set(['provider-unavailable', 'signin', 'account', 'incompatible', 'rate-limited', 'library-sync']);
+  const PROVIDER_WIDE = new Set(['provider-unavailable', 'signin', 'account', 'account-unavailable', 'incompatible', 'rate-limited', 'library-sync']);
   const MODES = ['new', 'stale', 'retry', 'all', 'selected'];
   // Item outcomes that a later read would not change: the provider lists no file for the item (keys or
   // external delivery only), or the item is not accessible (gifted, revoked, temporary). A purchase whose

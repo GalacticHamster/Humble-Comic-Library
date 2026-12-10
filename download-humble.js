@@ -132,15 +132,22 @@
   // Reads one account-checked purchase detail page into per-item download facts. A malformed item is
   // reported as unresolved without affecting its siblings. Key entitlements are counted only: their
   // contents (including redemption keys) are never read.
-  function parseDetail(f, { purchaseId, principalId, userId }) {
-    if (E().principal(f) !== principalId) throw fail('account', 'The signed-in Humble account is not the saved account.');
+  function parseDetail(f, { purchaseId, principalId, userId, confirmed = false }) {
+    const principal = E().principalEvidence(f);
+    if (principal.state === 'signed-out') throw fail('signin', 'Sign in to Humble again.');
+    if (principal.state === 'conflict' || principal.state === 'known' && principal.value !== principalId)
+      throw fail('account', 'The signed-in Humble account is not the saved account.');
     const cs = f.components.filter(c => c.name === 'ProductKeysDownloads'), t = f.resolve;
     if (cs.length !== 1 || t(cs[0].props?.productEntitlementId) !== purchaseId) throw fail('incompatible', 'Unrecognized Library purchase page.');
     const parent = t(cs[0].props.userLibraryItem);
     if (!object(parent)) throw fail('incompatible', 'Unrecognized Library purchase page.');
-    const owner = t(parent.userId);
-    if (owner !== undefined && owner !== null && owner !== userId) throw fail('account', 'The purchase belongs to a different Humble account.');
+    const owner = t(parent.userId), ownerKnown = typeof owner === 'string' && owner.length > 0 && !owner.startsWith('$');
+    if (ownerKnown && owner !== userId) throw fail('account', 'The purchase belongs to a different Humble account.');
     const entitlements = t(parent.entitlements), downloads = t(entitlements?.downloads), keys = t(entitlements?.keys);
+    if (principal.state !== 'known' && !ownerKnown) {
+      if (!object(entitlements) || !Array.isArray(downloads) && !Array.isArray(keys)) throw fail('incompatible', 'Unrecognized purchase entitlements.');
+      if (!confirmed) throw fail('account-unavailable', 'Confirm that the signed-in Humble account matches the saved library.');
+    }
     if (downloads !== undefined && downloads !== null && !Array.isArray(downloads)) throw fail('incompatible', 'Unrecognized download list.');
     const items = [], seen = new Map();
     for (const raw of (downloads ?? []).slice(0, 5000)) {
@@ -241,12 +248,15 @@
     tally(into.features, 'segments-' + Math.min(w.split('/').length, 5));
     tally(into.extensions, (/\.([A-Za-z0-9]{1,8})$/u.exec(w.split(/[?#]/u)[0].split('/').at(-1) ?? '')?.[1] ?? '(none)').toLowerCase());
   }
-  function detailShape(f, purchaseId) {
+  function detailShape(f, purchaseId, scope = null) {
     const t = f.resolve, s = { components: 0 }, itemFields = new Set(), groupFields = new Set(), structFields = new Set(), urlFields = new Set();
     const types = new Map(), access = new Map(), platforms = new Map(), downloadKeys = new Map(), labels = new Map(), sizes = new Map(), checksums = new Map();
     const links = { kinds: new Map(), features: new Map(), extensions: new Map() };
     try {
-      s.principalPresent = typeof E().principal(f) === 'string';
+      const identity = E().principalEvidence(f);
+      s.principalPresent = identity.state === 'known';
+      s.principalState = identity.state;
+      if (scope && s.principalPresent) s.principalMatches = identity.value === scope.principalId;
       const cs = f.components.filter(c => c.name === 'ProductKeysDownloads'); s.components = cs.length;
       if (cs.length !== 1) return s;
       // Where the signing action would be found: the component's module reference and its chunk list,
@@ -259,6 +269,7 @@
       const props = cs[0].props; s.propsFields = sorted(fieldsOf(props));
       s.purchaseIdMatches = t(props?.productEntitlementId) === purchaseId;
       const parent = t(props?.userLibraryItem); s.parentFields = sorted(fieldsOf(parent)); s.parentUserIdKind = kindOf(t(parent?.userId));
+      if (scope && s.parentUserIdKind === 'string') s.parentUserMatches = t(parent.userId) === scope.userId;
       const ent = t(parent?.entitlements); s.entitlementFields = sorted(fieldsOf(ent));
       const list = t(ent?.downloads), keys = t(ent?.keys); s.downloadsKind = kindOf(list); s.keyEntitlements = Array.isArray(keys) ? keys.length : kindOf(keys);
       s.items = Array.isArray(list) ? list.length : 0;
@@ -401,17 +412,17 @@
     const paced = (path, init) => { const run = gate.then(async () => { const d = last + spacingMs - now(); if (d > 0) await sleep(d); last = now(); return fetcher(path, init); }); gate = run.catch(() => {}); return run; };
     async function detail(purchaseId, scope, maxAgeMs) {
       const cached = details.get(purchaseId);
-      if (cached && now() - cached.at <= maxAgeMs && sameScope(cached.scope, scope)) return cached;
+      if (cached && now() - cached.at <= maxAgeMs && sameScope(cached.scope, scope) && cached.scope.confirmed === Boolean(scope.confirmed)) return cached;
       let f;
       try { f = await E().read(paced, '/home/library/' + encodeURIComponent(purchaseId)); }
       catch (error) { remember(trace.details, { outcome: errorCode(error), status: Number.isInteger(error?.status) ? error.status : null }); throw error; }
-      const shape = detailShape(f, purchaseId);
+      const shape = detailShape(f, purchaseId, scope);
       let parsed;
       try { parsed = parseDetail(f, { purchaseId, ...scope }); }
       catch (error) { remember(trace.details, { outcome: errorCode(error), shape }); throw error; }
       const statuses = new Map(); for (const i of parsed.items) tally(statuses, i.status);
       remember(trace.details, { outcome: 'parsed', itemStatuses: counts(statuses), problems: counts(parsed.items.flatMap(i => i.problems).reduce((m, x) => tally(m, x) && m, new Map())), shape });
-      const value = { f, parsed, at: now(), scope: { principalId: scope.principalId, userId: scope.userId } };
+      const value = { f, parsed, at: now(), scope: { principalId: scope.principalId, userId: scope.userId, confirmed: Boolean(scope.confirmed) } };
       details.delete(purchaseId); details.set(purchaseId, value);
       if (details.size > 30) details.delete(details.keys().next().value);
       return value;
@@ -466,7 +477,7 @@
       // starting point: a stale one is replaced by discovery, exactly as a changed page build is.
       async sign({ ref, scope, hint = null }) {
         if (action === null && typeof hint === 'string' && ACTION_ID.test(hint)) { action = hint; actionFrom = 'remembered'; }
-        let d = await detail(ref.purchaseId, scope, 120000);
+        let d = await detail(ref.purchaseId, scope, scope.confirmed ? -1 : 120000);
         for (let round = 0; round < 2; round++) {
           const item = d.parsed.items.filter(i => i.itemId === ref.itemId);
           if (item.length !== 1 || item[0].status !== 'downloadable') throw fail('not-entitled', 'Humble no longer lists this item as a download.');
@@ -525,7 +536,7 @@
         // Only this extension's background may ask; pages and other extensions cannot.
         if (sender?.id !== runtime.id || sender.tab) return false;
         if (message.op === 'diagnostics') { respond({ ok: true, report: source.report() }); return false; }
-        const scope = object(message.scope) ? { principalId: message.scope.principalId, userId: message.scope.userId } : null;
+        const scope = object(message.scope) ? { principalId: message.scope.principalId, userId: message.scope.userId, confirmed: message.scope.confirmed === true } : null;
         if (!scope || typeof scope.principalId !== 'string' || typeof scope.userId !== 'string') { respond({ ok: false, code: 'invalid' }); return false; }
         const work = message.op === 'metadata' && key(message.purchaseId) ? source.metadata({ purchaseId: message.purchaseId, scope }).then(detail => ({ ok: true, detail }))
           : message.op === 'sign' && object(message.ref) && key(message.ref.purchaseId) && key(message.ref.itemId) && relativeLink(message.ref.link) ? source.sign({ ref: message.ref, scope, hint: typeof message.hint === 'string' ? message.hint : null }).then(url => ({ ok: true, url, action: source.action }))
@@ -558,7 +569,10 @@
           try {
             const reply = await Promise.race([tabs.sendMessage(tabId, message, { frameId: 0 }), new Promise((_, reject) => { timer = setTimeout(() => reject(Error('timeout')), timeoutMs); })]);
             if (object(reply)) {
-              if (reply.ok === false && (reply.code === 'account' || reply.code === 'signin')) { refused ??= reply; continue; }
+              if (reply.ok === false && ['account', 'signin', 'account-unavailable'].includes(reply.code)) {
+                if (!refused || refused.code === 'account-unavailable' && reply.code !== 'account-unavailable') refused = reply;
+                continue;
+              }
               return reply;
             }
           } catch (error) { if (String(error?.message) === 'timeout') return { ok: false, code: 'transient' }; }
@@ -570,6 +584,11 @@
     };
   }
   const STATE_KEYS = { libraryEntitlements: { version: 1, scopes: [] }, humbleAccountId: null, libraryItems: [], historicalLibraryItems: [], purchaseSummaries: [], mediaTypeOverrides: {} };
+  const confirmationKey = accountId => 'hclDownloadAccountConfirmation:' + accountId;
+  async function providerScope(area, accountId, scope) {
+    const k = confirmationKey(accountId), saved = (await area.get({ [k]: null }))[k];
+    return sameScope(scope, saved) ? { ...scope, confirmed: true } : scope;
+  }
   // The engine's provider: re-checks that the item still belongs to the active saved account's
   // Library before a Humble tab is asked to sign it.
   // actions: { get(), set(id) } remembers the last signing action identifier a tab reported, so a
@@ -584,7 +603,7 @@
         const p = inv.purchases.find(x => x.purchaseId === ref.purchaseId), i = p?.items.find(x => x.itemId === ref.itemId);
         if (!i?.admitted) return { ok: false, code: 'not-entitled' };
         const hint = await actions?.get().catch(() => null) ?? null;
-        const reply = await remote.send({ type: MESSAGE, op: 'sign', scope: inv.scope, hint, ref: { purchaseId: ref.purchaseId, itemId: ref.itemId, link: ref.link, downloadKey: ref.downloadKey } });
+        const reply = await remote.send({ type: MESSAGE, op: 'sign', scope: await providerScope(area, inv.accountId, inv.scope), hint, ref: { purchaseId: ref.purchaseId, itemId: ref.itemId, link: ref.link, downloadKey: ref.downloadKey } });
         if (reply?.ok && typeof reply.action === 'string' && ACTION_ID.test(reply.action) && reply.action !== hint) await actions?.set(reply.action).catch(() => {});
         return reply?.ok ? { ok: true, url: reply.url } : reply;
       }
@@ -592,5 +611,5 @@
   }
 
   global.HumbleDownloads = Object.freeze({ PROVIDER, ROOT, VERIFIED_DATE, purchaseDates, MESSAGE, READY, STATE_KEYS, allowUrl, inventory, parseDetail, admit, formatOf, supplemental, encodeLink, relativeLink,
-    actionIn, chunkPaths, htmlChunkPaths, signedLink, detailShape, signShape, createSource, installBridge, createRemote, backgroundProvider, errorCode, sameScope });
+    actionIn, chunkPaths, htmlChunkPaths, signedLink, detailShape, signShape, createSource, installBridge, createRemote, backgroundProvider, errorCode, sameScope, providerScope, confirmationKey });
 })(globalThis);

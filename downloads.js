@@ -64,6 +64,7 @@
   const reason = {
     'provider-unavailable': 'Open a signed-in Humble Library tab to continue.', 'library-sync': 'Waiting for the Humble Library sync to finish.',
     signin: 'Sign in to Humble, then resume the downloads.', account: 'Sign in to the Humble account associated with this saved library.',
+    'account-unavailable': 'Confirm the signed-in Humble account, then resume.',
     incompatible: 'This version could not read Humble’s file information.', 'rate-limited': 'Humble asked for fewer requests. Work will continue after a pause.',
     'paused-by-request': 'Paused by you.', 'disk-full': 'The browser reported insufficient space. Free some space before resuming.',
     FILE_NO_SPACE: 'The browser reported insufficient space.', 'not-entitled': 'This file is no longer listed for the saved account.',
@@ -552,6 +553,7 @@
       text('dl-provider', status.syncBusy ? reason['library-sync'] : status.providerTabs ? '' : reason['provider-unavailable']);
       text('dl-migration', status.migration?.state === 'done' ? '' : 'Updating saved download records. Existing records are kept until the update is verified.');
       const d = status.discovery, counts = d?.counts, signature = JSON.stringify([status.activeAccount, counts, d?.finishedAt]);
+      $('dl-account-confirmation').hidden = !status.activeAccount || ![status.blocked?.reason, d?.paused?.reason].includes('account-unavailable');
       if (!inventory || status.activeAccount !== account() ||
           (inventoryDigest !== signature && (!counts?.pending || Date.now() - lastInventoryRead > 15000))) {
         inventoryDigest = signature;
@@ -625,6 +627,14 @@
     await refresh(true);
   });
   click('dl-open-humble', () => chrome.tabs.create({ url: 'https://www.humblebundle.com/home/library' }));
+  click('dl-confirm-account', async () => {
+    await request('confirm-provider-account', {expectedAccount: account(), confirmed: true});
+    text('dl-message', 'Account confirmation saved. Resume the file check, or retry the waiting download.');
+  });
+  click('dl-forget-account', async () => {
+    await request('confirm-provider-account', {expectedAccount: account(), confirmed: false});
+    text('dl-message', 'Account confirmation cleared for this saved library.');
+  });
   click('dl-select-page', () => selectRows(filtered().slice(libraryPage * 12, (libraryPage + 1) * 12)));
   click('dl-select-filtered', () => selectRows(filtered()));
   click('dl-select-all', () => selectRows((inventory?.purchases ?? []).map(p => ({ p, items: p.items }))));
