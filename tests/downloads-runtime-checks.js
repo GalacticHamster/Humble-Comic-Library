@@ -14,15 +14,18 @@ async function installedDownloadChecks(phase, config) {
     'purchase-1': { title: 'Humble Book Bundle: Synthetic Shelf', items: [['item-1', 'Synthetic Prose', [['EPUB', 'prose.epub', 1000], ['PDF', 'prose.pdf', 2000]]], ['item-2', 'Synthetic Comic', [['CBZ', 'comic vol 1.cbz', 3000], ['CBZ', 'comic vol 2.cbz', 3000]]]] },
     'purchase-2': { title: 'Humble Book Bundle: Synthetic Network', items: [['item-3', 'Slow Title', [['EPUB', 'slow.epub', config.slowSize]]], ['item-4', 'Expiring Title', [['EPUB', 'expiring.epub', 1000]]], ['item-5', 'Cancelled Title', [['EPUB', 'cancel.epub', config.slowSize]]], ['item-6', 'Restart Title', [['EPUB', 'restart.epub', config.slowSize]]]] }
   };
-  const signs = {};
+  const signs = {}, metadataReads = [];
   let mode = 'ok';
   if (globalThis.hclTestDownloadListener) chrome.runtime.onMessage.removeListener(globalThis.hclTestDownloadListener);
   globalThis.hclTestDownloadListener = (m, sender, respond) => {
     if (m?.type !== 'HCL_DL_TEST_PROVIDER' || sender.id !== chrome.runtime.id) return false;
     const q = m.message;
     if (mode === 'unavailable') { respond({ ok: false, code: 'provider-unavailable' }); return false; }
-    if (q.op === 'metadata') respond({ ok: true, detail: { purchaseId: q.purchaseId, purchaseTitle: PURCHASES[q.purchaseId].title, otherEntitlements: 0,
-      items: PURCHASES[q.purchaseId].items.map(([itemId, title, files]) => ({ itemId, title, status: 'downloadable', problems: [], files: files.map(([label, link, size]) => ({ platform: 'ebook', downloadKey: null, label, link, size, md5: config.md5?.[link] ?? null, sha1: null })) })) } });
+    if (q.op === 'metadata') {
+      metadataReads.push(q.purchaseId);
+      respond({ ok: true, detail: { purchaseId: q.purchaseId, purchaseTitle: PURCHASES[q.purchaseId].title, otherEntitlements: 0,
+        items: PURCHASES[q.purchaseId].items.map(([itemId, title, files]) => ({ itemId, title, status: 'downloadable', problems: [], files: files.map(([label, link, size]) => ({ platform: 'ebook', downloadKey: null, label, link, size, md5: config.md5?.[link] ?? null, sha1: null })) })) } });
+    }
     else if (q.op === 'sign') {
       const n = signs[q.ref.link] = (signs[q.ref.link] ?? 0) + 1;
       // The first link for expiring.epub has already expired (HTTP 403).
@@ -68,7 +71,7 @@ async function installedDownloadChecks(phase, config) {
       /in 1 purchase/.test(document.getElementById('dl-selection').textContent), 12000);
     return {checks: ['Download Manager applied the source selection in the new tab']};
   }
-  if (phase.startsWith('manager-') || phase === 'workflow-ui') {
+  if (phase.startsWith('manager-') || ['workflow-ui', 'workflow-backup', 'workflow-library-preview'].includes(phase)) {
     const el = id => document.getElementById(id), label = id => el(id).textContent;
     const button = text => [...document.querySelectorAll('button')].find(b => b.textContent === text && b.getClientRects().length);
     const control = key => [...document.querySelectorAll('[data-control]')].find(n => n.dataset.control === key);
@@ -78,12 +81,20 @@ async function installedDownloadChecks(phase, config) {
       if (!summary.parentNode.open) summary.click();
     };
     const nav = name => document.querySelector('[data-view="' + name + '"]').click();
+    const prioritize = format => {
+      for (const row of el('dl-format-book').children) {
+        if (row.querySelector('strong').textContent === format) {
+          row.querySelector('button').click();
+          break;
+        }
+      }
+    };
     if (phase === 'workflow-ui') {
       await seed();
-      for (const purchaseId of Object.keys(PURCHASES)) check((await request('metadata', {purchaseId})).ok, 'saved purchase files are available');
       check((await request('backup-locations')).every(location => location.kind === 'browser-downloads' && !location.lastCheck),
         'no configured backup location or prior folder check');
       await until('synthetic inventory', () => /2 matching purchases/.test(label('dl-inventory-status')), 12000);
+      check(el('dl-start').disabled && /Select a title or purchase/.test(label('dl-start-status')), 'disabled Start is explained beside the action');
       const checkedFiles = () => [...el('dl-plan-list').querySelectorAll('input:checked')]
         .map(box => box.closest('.dl-row').querySelector('.dl-path').textContent.split('/').at(-1)).sort();
       const review = async expected => {
@@ -92,11 +103,15 @@ async function installedDownloadChecks(phase, config) {
           label('dl-plan-summary').includes(expected.length + ' file'), 12000).catch(error => {
           throw Error(error.message + ': expected ' + expected + ', checked ' + checkedFiles() + '. ' + label('dl-plan-summary') + ' ' + label('dl-selection'));
         });
-        check(el('dl-start').disabled === !expected.length, 'start is enabled exactly when the reviewed plan has selected files');
+        await until('start readiness', () => el('dl-start').disabled === !expected.length, 12000);
+      };
+      const clickStart = () => {
+        if (config.firefox) document.documentElement.dataset.hclChecks = 'click-start';
+        else el('dl-start').click();
       };
       const start = async (files, count) => {
         await review(files);
-        el('dl-start').click();
+        clickStart();
         await until('completed native transfers', async () => (await request('state')).counts.completed === count, 20000);
         nav('library');
       };
@@ -104,29 +119,40 @@ async function installedDownloadChecks(phase, config) {
         el('dl-clear-selection').click();
         await until('empty selection', () => /^0 titles/.test(label('dl-selection')), 12000);
       };
+      const purchase = await until('purchase checkbox without opening card', () => control('purchase/purchase-1'), 12000);
+      purchase.click();
+      await review(['prose.epub', 'comic vol 1.cbz', 'comic vol 2.cbz']);
+      check(metadataReads.join() === 'purchase-1' && !Object.keys(signs).length, 'preparation reads just the selected purchase, then stops before signing');
+      if (config.firefox) check(!await chrome.permissions.contains({permissions: ['downloads']}), 'preparation does not prompt for downloads');
+      nav('library');
       await open('p/purchase-1');
       await open('purchase-1/item-1');
+      const preferred = await until('preferred EPUB checkbox', () => [...el('dl-purchases').querySelectorAll('label')]
+        .find(x => x.textContent.includes('prose.epub'))?.querySelector('input'), 12000);
+      check(preferred.checked, 'the preferred file is shown checked for the selected title');
+      await clear();
       const pdf = await until('individual PDF checkbox', () => [...el('dl-purchases').querySelectorAll('label')]
         .find(x => x.textContent.includes('prose.pdf'))?.querySelector('input'), 12000);
       pdf.click();
       await start(['prose.pdf'], 1);
+      if (config.firefox) check(await chrome.permissions.contains({permissions: ['downloads']}), 'Start requests and receives the native permission');
       await review([]);
       el('dl-redownload').click();
       await review(['prose.pdf']);
       el('dl-redownload').click();
       await clear();
       (await until('title checkbox', () => control('title/purchase-1/item-1'), 12000)).click();
-      const prefer = async (formats, first) => {
+      const prefer = async (format, first) => {
         nav('preferences');
-        input('dl-format-book', formats);
+        prioritize(format);
         el('dl-org-save').click();
         await until('saved preference', async () => (await request('policy')).formats.preferences.book[0] === first, 12000);
         nav('library');
       };
-      await prefer('PDF, EPUB', 'pdf');
+      await prefer('PDF', 'pdf');
       await review([]);
       check(/1 completed file skipped/.test(label('dl-plan-summary')), 'completed preferred PDF is skipped without automatically picking another format');
-      await prefer('EPUB, PDF', 'epub');
+      await prefer('EPUB', 'epub');
       await start(['prose.epub'], 2);
       await clear();
       control('purchase/purchase-1').click();
@@ -161,7 +187,7 @@ async function installedDownloadChecks(phase, config) {
       el('dl-select-filtered').click();
       await until('mismatched title selected', () => /^1 title/.test(label('dl-selection')), 12000);
       await review(['mismatch.epub']);
-      el('dl-start').click();
+      clickStart();
       await until('mismatched size needs review', async () => (await request('state')).counts.review === 1, 20000);
       el('dl-queue-filter').value = 'problems';
       el('dl-queue-filter').dispatchEvent(new Event('change', {bubbles: true}));
@@ -169,10 +195,56 @@ async function installedDownloadChecks(phase, config) {
       const history = await request('history-page', {expectedAccount: ACCOUNT, search: 'mismatch.epub'});
       check(history.entries.length === 0, 'an unverified file is not recorded as completed');
       check(signs['mismatch.epub'] === 1 && (await chrome.downloads.search({})).length === 5, 'a size mismatch does not retry');
-      return {checks: ['individual override, preferred title and ordinary purchase download through review and Start',
+      return {checks: ['closed purchase selection, scoped automatic file discovery, checked preferred format and no transfers during preparation',
+        'individual override, reordered format priorities, preferred title and ordinary purchase download through review and Start',
+        ...(config.firefox ? ['optional native download permission requested from the first Start action'] : []),
         'completed files excluded, intentional new copy available, no backup location needed',
         'multiple titles, multiple purchases, filtered and whole-library plans start no transfers',
         'a mismatched saved size requires review and records neither completion nor an automatic retry']};
+    }
+    if (phase === 'workflow-library-preview') {
+      nav('library');
+      input('dl-search', '');
+      el('dl-clear-selection').click();
+      await open('p/purchase-1');
+      (await until('visible title checkbox', () => control('title/purchase-1/item-1'), 10000)).click();
+      await open('purchase-1/item-1');
+      await until('selected preferred file', () => [...el('dl-purchases').querySelectorAll('label')]
+        .some(row => /prose.epub/.test(row.textContent) && row.firstElementChild.checked), 10000);
+      control('open/p/purchase-1').scrollIntoView({block: 'center'});
+      return {checks: ['selected-title preview shows which preferred file will be reviewed']};
+    }
+    if (phase === 'workflow-backup') {
+      nav('backup');
+      const visible = id => Boolean(el(id).getClientRects().length);
+      check(!visible('dl-backup-check') && !visible('dl-backup-update-plan'), 'backup initially shows workflow choices');
+      button('Create a new backup').click();
+      await until('create backup options', () => visible('dl-backup-create'), 10000);
+      check(!visible('dl-backup-check') && Boolean(button('Prepare a library download plan')), 'create has its own plan action');
+      button('Update an existing backup').click();
+      await until('update backup options', () => button('Update an existing backup').getAttribute('aria-pressed') === 'true', 10000);
+      check(visible('dl-backup-check') && el('dl-backup-level').value === 'quick' && !visible('dl-backup-update-plan'), 'update starts with Quick folder checking');
+      check([...el('dl-backup-level').options].some(option => option.value === 'full'), 'checksum verification is available');
+      button('Verify an existing backup').click();
+      await until('verify backup options', () => button('Verify an existing backup').getAttribute('aria-pressed') === 'true', 10000);
+      check(visible('dl-backup-check') && !visible('dl-backup-update-plan'), 'verification starts with a check and leaves download actions hidden');
+      button('Update an existing backup').click();
+      await until('update is selected', () => button('Update an existing backup').getAttribute('aria-pressed') === 'true', 10000);
+      const plan = await request('plan', {purchaseIds: ['purchase-1'], expectedAccount: ACCOUNT});
+      const file = plan.entries.find(entry => entry.fileName === 'prose.epub');
+      const path = file.target;
+      await HumbleBackupView.runWith({kind: 'input', root: path.split('/')[0], entries: [{path, size: file.expectedSize, lastModified: 1700000000000}], complete: true, errors: 0,
+        file: async () => { throw Error('Quick unexpectedly opened a file'); }}, 'browser-downloads');
+      const review = await until('quick folder review', () => HumbleBackupView.review, 15000);
+      check(review.rows.some(row => row.fileName === file.fileName && row.state === 'located') && review.rows.every(row => row.state !== 'missing'), 'Quick finds a named, size-matched file without assuming coverage');
+      check(!visible('dl-backup-update-plan'), 'the update plan stays hidden before saving review');
+      el('dl-backup-apply').click();
+      await until('saved update summary', () => visible('dl-backup-update-plan') && /1\s+Located/.test(label('dl-backup-totals')), 15000);
+      el('dl-backup-plan').click();
+      await until('backup download plan ready for review', () => /Incremental plan:/.test(label('dl-plan-summary')), 15000);
+      nav('backup');
+      return {checks: ['Create, Update and Verify have distinct entry points with Quick default and Full available',
+        'Quick folder check, safe unknown coverage, saved summary and reviewed incremental plan without signing or transfers']};
     }
     if (phase === 'manager-library') {
       await seed();
@@ -210,7 +282,7 @@ async function installedDownloadChecks(phase, config) {
     }
     if (phase === 'manager-preferences') {
       nav('preferences');
-      input('dl-format-book', 'PDF, EPUB');
+      prioritize('PDF');
       input('dl-org-preset', 'reference-compatible');
       await until('selected path preview', () => /SyntheticShelf/.test(label('dl-org-list')), 10000);
       check(/Paths for selected purchases/.test(label('dl-org-status')), 'preview uses saved checked details');
@@ -282,8 +354,11 @@ async function installedDownloadChecks(phase, config) {
       checks.push('manager history shows native filename discrepancies and filters to renamed copies');
     }
     if (phase === 'manager-scale') {
+      el('dl-clear-selection').click();
+      input('dl-search', '');
       await until('reopened Download Manager', () => /2 matching purchases/.test(label('dl-inventory-status')), 15000);
-      check((await request('state')).counts.completed === 3 && el('dl-format-book').value.startsWith('PDF'), 'reopening preserves history and preferences');
+      const totals = (await request('state')).counts;
+      check(totals.completed === (config.workflows ? 4 : 3) && el('dl-format-book').firstElementChild.textContent.startsWith(config.workflows ? 'EPUB' : 'PDF'), 'saved history and preferences are visible');
       const { libraryEntitlements } = await chrome.storage.local.get('libraryEntitlements');
       const rows = Array.from({ length: 8250 }, (_, i) => obs('scale-item-' + i, 'Synthetic Title ' + i, 'scale-group-' + Math.floor(i / 40), 'Synthetic Purchase ' + Math.floor(i / 40), ['epub']));
       libraryEntitlements.scopes[0].observations.push(...rows);
@@ -304,7 +379,8 @@ async function installedDownloadChecks(phase, config) {
       el('dl-select-all').click();
       await Promise.resolve();
       const selectedIn = performance.now() - selectedAt;
-      check(/8,256 titles/.test(label('dl-selection')), 'entire library selection spans all pages');
+      const titleCount = 8250 + libraryEntitlements.scopes[0].observations.length - rows.length;
+      check(label('dl-selection').startsWith(titleCount.toLocaleString() + ' titles'), 'entire library selection spans all pages');
       const db = await LibraryDownloadStore.indexedDB(indexedDB, 'hcl-downloads-humble');
       const observedAt = new Date().toISOString();
       await db.tx(['files', 'purchases'], 'readwrite', async t => {
@@ -324,13 +400,22 @@ async function installedDownloadChecks(phase, config) {
         }
       });
       await db.close();
+      await chrome.storage.local.set({humbleProfileLabel: 'Large synthetic library'});
+      await until('refreshed inventory', () => /Large synthetic library/.test(label('dl-account')), 30000);
       const plannedAt = performance.now();
       el('dl-plan').click();
       await until('large reviewed plan', () => /8,25[0-6] files/.test(label('dl-plan-summary')), 75000);
       const plannedIn = performance.now() - plannedAt;
-      check(el('dl-plan-list').children.length === 32, 'large plan keeps a bounded DOM');
+      const planList = el('dl-plan-list'), mounted = planList.children.length;
+      check(mounted >= 207 && mounted <= 209 && !planList.querySelector('input'), 'large plans mount one collapsed summary per purchase');
+      const firstGroup = [...planList.querySelectorAll('summary')].find(s => s.textContent.includes('Synthetic Purchase'));
+      check(firstGroup?.textContent.includes('160 KB') && /40 files/.test(firstGroup.textContent), 'large summary shows file count, estimated size and destination');
+      firstGroup.click();
+      await until('expanded group details', () => firstGroup.parentElement.querySelectorAll('input').length === 40, 12000);
+      check(planList.querySelectorAll('input').length === 40, 'only the expanded group mounts file details');
+      firstGroup.scrollIntoView({block: 'center'});
       samples.sort((a, b) => a - b);
-      checks.push(`8,256 titles, 209 purchases, 16,500 synthetic file records, 12 mounted purchase rows and 32 plan rows. Storage-to-render ${load.toFixed(0)} ms, search/filter median ${samples[10].toFixed(1)} ms and p95 ${samples[18].toFixed(1)} ms, whole-library select ${selectedIn.toFixed(1)} ms, large plan ${plannedIn.toFixed(0)} ms`);
+      checks.push(`${titleCount.toLocaleString()} titles, 209 purchases, 16,500 synthetic file records, 12 mounted purchase rows and ${mounted} plan summaries. Storage-to-render ${load.toFixed(0)} ms, search/filter median ${samples[10].toFixed(1)} ms and p95 ${samples[18].toFixed(1)} ms, whole-library select ${selectedIn.toFixed(1)} ms, large plan ${plannedIn.toFixed(0)} ms`);
     }
     // Real browser zoom (tabs.setZoom on this page's own tab), every view: no horizontal scrolling,
     // the view's actions inside the window, and an accessible name for every control.
@@ -737,6 +822,7 @@ async function installedDownloadChecks(phase, config) {
     await until('two downloads complete', async () => (await request('state')).counts.completed >= 2);
     checks.push('two files downloaded and recorded before the backup check');
     document.querySelector('[data-view="backup"]').click();
+    document.querySelector('[data-backup-mode="update"]').click();
     await until('backup locations listed', async () => document.getElementById('dl-backup-location').options.length >= 2);
     document.getElementById('dl-backup-location').value = '__new'; document.getElementById('dl-backup-label').value = 'Synthetic drive';
     document.getElementById('dl-backup-level').value = 'full';
@@ -834,6 +920,7 @@ async function installedDownloadChecks(phase, config) {
   // Checksum throughput, cancellation, responsiveness and a file changing while it is read.
   if (phase === 'backup-show') {
     document.querySelector('[data-view="backup"]').click();
+    document.querySelector('[data-backup-mode="verify"]').click();
     await until('summary shown', async () => document.getElementById('dl-backup-summary').textContent.length > 20, 30000);
     return { checks: ['the Backup view summarizes the checked location'] };
   }

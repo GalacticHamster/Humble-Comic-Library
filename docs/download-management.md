@@ -745,18 +745,28 @@ test uses a separate disposable profile.
 
 ## Exercising normal download workflows
 
-An existing backup folder is optional. In the Download Manager, select a title to
-use its preferred formats. Expand a title and select individual files to override
-that choice. Select a purchase to include its eligible titles, or combine title
-and purchase selections in the same plan. The Library's Titles and Bundles & Orders
-views can open the manager with the corresponding selection.
+An existing backup folder is optional. Enable the Download Manager beta, then
+select purchases or titles with the checkboxes beside their names. Expanding a
+selected title shows its preferred files already checked. Change those checkboxes
+to override the choice. **Select all visible** selects the entries on screen,
+**Select all matching filters** includes other pages of results, and **Select
+entire library** includes entries outside the filters. The Library's Titles and
+Bundles & Orders views can open the manager with the corresponding selection.
 
-Review the selected files and destination before starting. Ordinary plans skip
-completed files. A new copy requires selecting **Allow new copies of completed
-files** and reviewing the plan again.
+**Prepare download plan** retrieves missing file information for the selected
+purchases through the usual paced, cancellable checks. To retry unsuccessful
+checks or refresh earlier information, use **Advanced file checks**. Preparing a
+plan never starts a transfer. Review the file counts, estimated sizes and
+destinations by purchase. Expand a purchase to inspect or change individual files.
+The browser asks for download permission when you first select **Start selected
+downloads**. Ordinary plans skip completed files. For an additional copy, select
+**Allow new copies of completed files** and review the plan again. In Preferences,
+move formats up or down to choose which file HB prefers.
 
-The installed workflow test runs with `node tests/downloads-runtime.mjs --workflows`
-for Chrome or with `--firefox` for Firefox. It installs a disposable unpacked copy
-and uses a local fixture server. Multiple-selection, filtered, and whole-library
-plans in that test remain plan-only. The live validation also reviewed a
-495-file, 89 GB plan in Firefox without signing or starting any transfers.
+The Backup tab offers three workflows. **Create a new backup** prepares a library
+download plan. **Update an existing backup** guides you through checking a folder,
+reviewing and saving the results, and preparing a plan. **Verify an existing
+backup** checks a folder without opening a download plan. Quick checks compare
+names and sizes. Choose Full to check file contents against Humble's available
+checksums. Files outside confirmed folder coverage remain unknown. The folder you
+check can differ from the destination set in your browser.

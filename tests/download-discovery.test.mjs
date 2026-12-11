@@ -31,6 +31,26 @@ test('discovery never queues or starts a download', async () => {
   const s = setup(); await s.discovery.start(ACCOUNT, purchases(3)); await s.discovery.run();
   const snap = s.db.snapshot(); assert.equal(snap.queue.length, 0); assert.equal(snap.attempts.length, 0); assert.equal(snap.sessions.length, 0);
 });
+test('preparing a plan only discovers selected unchecked purchases and leaves existing work alone', async () => {
+  const all = purchases(5);
+  const s = setup({settings: {maxAttempts: 1}, reply: (a, p) => p === 'p00001' ? {ok: false, code: 'unavailable'} :
+    {ok: true, record: record(p, [['item-' + p, 'verified']])}});
+  await s.discovery.start(ACCOUNT, all, {purchaseIds: ['p00000', 'p00001']});
+  await s.discovery.run();
+  assert.equal((await purchase(s.db, ACCOUNT, 'p00001')).status, 'failed');
+  await s.discovery.start(ACCOUNT, all, {purchaseIds: ['p00002']});
+  assert.equal((await s.discovery.start(ACCOUNT, all, {mode: 'prepare', purchaseIds: ['p00003']})).busy, true);
+  assert.equal(await purchase(s.db, ACCOUNT, 'p00003'), undefined);
+  await s.discovery.run();
+  const result = await s.discovery.start(ACCOUNT, all, {mode: 'prepare', purchaseIds: ['p00000', 'p00001', 'p00003']});
+  assert.equal(result.marked, 1);
+  await s.discovery.run();
+  assert.deepEqual(s.reads, ['p00000', 'p00001', 'p00002', 'p00003']);
+  assert.equal((await purchase(s.db, ACCOUNT, 'p00001')).status, 'failed');
+  assert.equal(await purchase(s.db, ACCOUNT, 'p00004'), undefined);
+  const snap = s.db.snapshot();
+  assert.deepEqual([snap.queue.length, snap.sessions.length, snap.attempts.length], [0, 0, 0]);
+});
 test('a sibling item that fails does not stop the valid items; earlier verified files are never discarded', async () => {
   let round = 0;
   const s = setup({reply: (a, p) => ({ok: true, record: record(p, round === 0 ? [['i1', 'verified'], ['i2', 'verified'], ['i3', 'unresolved']] : [['i1', 'verified'], ['i2', 'unresolved']])})});

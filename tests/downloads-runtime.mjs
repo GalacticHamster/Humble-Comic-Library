@@ -81,7 +81,7 @@ const temporary = await mkdtemp(join(tmpdir(), 'hcl-downloads-test-')), profile 
 await mkdir(profile); await mkdir(stage); await mkdir(downloads); await mkdir(extension);
 let child, driver;
 const checksSource = await readFile(join(root, 'tests/downloads-runtime-checks.js'), 'utf8');
-const scaleArg = process.argv.indexOf('--scale-files'), config = {port, slowSize: SLOW, firefox, scaleFiles: scaleArg > 0 ? Number(process.argv[scaleArg + 1]) : 16500};
+const scaleArg = process.argv.indexOf('--scale-files'), config = {port, slowSize: SLOW, firefox, workflows, scaleFiles: scaleArg > 0 ? Number(process.argv[scaleArg + 1]) : 16500};
 // A synthetic backup in the reference backup tool's layout, inside this run's disposable folder.
 const backupDir = join(temporary, 'HumbleBundles_New');
 if (backup) {
@@ -147,6 +147,16 @@ try {
     assert.deepEqual(requests.map(r => r.name).sort(), ['comic vol 1.cbz', 'comic vol 2.cbz', 'mismatch.epub', 'prose.epub', 'prose.pdf']);
     log('download server received exactly the five reviewed files, including the mismatch probe');
   }
+  async function workflowEvidence(capture) {
+    if (!evidence) return;
+    const out = join(root, 'audit-artifacts/download-management/phase7-usability');
+    await mkdir(out, {recursive: true});
+    for (const phase of ['workflow-library-preview', 'workflow-backup', 'manager-scale']) {
+      for (const c of (await phaseRunner(phase)).checks) log(c);
+      await writeFile(join(out, (firefox ? 'firefox-' : 'chrome-') + phase + '.png'), Buffer.from(await capture(), 'base64'));
+    }
+    for (const c of (await phaseRunner('manager-zoom')).checks) log(c);
+  }
   const isLaunch = (url, selection) => {
     const parsed = new URL(url);
     return parsed.pathname === '/downloads.html' && parsed.searchParams.get('purchase') === 'purchase-1' &&
@@ -184,21 +194,41 @@ try {
     phaseRunnerRef = phaseRunner = async (phase, tab) => {
       if (tab) await driver.send('WebDriver:SwitchToWindow', {handle: tab});
       await driver.send('WebDriver:ExecuteScript', {script: checksSource + `; const root=document.documentElement;delete root.dataset.hclChecks; installedDownloadChecks(${JSON.stringify(phase)},${JSON.stringify(config)}).then(r=>{root.dataset.hclChecks=JSON.stringify(r);},e=>{root.dataset.hclChecks=JSON.stringify({error:e.message+String.fromCharCode(10)+e.stack});}); return true;`, args: [], newSandbox: false});
-      for (let n = 0; n < 1600; n++) { const read = await driver.send('WebDriver:ExecuteScript', {script: 'return document.documentElement.dataset.hclChecks ?? null;', args: [], newSandbox: false}); const raw = read && typeof read === 'object' && 'value' in read ? read.value : read; if (raw) { const v = JSON.parse(raw); assert.equal(v.error, undefined, v.error); return v; } await pause(250); }
+      for (let n = 0; n < 1600; n++) {
+        const read = await driver.send('WebDriver:ExecuteScript', {script: 'return document.documentElement.dataset.hclChecks ?? null;', args: [], newSandbox: false});
+        const raw = read && typeof read === 'object' && 'value' in read ? read.value : read;
+        if (raw === 'click-start') {
+          await driver.send('WebDriver:ExecuteScript', {script: 'delete document.documentElement.dataset.hclChecks;', args: []});
+          const el = await driver.send('WebDriver:FindElement', {using: 'css selector', value: '#dl-start'});
+          await driver.send('WebDriver:ElementClick', {id: (el.value ?? el)['element-6066-11e4-a52e-4f735466cecf']});
+        } else if (raw) { const v = JSON.parse(raw); assert.equal(v.error, undefined, v.error); return v; }
+        await pause(250);
+      }
       throw Error(`Installed ${phase} checks did not finish.`);
     };
-    // The page's own "Allow downloads" button: a real user-input event, so permissions.request is allowed.
     enable = async () => {
       for (let n = 0; n < 100; n++) {
-        const visible = await driver.send('WebDriver:ExecuteScript', {script: 'return !document.getElementById("dl-enable").hidden;', args: []});
+        const visible = await driver.send('WebDriver:ExecuteScript', {script: 'return document.getElementById("dl-enable").getClientRects().length > 0;', args: []});
         if ((visible.value ?? visible) === true) {
           const el = await driver.send('WebDriver:FindElement', {using: 'css selector', value: '#dl-enable'});
           await driver.send('WebDriver:ElementClick', {id: (el.value ?? el)['element-6066-11e4-a52e-4f735466cecf']});
-          return;
+          break;
         }
+        const current = await driver.send('WebDriver:ExecuteAsyncScript', {script: 'chrome.storage.local.get("hclDownloadsExperimental").then(v=>arguments[arguments.length-1](v.hclDownloadsExperimental===true));', args: []});
+        if ((current.value ?? current) === true) break;
         await pause(100);
       }
-      throw Error('The manager did not offer the optional permission.');
+      if (workflows) return;
+      // Other fixture modes exercise the engine directly. Workflows use the real Start button.
+      await driver.send('WebDriver:ExecuteScript', {script: 'const b=document.createElement("button");b.id="fixture-grant";b.textContent="Grant fixture permission";b.onclick=()=>chrome.permissions.request({permissions:["downloads"]}).then(ok=>{if(ok)b.remove();});document.body.prepend(b);', args: []});
+      const el = await driver.send('WebDriver:FindElement', {using: 'css selector', value: '#fixture-grant'});
+      await driver.send('WebDriver:ElementClick', {id: (el.value ?? el)['element-6066-11e4-a52e-4f735466cecf']});
+      for (let n = 0; n < 100; n++) {
+        const granted = await driver.send('WebDriver:ExecuteScript', {script: 'return Boolean(chrome.downloads);', args: []});
+        if (granted.value ?? granted) return;
+        await pause(100);
+      }
+      throw Error('The disposable profile did not grant downloads.');
     };
     reload = async () => {
       await driver.send('WebDriver:Navigate', {url: 'about:blank'}); await driver.send('Marionette:SetContext', {value: 'chrome'});
@@ -207,9 +237,10 @@ try {
     };
     await open(); await enable();
     for (let n = 0; n < 100; n++) { const r = await driver.send('WebDriver:ExecuteAsyncScript', {script: 'chrome.storage.local.get("hclDownloadsExperimental").then(v=>arguments[arguments.length-1](v.hclDownloadsExperimental===true));', args: []}); if ((r.value ?? r) === true) break; await pause(100); }
-    log('the page requested and received the optional downloads permission');
+    log(workflows ? 'the beta was enabled before requesting download permission' : 'the disposable fixture has download permission');
     if (workflows) {
       const value = r => r.value ?? r;
+      const managerTab = value(await driver.send('WebDriver:GetWindowHandle'));
       await workflowChecks(async () => {
         const options = value(await driver.send('WebDriver:NewWindow', {type: 'tab'})).handle;
         await driver.send('WebDriver:SwitchToWindow', {handle: options});
@@ -225,6 +256,8 @@ try {
         }
         throw Error('Download Manager tab did not open from Options.');
       });
+      await driver.send('WebDriver:SwitchToWindow', {handle: managerTab});
+      await workflowEvidence(async () => value(await driver.send('WebDriver:TakeScreenshot', {full: false})));
     } else if (planOnly) {
       for (const c of (await phaseRunner('plan-only')).checks) log(c);
     } else if (backup) {
@@ -296,6 +329,8 @@ try {
           }
           throw Error('Download Manager tab did not open from Options.');
         });
+      await driver.send('Target.activateTarget', {targetId: target.targetId});
+      await workflowEvidence(async () => (await driver.send('Page.captureScreenshot', {format: 'png'}, session)).data);
     } else if (planOnly) {
       await driver.send('Browser.setDownloadBehavior', {behavior: 'deny'});
       for (const c of (await phaseRunner('plan-only')).checks) log(c);

@@ -22,17 +22,28 @@
     'not-in-selected-folder': 'not in the selected folder', 'older-version': 'this folder has a file of the same name but another size, probably an older version', 'other-format': 'this folder has the same title in another format', 'outside-selected-scope': 'outside the selected folder', 'listing-incomplete': 'the folder could not be read completely', 'scope-undetermined': 'the folder’s place in your backup could not be determined',
     'user-associated': 'chosen by you', 'outside-confirmed-coverage': 'not found; this folder is not confirmed to hold it', 'provider-empty-file': 'Humble lists this file as empty (0 bytes)' };
   let locations = [], source = null, review = null, controller = null, pool = null, reviewPage = 0, lastHandle = null;
+  let workflow = null;
+  function showWorkflow(mode) {
+    workflow = mode;
+    for (const button of document.querySelectorAll('[data-backup-mode]')) button.setAttribute('aria-pressed', String(button.dataset.backupMode === mode));
+    $('dl-backup-create').hidden = mode !== 'create';
+    $('dl-backup-check').hidden = mode === 'create';
+    $('dl-backup-level').value = 'quick';
+    describeLocation();
+  }
 
   async function loadLocations(select = null) {
     locations = await M.request('backup-locations');
     const box = $('dl-backup-location'), current = select ?? box.value ?? BROWSER;
     box.replaceChildren(...locations.map(l => make('option', { value: l.id, textContent: l.label + (l.lastCheck ? ' · checked ' + new Date(l.lastCheck.finishedAt).toLocaleDateString() + (l.lastCheck.complete ? '' : ' (incomplete)') : ' · not checked') })),
       make('option', { value: NEW, textContent: 'Add a backup folder…' }));
-    box.value = locations.some(l => l.id === current) ? current : BROWSER;
+    box.value = current === NEW || locations.some(l => l.id === current) ? current : BROWSER;
     describeLocation();
   }
   function describeLocation() {
     const l = locations.find(x => x.id === $('dl-backup-location').value);
+    $('dl-backup-label-field').hidden = $('dl-backup-location').value !== NEW;
+    $('dl-backup-update-plan').hidden = workflow !== 'update' || !l?.lastCheck || Boolean(review);
     $('dl-backup-again').hidden = !(l && l.kind === 'selected-folder' && A.pickerAvailable());
     say('dl-backup-location-status', $('dl-backup-location').value === NEW ? 'Name the folder above, then choose it below. Its name is kept in this browser to recognize it later; the browser does not reveal where it is.'
       : l?.kind === 'browser-downloads' ? 'Files this browser downloaded. To check them, choose the browser’s download folder (or the Humble Library folder inside it).'
@@ -98,7 +109,10 @@
     controller = new AbortController(); running(true);
     await check(locationId, newSelection('unknown')).catch(e => { running(false); say('dl-backup-progress', e.message); });
   });
-  function running(on) { $('dl-backup-cancel').hidden = !on; $('dl-backup-pick').disabled = on; $('dl-backup-bar').hidden = !on; }
+  function running(on) {
+    $('dl-backup-cancel').hidden = !on; $('dl-backup-pick').disabled = on; $('dl-backup-bar').hidden = !on;
+    for (const button of document.querySelectorAll('[data-backup-mode]')) button.disabled = on;
+  }
 
   // ---------------------------------------------------------------- the check
   // Completed checksums of the current check, kept so an interrupted check of the same folder
@@ -215,6 +229,7 @@
     return B.normalizeCoverage({ mode, categories: [...document.querySelectorAll('#dl-backup-coverage-types input:checked')].map(x => x.value), formats: $('dl-backup-coverage-all-formats').checked ? 'all' : 'preferred' });
   }
   function setupCoverage() {
+    $('dl-backup-coverage-panel').open = workflow === 'update';
     // Each check starts from the cautious choice: nothing is missing until the person says what belongs here.
     for (const x of document.querySelectorAll('input[name="dl-backup-coverage"]')) x.checked = x.value === 'partial';
     $('dl-backup-coverage-all-formats').checked = false;
@@ -272,6 +287,7 @@
     prev.addEventListener('click', () => { reviewPage--; renderReview(); }); next.addEventListener('click', () => { reviewPage++; renderReview(); });
     pages.replaceChildren(prev, make('span', { textContent: 'Page ' + (reviewPage + 1) + ' of ' + Math.max(1, Math.ceil(list.length / 25)) }), next);
     $('dl-backup-review').hidden = false;
+    $('dl-backup-update-plan').hidden = true;
   }
   // One plain description per result, keeping apart: Humble's current file verified as this purchase's
   // copy; a file found by name and size only; identical content shared with another purchase; and an
@@ -328,6 +344,11 @@
       pct(accounted, s.files) + '% of files and ' + pct(knownAccounted, known) + '% of known size accounted for; ' + pct(s.evidence.checksumVerified, s.files) + '% confirmed by checksum' + (s.unknownSize ? '; ' + plural(s.unknownSize, 'file') + ' of unknown size' : '') + '.');
     $('dl-backup-summary-list').replaceChildren(...Object.entries(s.categories).sort((a, b) => b[1] - a[1]).map(([k, v]) => make('li', { textContent: (CATEGORY[k] ?? k) + ': ' + n(v) + ' · ' + bytes(s.bytes[k]) })),
       make('li', { className: 'dl-muted', textContent: 'Evidence (files may have several kinds): ' + n(s.evidence.recordedCompletion) + ' recorded downloads, ' + n(s.evidence.imported) + ' imported, ' + n(s.evidence.sizeMatched) + ' size matches, ' + n(s.evidence.checksumVerified) + ' checksum matches.' }));
+    $('dl-backup-totals').replaceChildren(...[
+      ['Recorded downloads', s.evidence.recordedCompletion], ['Located in checked folder', s.evidence.located],
+      ['Checksum confirmed', s.evidence.checksumVerified], ['Confirmed missing', s.categories.missing],
+      ['Need review', (s.categories.uncertain ?? 0) + (s.categories.changed ?? 0) + (s.categories.differs ?? 0) + (s.categories['needs-verification'] ?? 0)]
+    ].map(([label, count]) => make('li', {}, make('strong', {textContent: n(count)}), ' ' + label)));
   }
   async function plan() {
     const include = [...document.querySelectorAll('[data-include]')].filter(x => x.checked).map(x => x.dataset.include);
@@ -368,13 +389,18 @@
   }
   // ---------------------------------------------------------------- wiring
   const guard = fn => () => Promise.resolve().then(fn).catch(e => { running(false); say('dl-backup-progress', e.message); });
-  $('dl-backup-location').addEventListener('change', describeLocation);
+  for (const button of document.querySelectorAll('[data-backup-mode]')) button.addEventListener('click', guard(async () => {
+    showWorkflow(button.dataset.backupMode);
+    if (workflow !== 'create') await summary();
+  }));
+  $('dl-backup-create-plan').addEventListener('click', guard(M.prepareNewBackup));
+  $('dl-backup-location').addEventListener('change', guard(async () => { describeLocation(); await summary(); }));
   $('dl-backup-pick').addEventListener('click', guard(() => choose(false)));
   $('dl-backup-again').addEventListener('click', guard(() => choose(true)));
   $('dl-backup-cancel').addEventListener('click', () => { controller?.abort(); pool?.cancel(); });
   $('dl-backup-apply').addEventListener('click', guard(apply));
   $('dl-backup-coverage').addEventListener('change', () => { if (review) recompute(); });
-  $('dl-backup-discard').addEventListener('click', () => { review = null; $('dl-backup-review').hidden = true; say('dl-backup-progress', 'Results discarded. Nothing was saved.'); });
+  $('dl-backup-discard').addEventListener('click', () => { review = null; $('dl-backup-review').hidden = true; describeLocation(); say('dl-backup-progress', 'Results discarded. Nothing was saved.'); });
   $('dl-backup-summary-refresh').addEventListener('click', guard(summary));
   $('dl-backup-plan').addEventListener('click', guard(plan));
   $('dl-history-export').addEventListener('click', () => exportHistory().catch(e => say('dl-history-port-status', e.message)));

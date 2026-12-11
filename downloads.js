@@ -20,6 +20,7 @@
   };
   function checkbox(label, checked, change, key, disabled = false) {
     const input = make('input', { type: 'checkbox', checked, disabled });
+    input.setAttribute('aria-label', label);
     input.dataset.control = key;
     input.addEventListener('change', () => change(input.checked));
     return make('label', {}, input, ' ', label);
@@ -77,7 +78,7 @@
     'permission-revoked': 'Download permission was removed.', 'account-changed': 'The saved account changed.',
     migrated: 'Pending work from an older version.', 'held-by-request': 'Held by you.'
   };
-  let view = 'library', status, inventory, libraryPage = 0, planPage = 0, plan, revision = 0, generation = 0;
+  let view = 'library', status, inventory, libraryPage = 0, plan, revision = 0, generation = 0, preparing = null;
   let initialized = false, inventoryDigest = '', polling = false, refreshRequested = false, starting = false, inventoryRequest = 0, lastInventoryRead = 0;
   let activityPurchases = null, activityRequest = 0, activitySignature = '';
   const selected = new Map(), overrides = new Map(), picked = new Set(), open = new Set(), nestedPages = new Map(), cachedFiles = new Map();
@@ -85,6 +86,7 @@
   const keyOf = (purchase, item) => purchase + '/' + item;
   const selection = () => [...selected.entries()].filter(([, ids]) => ids.size);
   const enabled = () => status?.permission && status.experimental;
+  const optedIn = () => status?.experimental === true;
   function availabilityOf(p) {
     if (p.detailsStatus === 'pending' || p.detailsStatus === 'failed') return p.detailsStatus;
     if (!p.detailsLoadedAt) return 'unread';
@@ -102,18 +104,20 @@
   }
   function invalidate(keepIncremental = false) {
     revision++;
+    startIssue = '';
     if (!keepIncremental) incremental = null;
-    if (plan) text('dl-plan-summary', 'Review the plan again after changing the selection or preferences.');
+    text('dl-plan-summary', '');
     plan = null;
     picked.clear();
     $('dl-start').disabled = true;
     $('dl-plan-list').replaceChildren();
-    $('dl-plan-pages').replaceChildren();
     $('dl-unresolved-box').hidden = true;
+    planAction();
   }
   function selectionStatus() {
     const list = selection();
     text('dl-selection', plural(list.reduce((sum, [, ids]) => sum + ids.size, 0), 'title') + ' selected in ' + plural(list.length, 'purchase') + '.');
+    if (!plan) planAction();
   }
   function choose(p, items, checked) {
     const ids = selected.get(p.purchaseId) ?? new Set();
@@ -164,12 +168,12 @@
     const files = make('div', { className: 'dl-children' });
     const box = checkbox('Select ' + item.title, selected.get(p.purchaseId)?.has(item.itemId) ?? false, checked => {
       choose(p, [item], checked); updatePurchase(); invalidate(); selectionStatus();
+      if (row.open) fill().catch(error);
     }, 'title/' + key, !item.admitted);
     const row = disclosure(item.title, key, files, fill);
-    row.insertBefore(box, files);
     async function fill() {
       if (!item.admitted || !p.detailsLoadedAt) {
-        files.textContent = item.admitted ? 'Check this purchase to list its files.' : 'No verified direct-download entitlement for this title.';
+        files.textContent = item.admitted ? 'Select this title and prepare a plan to list its files.' : 'No verified direct-download entitlement for this title.';
         return;
       }
       if (!cachedFiles.has(key)) cachedFiles.set(key, request('files', { purchaseId: p.purchaseId, itemId: item.itemId, expectedAccount: scope })
@@ -177,17 +181,19 @@
       const rows = await cachedFiles.get(key);
       if (!row.open || !row.isConnected || scope !== account()) return;
       if (!rows.length) { files.textContent = 'No verified files are listed for this title. If the purchase is unresolved, check it again.'; return; }
+      const preferred = new Set(D.chooseForItem(rows.filter(f => f.expectedSize !== 0), D.policyOf(formats())).chosen.map(f => f.fileKey));
+      const selectedFiles = () => overrides.get(key) ?? (selected.get(p.purchaseId)?.has(item.itemId) ? preferred : new Set());
       pageList(files, 'files/' + key, rows, 12, f => checkbox(f.fileName + ' · ' + bytes(f.expectedSize) + (f.stale ? ' · Earlier information' : ''),
-        overrides.get(key)?.has(f.fileKey) ?? false, checked => {
-          const set = overrides.get(key) ?? new Set();
+        selectedFiles().has(f.fileKey), checked => {
+          const set = new Set(selectedFiles());
           if (checked) set.add(f.fileKey); else set.delete(f.fileKey);
           if (set.size) { overrides.set(key, set); choose(p, [item], true); } else choose(p, [item], false);
           box.firstChild.checked = set.size > 0;
           updatePurchase(); invalidate(); selectionStatus();
-        }, 'file/' + f.fileKey));
-      files.prepend(make('p', { className: 'dl-muted', textContent: 'Choose specific files to override the preferred formats for this title.' }));
+        }, 'file/' + f.fileKey, f.expectedSize === 0));
+      files.prepend(make('p', { className: 'dl-muted', textContent: 'Checked files are included for this title. Change them here to override your format preferences, then prepare a plan to review completed files and other exclusions.' }));
     }
-    return row;
+    return make('div', { className: 'dl-select-row' }, box, row);
   }
   function renderLibrary() {
     const rows = filtered();
@@ -208,8 +214,7 @@
       const details = disclosure((p.title ?? 'Humble purchase') + ' · ' + availability[availabilityOf(p)], 'p/' + p.purchaseId, list,
         () => pageList(list, 'titles/' + p.purchaseId, items, 16, i => titleRow(p, i, update)));
       update();
-      details.insertBefore(box, list);
-      return details;
+      return make('div', { className: 'dl-select-row' }, box, details);
     })));
     pager($('dl-purchase-pages'), libraryPage, start + 12 < rows.length, page => { libraryPage = page; renderLibrary(); });
   }
@@ -223,6 +228,7 @@
     text('dl-account', next.bound ? 'Saved account · ' + (next.accountLabel || 'Humble Library') : 'No synced Humble account');
     if (changed) {
       generation++;
+      preparing = null;
       libraryFocusKey = null;
       selected.clear(); overrides.clear(); open.clear(); nestedPages.clear(); pending.clear(); queueRows.clear();
       $('dl-queue').replaceChildren(); $('dl-sessions').replaceChildren(); $('dl-history').replaceChildren();
@@ -251,7 +257,7 @@
         if (title) open.add(keyOf(id, title));
         if (items.some(i => i.admitted)) {
           if (p.detailsLoadedAt) await buildPlan();
-          else { $('dl-discovery').open = true; text('dl-load-status', 'Check the selected purchase to find its files.'); }
+          else text('dl-plan-summary', 'Prepare a plan to check files for this selection.');
         }
       } else if (id) text('dl-message', 'This selection is unavailable for the active account.');
     }
@@ -276,9 +282,25 @@
   }
   const organization = () => ({ categories: shown.categories, bundleMax: shown.bundleMax, root: $('dl-org-root').value,
     ...Object.fromEntries(Object.entries(fields).map(([key, id]) => [key, $(id).value])), stripPrefix: $('dl-org-strip').checked });
+  const priorities = Object.fromEntries(Object.entries(D.DEFAULT_POLICY.preferences).map(([kind, defaults]) => [kind, [...defaults]]));
+  function renderPriorities(kind) {
+    const list = priorities[kind], host = $('dl-format-' + kind);
+    retain(host, () => host.replaceChildren(...list.map((format, index) => {
+      const change = (label, position, command) => {
+        const move = button(label, () => { command(); invalidate(); renderPriorities(kind); }, kind + '/' + format + '/' + label);
+        move.setAttribute('aria-label', label + ' ' + format.toUpperCase());
+        move.disabled = position;
+        return move;
+      };
+      const swap = other => { [list[index], list[other]] = [list[other], list[index]]; };
+      return make('li', {}, make('strong', { textContent: format.toUpperCase() }),
+        change('Up', index === 0, () => swap(index - 1)), change('Down', index === list.length - 1, () => swap(index + 1)),
+        change('Remove', false, () => list.splice(index, 1)));
+    })));
+  }
   const formats = () => ({
     mode: $('dl-mode').value, supplemental: $('dl-supplemental').checked, redownload: $('dl-redownload').checked,
-    preferences: Object.fromEntries(Object.keys(D.DEFAULT_POLICY.preferences).map(kind => [kind, $('dl-format-' + kind).value.toLowerCase().split(/[ ,]+/u).filter(Boolean)]))
+    preferences: Object.fromEntries(Object.entries(priorities).map(([kind, list]) => [kind, [...list]]))
   });
   async function loadPolicy() {
     const gen = generation, policy = await request('policy');
@@ -288,7 +310,8 @@
     $('dl-mode').value = policy.formats.mode === 'all' ? 'all' : 'preferred';
     $('dl-supplemental').checked = policy.formats.supplemental !== false;
     for (const [kind, defaults] of Object.entries(D.DEFAULT_POLICY.preferences)) {
-      $('dl-format-' + kind).value = (policy.formats.preferences?.[kind] ?? defaults).map(s => s.toUpperCase()).join(', ');
+      priorities[kind] = [...(policy.formats.preferences?.[kind] ?? defaults)];
+      renderPriorities(kind);
     }
   }
   function schedulePreview() {
@@ -323,6 +346,99 @@
   }
   // Set by the backup view: an incremental plan (evidence categories) instead of an ordinary one.
   let incremental = null;
+  let resolveStart, startIssue = '';
+  function planAction() {
+    const rows = picked.size;
+    let message = '', action = null;
+    if (preparing) {
+      const d = status?.discovery, problem = d?.paused?.reason;
+      message = problem ? (reason[problem] ?? 'File checking paused.')
+        : (preparing.started && d?.counts.pending && !d.running ? 'Waiting for the next file check. ' : 'Checking file information for your selection. ') +
+          plural(Math.min(preparing.total, d?.counts.pending || preparing.total), 'purchase') + ' left.';
+    } else if (!selection().length) message = 'Select a title or purchase, then prepare a plan.';
+    else if (!optedIn()) {
+      message = 'Enable the Download Manager beta to prepare and start downloads.';
+      action = ['Enable Download Manager', enableManager];
+    } else if (!plan) message = 'Prepare a plan to review the files and download destination.';
+    else if (!rows) message = 'No files selected to download. Check the plan for completed or unavailable files.';
+    else if (status?.migration?.state !== 'done') message = 'Wait for saved download records to finish updating.';
+    else if (status?.syncBusy) message = reason['library-sync'];
+    else if (!status?.providerTabs) {
+      message = reason['provider-unavailable'];
+      action = ['Open Humble Library', openHumble];
+    } else if (status?.paused || status?.safetyStop) {
+      message = 'Downloads are paused. Review Activity before starting.';
+      action = ['Open Activity', () => showView('activity')];
+    }
+    if (preparing && !status?.providerTabs) action = ['Open Humble Library', openHumble];
+    if (startIssue === reason['provider-unavailable'] && !status?.providerTabs) action = ['Open Humble Library', openHumble];
+    text('dl-start-status', startIssue || message || (status.permission ? 'Ready to start.' : 'Your browser will ask for permission when you start.'));
+    $('dl-start').disabled = starting || Boolean(message);
+    $('dl-plan').classList.toggle('secondary', !$('dl-start').disabled);
+    $('dl-plan').disabled = Boolean(preparing);
+    $('dl-prepare-cancel').hidden = !preparing?.started;
+    $('dl-prepare-resume').hidden = !preparing?.started || !['account', 'account-unavailable', 'signin', 'paused-by-request'].includes(status?.discovery?.paused?.reason);
+    resolveStart = action?.[1];
+    $('dl-resolve-start').hidden = !action;
+    if (action) text('dl-resolve-start', action[0]);
+  }
+  const openHumble = () => chrome.tabs.create({ url: 'https://www.humblebundle.com/home/library' });
+  async function enableManager() {
+    await chrome.storage.local.set({ hclDownloadsExperimental: true });
+    await refresh(true);
+  }
+  async function preparePlan() {
+    if (preparing || !selection().length || !optedIn()) { planAction(); return; }
+    const ids = new Set(selection().map(([id]) => id));
+    const missing = inventory.purchases.filter(p => ids.has(p.purchaseId) && !p.detailsLoadedAt && p.detailsStatus !== 'failed').map(p => p.purchaseId);
+    startIssue = '';
+    if (!missing.length) return buildPlan();
+    if (!status.providerTabs || status.syncBusy) {
+      startIssue = status.syncBusy ? reason['library-sync'] : reason['provider-unavailable'];
+      if (!status.providerTabs) {
+        resolveStart = openHumble;
+        $('dl-resolve-start').hidden = false;
+        text('dl-resolve-start', 'Open Humble Library');
+      }
+      text('dl-start-status', startIssue);
+      return;
+    }
+    const job = { account: account(), revision, total: missing.length, started: false };
+    preparing = job;
+    planAction();
+    try {
+      const result = await request('discover', { mode: 'prepare', purchaseIds: missing, expectedAccount: job.account });
+      if (preparing !== job || account() !== job.account) return;
+      if (result.busy) {
+        preparing = null;
+        startIssue = 'Another file check is in progress. Let it finish, or use Advanced file checks to pause or cancel it.';
+        planAction();
+        return;
+      }
+      job.started = result.marked > 0;
+      if (!job.started) { preparing = null; return buildPlan(); }
+      await refresh();
+    } catch (e) {
+      if (preparing !== job) return;
+      preparing = null;
+      startIssue = e.message;
+      planAction();
+    }
+  }
+  async function preparationProgress() {
+    if (!preparing?.started) return;
+    const job = preparing;
+    if (status.activeAccount !== job.account) { preparing = null; return; }
+    if (status.discovery?.counts.pending || status.discovery?.running) return;
+    preparing = null;
+    if (job.revision === revision) {
+      await buildPlan();
+      if (plan && view === 'library' && [document.body, $('dl-plan')].includes(document.activeElement)) {
+        $('dl-plan-heading').focus();
+      }
+    }
+    else startIssue = 'File check finished. Prepare a new plan for the current selection.';
+  }
   async function buildPlan() {
     const list = selection(), gen = generation, current = ++revision;
     if (!list.length) { text('dl-plan-summary', 'Select at least one title or purchase.'); return; }
@@ -338,7 +454,6 @@
       const override = overrides.get(keyOf(r.purchaseId, r.itemId));
       if (r.selectable && (override ? override.has(r.fileKey) : r.include)) picked.add(r.fileKey);
     }
-    planPage = 0;
     renderPlan();
     $('dl-unresolved-box').hidden = !response.unresolved.length;
     text('dl-unresolved-summary', plural(response.unresolved.length, 'title or purchase') + ' needs a file check');
@@ -363,14 +478,27 @@
       n(response.unresolved.length) + ' need a file check. Folder: ' + currentOrganization() + '.' +
       // Humble lists some files with no content; they are shown here and never downloaded.
       (response.excluded.some(x => x.reason === 'provider-empty-file') ? ' ' + plural(response.excluded.filter(x => x.reason === 'provider-empty-file').length, 'file') + ' that Humble lists as empty (0 bytes) ' + (response.excluded.filter(x => x.reason === 'provider-empty-file').length === 1 ? 'is' : 'are') + ' not included.' : ''));
-    $('dl-start').disabled = starting || !rows.length || !enabled();
+    for (const summary of $('dl-plan-list').querySelectorAll('[data-purchase-plan]')) {
+      const group = plan.groups.get(summary.dataset.purchasePlan);
+      const included = group.filter(row => picked.has(row.fileKey));
+      const folder = group[0].target.split('/').slice(0, -1).join('/');
+      const otherFolders = group.some(row => !row.target.startsWith(folder + '/') || row.target.slice(folder.length + 1).includes('/'));
+      summary.textContent = (group[0].purchaseTitle ?? 'Humble purchase') + ' · ' + plural(included.length, 'file') + ' selected · ' +
+        sizeText(included) + ' · ' + folder + (otherFolders ? ' and other folders' : '');
+    }
+    planAction();
   }
   function currentOrganization() {
     return [plan.response.organization.root, P.LAYOUTS[plan.response.organization.layout]].join(' · ');
   }
   function renderPlan() {
-    const start = planPage * 32, rows = plan.response.entries, list = $('dl-plan-list');
-    retain(list, () => list.replaceChildren(...rows.slice(start, start + 32).map(r => {
+    const groups = new Map();
+    for (const row of plan.response.entries) {
+      if (!groups.has(row.purchaseId)) groups.set(row.purchaseId, []);
+      groups.get(row.purchaseId).push(row);
+    }
+    plan.groups = groups;
+    const renderFile = r => {
       const note = categoryNames[r.status];
       return make('div', { className: 'dl-row' }, checkbox(r.itemTitle + ' · ' + r.fileName, picked.has(r.fileKey), on => {
         if (on) picked.add(r.fileKey); else picked.delete(r.fileKey);
@@ -378,8 +506,24 @@
       }, 'plan/' + r.fileKey, !r.selectable), make('p', { className: 'dl-path', textContent: r.target }),
       make('small', { textContent: r.format.toUpperCase() + ' · ' + bytes(r.expectedSize) + (r.supplemental ? ' · Supplement' : '') +
         (r.stale ? ' · Earlier file information' : '') + (note ? ' · ' + note : r.include ? '' : ' · Optional file') }));
-    })));
-    pager($('dl-plan-pages'), planPage, start + 32 < rows.length, page => { planPage = page; renderPlan(); });
+    };
+    $('dl-plan-list').replaceChildren(...[...groups].map(([id, rows]) => {
+      const summary = make('summary');
+      summary.dataset.purchasePlan = id;
+      const content = make('div', { className: 'dl-children' });
+      const group = make('details', { className: 'dl-row', open: groups.size <= 3 && plan.response.entries.length <= 32 }, summary, content);
+      let drawn = 0;
+      const more = button('Show more files', append);
+      function append() {
+        more.remove();
+        content.append(...rows.slice(drawn, drawn + 40).map(renderFile));
+        drawn += 40;
+        if (drawn < rows.length) content.append(more);
+      }
+      if (group.open) append();
+      group.addEventListener('toggle', () => { if (group.open && !drawn) append(); });
+      return group;
+    }));
     planSummary();
   }
   async function start() {
@@ -388,15 +532,21 @@
     const large = rows.length > 25 || rows.reduce((sum, r) => sum + (r.expectedSize ?? 0), 0) > 5 * 1024 ** 3;
     if (large && !confirm('Start ' + plural(rows.length, 'file') + ' (' + sizeText(rows) + ')? Check the browser’s download directory and free space.')) return;
     starting = true;
-    $('dl-start').disabled = true;
+    startIssue = '';
+    planAction();
     try {
+      if (!status.permission && !await chrome.permissions.request({ permissions: ['downloads'] })) {
+        startIssue = 'Download permission was declined. Select Start selected downloads to try again.';
+        return;
+      }
+      if (plan !== current || account() !== current.payload.expectedAccount) return;
       const result = await request('enqueue', { ...current.payload, stamp: current.response.stamp, fileKeys: rows.map(r => r.fileKey), confirmedLarge: large, label: plural(rows.length, 'file') });
       invalidate();
       text('dl-plan-summary', '');
       text('dl-message', plural(result.added, 'file') + ' queued.');
       await showView('activity');
-    } catch (e) { invalidate(); text('dl-start-status', e.message); }
-    finally { starting = false; planSummary(); }
+    } catch (e) { startIssue = e.message; }
+    finally { starting = false; await refresh(true).catch(error); }
   }
 
   const stateNames = { queued: 'Waiting', signing: 'Getting download link', starting: 'Starting', downloading: 'Downloading', paused: 'Paused',
@@ -542,7 +692,7 @@
   async function discover(mode) {
     const ids = selection().map(([id]) => id);
     if (mode === 'selected' && !ids.length) { text('dl-load-status', 'Select a purchase first.'); return; }
-    if (!enabled()) { text('dl-load-status', 'Allow downloads above to connect the signed-in Humble tab.'); return; }
+    if (!optedIn()) { text('dl-load-status', 'Enable the Download Manager beta to check files.'); return; }
     const result = await request('discover', { mode, purchaseIds: mode === 'selected' ? ids : null, expectedAccount: account() });
     text('dl-load-status', result.marked ? plural(result.marked, 'purchase') + ' queued for checking.' : 'No purchases need this check.');
     await refresh();
@@ -552,11 +702,13 @@
     polling = true;
     try {
       status = await request('state', { summaryOnly: view !== 'activity', page: queuePage, queueStates: queueStates() });
-      text('dl-permission', enabled() ? 'Downloads enabled.' : 'Downloads are disabled.');
-      $('dl-enable').hidden = enabled(); $('dl-disable').hidden = !enabled();
-      $('dl-permission-help').hidden = enabled();
-      text('dl-provider', status.syncBusy ? reason['library-sync'] : status.providerTabs ? '' : reason['provider-unavailable']);
-      text('dl-migration', status.migration?.state === 'done' ? '' : 'Updating saved download records. Existing records are kept until the update is verified.');
+      $('dl-setup').hidden = optedIn(); $('dl-disable').hidden = !optedIn();
+      const providerNotice = optedIn() ? (status.syncBusy ? reason['library-sync'] : status.providerTabs ? '' : reason['provider-unavailable']) : '';
+      text('dl-provider', providerNotice);
+      $('dl-provider').hidden = !providerNotice;
+      const migrating = status.migration?.state !== 'done';
+      text('dl-migration', migrating ? 'Updating saved download records. Existing records are kept until the update is verified.' : '');
+      $('dl-migration').hidden = !migrating;
       const d = status.discovery, counts = d?.counts, signature = JSON.stringify([status.activeAccount, counts, d?.finishedAt]);
       $('dl-account-confirmation').hidden = !status.activeAccount || ![status.blocked?.reason, d?.paused?.reason].includes('account-unavailable');
       if (!inventory || status.activeAccount !== account() ||
@@ -564,6 +716,7 @@
         inventoryDigest = signature;
         await loadInventory();
       }
+      await preparationProgress();
       if (counts && (d.startedAt || counts.pending || d.paused)) {
         const found = inventory?.purchases.reduce((sum, p) => sum + p.verifiedFiles, 0) ?? 0;
         text('dl-load-status', n(counts.complete + counts.partial) + ' checked · ' + n(counts.pending) + ' remaining · ' + plural(found, 'file') + ' listed · ' +
@@ -584,7 +737,7 @@
           await renderSessions();
         }
       }
-      planSummary();
+      if (plan) planSummary(); else planAction();
     } finally {
       polling = false;
       if (refreshRequested) {
@@ -600,6 +753,7 @@
       $(b.getAttribute('aria-controls')).hidden = b.dataset.view !== next;
     }
     if (next === 'preferences') schedulePreview();
+    if (next === 'library') renderLibrary();
     if (next === 'completed') await loadHistory(true);
     if (next === 'activity') await refresh(true);
   }
@@ -608,8 +762,28 @@
   document.addEventListener('pointerdown', () => { libraryFocusKey = null; });
   document.addEventListener('focusin', () => { libraryFocusKey = null; });
   $('dl-org-layout').append(...Object.entries(P.LAYOUTS).map(([value, label]) => option(value, label)));
-  $('dl-format-preferences').append(...Object.entries(D.DEFAULT_POLICY.preferences).map(([kind, defaults]) => make('label', {},
-    types[kind] + ' (first choice first, separated by commas)', make('input', { id: 'dl-format-' + kind, type: 'text', maxLength: 120, value: defaults.map(x => x.toUpperCase()).join(', ') }))));
+  for (const kind of Object.keys(priorities)) {
+    const picker = make('select', { id: 'dl-add-format-' + kind }, option('', 'Choose a format'),
+      ...[...D.EDITIONS[kind]].map(format => option(format, format.toUpperCase())), option('custom', 'Other format'));
+    const custom = make('input', { type: 'text', maxLength: 12, hidden: true, placeholder: 'File extension' });
+    picker.setAttribute('aria-label', 'Add format for ' + types[kind]);
+    custom.setAttribute('aria-label', 'Other file extension for ' + types[kind]);
+    picker.addEventListener('change', () => { custom.hidden = picker.value !== 'custom'; });
+    const feedback = make('span', { role: 'status' });
+    const add = button('Add format', () => {
+      const value = (picker.value === 'custom' ? custom.value : picker.value).trim().toLowerCase();
+      if (!/^[a-z0-9]{1,12}$/u.test(value)) { feedback.textContent = 'Choose a format or enter its file extension.'; return; }
+      if (priorities[kind].includes(value)) { feedback.textContent = value.toUpperCase() + ' is already in the list.'; return; }
+      priorities[kind].push(value);
+      picker.value = ''; custom.hidden = true; custom.value = '';
+      feedback.textContent = 'Added ' + value.toUpperCase() + '.';
+      invalidate(); renderPriorities(kind);
+    });
+    $('dl-format-preferences').append(make('fieldset', {},
+      make('legend', { textContent: types[kind] }), make('ol', { id: 'dl-format-' + kind, className: 'dl-format-order' }),
+      make('div', { className: 'dl-item-actions' }, picker, custom, add), feedback));
+    renderPriorities(kind);
+  }
   for (const b of document.querySelectorAll('[data-view]')) b.addEventListener('click', () => showView(b.dataset.view).catch(error));
   for (const id of ['dl-search', 'dl-media', 'dl-availability', 'dl-sort']) $(id).addEventListener('input', () => { libraryPage = 0; renderLibrary(); });
   $('dl-download-filter').addEventListener('input', () => {
@@ -620,18 +794,26 @@
     clearTimeout(historyTimer);
     historyTimer = setTimeout(() => loadHistory(true).catch(error), 150);
   });
-  $('dl-enable').addEventListener('click', async () => {
-    const granted = await chrome.permissions.request({ permissions: ['downloads'] }).catch(() => false);
-    if (granted) await chrome.storage.local.set({ hclDownloadsExperimental: true });
-    else text('dl-message', 'Permission declined. Your library is still available.');
-    await refresh(true).catch(error);
-  });
+  click('dl-enable', enableManager);
   click('dl-disable', async () => {
     await chrome.storage.local.set({ hclDownloadsExperimental: false });
     await chrome.permissions.remove({ permissions: ['downloads'] });
     await refresh(true);
   });
-  click('dl-open-humble', () => chrome.tabs.create({ url: 'https://www.humblebundle.com/home/library' }));
+  click('dl-open-humble', openHumble);
+  click('dl-resolve-start', () => resolveStart?.());
+  click('dl-prepare-cancel', async () => {
+    if (!preparing?.started) return;
+    const expectedAccount = preparing.account;
+    preparing = null;
+    await request('discovery-command', {action: 'cancel', expectedAccount});
+    startIssue = 'File check cancelled. Prepare a new plan to continue.';
+    await refresh();
+  });
+  click('dl-prepare-resume', async () => {
+    if (preparing?.started) await request('discovery-command', {action: 'resume', expectedAccount: preparing.account});
+    await refresh();
+  });
   click('dl-confirm-account', async () => {
     await request('confirm-provider-account', {expectedAccount: account(), confirmed: true});
     text('dl-message', 'Account confirmation saved. Resume the file check, or retry the waiting download.');
@@ -659,13 +841,16 @@
   for (const id of Object.values(fields).concat('dl-org-root', 'dl-org-strip')) $(id).addEventListener('input', () => {
     $('dl-org-preset').value = 'custom'; invalidate(); schedulePreview();
   });
-  for (const id of ['dl-mode', 'dl-supplemental', 'dl-redownload', ...Object.keys(D.DEFAULT_POLICY.preferences).map(x => 'dl-format-' + x)]) $(id).addEventListener('input', invalidate);
+  for (const id of ['dl-mode', 'dl-supplemental', 'dl-redownload']) $(id).addEventListener('input', invalidate);
   click('dl-org-save', async () => {
     await request('policy-set', { organization: organization(), formats: formats(), expectedAccount: account() });
     text('dl-message', 'Download preferences saved.');
   });
-  click('dl-plan', buildPlan);
-  click('dl-start', start);
+  click('dl-plan', async () => {
+    await preparePlan();
+    if (plan) $('dl-plan-heading').focus();
+  });
+  $('dl-start').addEventListener('click', () => { start().catch(error); });
   click('dl-pause-all', () => command('pause-all'));
   click('dl-resume-all', () => command('resume-all'));
   click('dl-safety-reset', () => { if (confirm('Continue after reviewing your browser’s downloads?')) return command('reset-safety-stop'); });
@@ -690,13 +875,19 @@
   let inventoryTimer;
   chrome.storage.onChanged?.addListener((changes, namespace) => {
     if (namespace === 'local' && (changes.humbleAccountId || changes.libraryEntitlements || changes.humbleProfileLabel)) {
-      if (changes.humbleAccountId) { generation++; invalidate(); }
+      if (changes.humbleAccountId) { generation++; preparing = null; invalidate(); }
       clearTimeout(inventoryTimer);
       inventoryTimer = setTimeout(() => loadInventory().catch(error), changes.humbleAccountId ? 0 : 300);
     }
   });
   globalThis.HumbleDownloadManager = Object.freeze({
     request, account, showView, enabled: () => enabled(),
+    async prepareNewBackup() {
+      selected.clear(); overrides.clear();
+      selectRows((inventory?.purchases ?? []).map(p => ({p, items: p.items})));
+      await showView('library');
+      await preparePlan();
+    },
     // Plans an incremental backup for the whole eligible library (or the current selection).
     async planIncremental(options, { wholeLibrary = true } = {}) {
       if (wholeLibrary) { selected.clear(); overrides.clear(); for (const p of inventory?.purchases ?? []) choose(p, p.items, true); }

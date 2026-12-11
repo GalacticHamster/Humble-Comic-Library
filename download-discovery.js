@@ -17,7 +17,7 @@
   const DEFAULTS = Object.freeze({ batch: 25, spacingMs: 1500, maxAttempts: 3, backoffMs: Object.freeze([60000, 300000, 1800000]), staleMs: 30 * 24 * 3600000 });
   // Conditions that concern the provider as a whole: discovery pauses instead of failing purchases.
   const PROVIDER_WIDE = new Set(['provider-unavailable', 'signin', 'account', 'account-unavailable', 'incompatible', 'rate-limited', 'library-sync']);
-  const MODES = ['new', 'stale', 'retry', 'all', 'selected'];
+  const MODES = ['new', 'stale', 'retry', 'all', 'selected', 'prepare'];
   // Item outcomes that a later read would not change: the provider lists no file for the item (keys or
   // external delivery only), or the item is not accessible (gifted, revoked, temporary). A purchase whose
   // only gaps are these is complete; a retry never reads it again (a stale refresh still does).
@@ -60,10 +60,13 @@
       const t0 = now(), wanted = purchaseIds ? new Set(purchaseIds) : null;
       return db.tx(['purchases', 'control'], 'readwrite', async t => {
         const c = await controlOf(t, accountId); let marked = 0;
+        if (mode === 'prepare' && (!wanted?.size || await t.count('purchases', { index: 'status', prefix: [accountId, 'pending'] }))) {
+          return { marked: 0, busy: true };
+        }
         for (const p of purchases) {
           if (wanted && !wanted.has(p.purchaseId)) continue;
           const r = await t.get('purchases', [accountId, p.purchaseId]);
-          const include = mode === 'all' || mode === 'selected' || (mode === 'new' && !r) || (mode === 'stale' && (!r || !r.observedAt || t0 - Date.parse(r.observedAt) > config.staleMs)) || (mode === 'retry' && r && (r.status === 'failed' || r.status === 'partial' && unresolvedItems(r.items)));
+          const include = mode === 'all' || mode === 'selected' || (mode === 'prepare' && !r?.observedAt && r?.status !== 'failed') || (mode === 'new' && !r) || (mode === 'stale' && (!r || !r.observedAt || t0 - Date.parse(r.observedAt) > config.staleMs)) || (mode === 'retry' && r && (r.status === 'failed' || r.status === 'partial' && unresolvedItems(r.items)));
           if (!include || r?.status === 'pending') continue;
           await t.put('purchases', { ...(r ?? { accountId, purchaseId: p.purchaseId, observedAt: null, items: [], redeemElsewhere: 0, unparsed: 0 }), purchaseTitle: p.title ?? r?.purchaseTitle ?? null,
             status: 'pending', previous: r?.status ?? null, order: ++c.order, attempts: 0, nextAttemptAt: null, error: null });

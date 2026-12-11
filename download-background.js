@@ -336,7 +336,7 @@
       const p = inv.purchases.find(p => p.purchaseId === purchaseId);
       if (!p?.items.some(i => i.itemId === itemId && i.admitted)) return [];
       const rows = await db.tx(['files'], 'readonly', t => t.query('files', { index: 'purchase', prefix: [inv.accountId, purchaseId] }));
-      return rows.filter(f => f.itemId === itemId && H.sameScope(inv.scope, f.providerRef)).map(f => ({ fileKey: f.fileKey, fileName: f.fileName, expectedSize: f.expectedSize, format: f.format, stale: Boolean(f.staleSince) }));
+      return rows.filter(f => f.itemId === itemId && H.sameScope(inv.scope, f.providerRef)).map(f => ({ fileKey: f.fileKey, fileName: f.fileName, expectedSize: f.expectedSize, format: f.format, contentType: f.contentType, supplemental: f.supplemental, stale: Boolean(f.staleSince) }));
     },
     // Reads one purchase now.
     async metadata({ discovery }, { purchaseId }) {
@@ -348,14 +348,14 @@
       const r = result.record;
       return { ok: true, purchaseTitle: r.purchaseTitle, items: r.items, files: r.files.length, redeemElsewhere: r.redeemElsewhere };
     },
-    // Background discovery: mode new | stale | retry | all | selected (with purchaseIds).
+    // Background discovery also accepts a scoped prepare request from plan review.
     async discover({ discovery }, { mode = 'new', purchaseIds = null, expectedAccount }) {
       const inv = H.inventory(await state());
       if (!inv.scope) throw Error('Sync your Humble Library first.');
       if (expectedAccount !== undefined && expectedAccount !== inv.accountId) throw Error('The saved account changed. Review the selection again.');
       if (purchaseIds !== null && !keyList(purchaseIds, 2000)) throw Error('Choose up to 2,000 purchases.');
       const r = await discovery.start(inv.accountId, inv.purchases.filter(p => p.items.some(i => i.admitted)).map(p => ({ purchaseId: p.purchaseId, title: p.title })), { mode, purchaseIds });
-      discovery.run(); schedule('soon');
+      if (!r.busy && (mode !== 'prepare' || r.marked)) { discovery.run(); schedule('soon'); }
       return r;
     },
     async 'discovery-command'({ discovery }, { action, expectedAccount }) {
@@ -682,7 +682,7 @@
       // Checksum evidence: verified by the latest check (calculated then, or reused within the same
       // folder selection), or only by an earlier check that the latest one did not repeat.
       const out = { scope: purchaseIds ? 'selected-purchases' : 'whole-library', purchases: native.length, files: chosen.length, excludedByFormat: plan.excluded.length, categories: {}, bytes: {}, unknownSize: 0,
-        evidence: { checksumVerified: 0, checksumFresh: 0, checksumReused: 0, checksumEarlierOnly: 0, sizeMatched: 0, recordedCompletion: 0, imported: 0 } };
+        evidence: { checksumVerified: 0, checksumFresh: 0, checksumReused: 0, checksumEarlierOnly: 0, sizeMatched: 0, located: 0, recordedCompletion: 0, imported: 0 } };
       for (const k of chosen) {
         const c = cats.get(k), f = byKey.get(k);
         out.categories[c.category] = (out.categories[c.category] ?? 0) + 1;
@@ -692,6 +692,7 @@
         if (v?.checksum?.result === 'match') { out.evidence.checksumVerified++; if (v.method === 'reused') out.evidence.checksumReused++; else out.evidence.checksumFresh++; }
         else if (v?.earlier?.expected && v.earlier.expected === f.checksums?.[v.earlier.algorithm]?.toLowerCase()) out.evidence.checksumEarlierOnly++;
         if (c.verification?.size === 'match') out.evidence.sizeMatched++;
+        if (v?.state === 'located') out.evidence.located++;
         if (c.history) out.evidence.recordedCompletion++;
         if (c.imported) out.evidence.imported++;
       }

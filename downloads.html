@@ -17,22 +17,19 @@
     <div><a href="options.html">Humble Library</a><h1>Download Manager</h1><p id="dl-account"></p></div>
     <button id="dl-open-humble" class="secondary" type="button">Open Humble Library</button>
   </header>
-  <section aria-labelledby="dl-setup-heading" id="dl-setup">
-    <h2 id="dl-setup-heading">Browser permission</h2>
-    <p id="dl-permission" role="status">Checking download permission…</p>
-    <p id="dl-permission-help">Allow downloads to start selected files and monitor, pause, resume or cancel Humble Library transfers. The browser permission covers downloads generally. This extension manages only its own transfers.</p>
-    <div class="actions"><button id="dl-enable" type="button" hidden>Allow downloads</button><button id="dl-disable" class="secondary" type="button" hidden>Turn off downloads</button></div>
-    <p id="dl-provider" role="status"></p>
+  <section aria-labelledby="dl-setup-heading" id="dl-setup" hidden>
+    <h2 id="dl-setup-heading">Download Manager beta</h2>
+    <p>Enable the manager to check and prepare files from your signed-in Humble Library. Your browser will ask for permission when you first start downloads.</p>
+    <button id="dl-enable" type="button">Enable Download Manager</button>
+  </section>
+  <div class="dl-notices">
+    <p id="dl-provider" role="status" hidden></p>
     <div id="dl-account-confirmation" hidden>
       <p>Humble could not identify the account on this purchase page. If you’re signed in to the same Humble account as this saved library, confirm it once, then resume the check.</p>
       <button id="dl-confirm-account" type="button">Confirm same Humble account</button>
     </div>
-    <p id="dl-migration" role="status"></p>
-    <details class="settings-help"><summary>How downloads work</summary><p>Keep a signed-in Humble Library tab available so the manager can request short-lived download links. File transfers continue when this manager closes. Humble Library keeps no signed links in its own records. Your browser manages its native download history separately.</p>
-      <button id="dl-forget-account" class="secondary" type="button">Forget download account confirmation</button>
-      <button id="dl-report" class="secondary" type="button">Save compatibility report</button><p id="dl-report-status" role="status"></p>
-    </details>
-  </section>
+    <p id="dl-migration" role="status" hidden></p>
+  </div>
   <nav aria-label="Download Manager" class="dl-navigation">
     <button type="button" data-view="library" aria-controls="dl-library" aria-pressed="true">Select content</button>
     <button type="button" data-view="preferences" aria-controls="dl-preferences" aria-pressed="false">Preferences</button>
@@ -43,6 +40,14 @@
   <p id="dl-message" role="status"></p>
   <section id="dl-library" aria-labelledby="dl-library-heading">
     <h2 id="dl-library-heading">Select content</h2>
+    <div class="dl-selection-bar">
+      <p id="dl-selection" role="status"></p>
+      <div class="actions"><button id="dl-plan" type="button">Prepare download plan</button><button id="dl-start" type="button" disabled>Start selected downloads</button></div>
+      <p id="dl-start-status" role="status">Select a title or purchase, then prepare a plan.</p>
+      <div class="actions"><button id="dl-prepare-cancel" class="secondary" type="button" hidden>Cancel file check</button>
+      <button id="dl-prepare-resume" class="secondary" type="button" hidden>Resume file check</button>
+      <button id="dl-resolve-start" class="secondary" type="button" hidden></button></div>
+    </div>
     <p id="dl-inventory-status" role="status"></p>
     <div class="dl-fields">
       <label>Search titles or purchases <input id="dl-search" type="search" maxlength="200"></label>
@@ -52,27 +57,23 @@
       <label>Sort <select id="dl-sort"><option value="title">Purchase name</option><option value="newest">Recent purchase date</option></select></label>
     </div>
     <div class="actions">
-      <button type="button" class="secondary" id="dl-select-page">Select this page</button><button type="button" class="secondary" id="dl-select-filtered">Select all filtered titles</button>
-      <button type="button" class="secondary" id="dl-select-all">Select entire eligible library</button><button type="button" class="secondary" id="dl-clear-selection">Clear selection</button>
+      <button type="button" class="secondary" id="dl-select-page">Select all visible</button><button type="button" class="secondary" id="dl-select-filtered">Select all matching filters</button>
+      <button type="button" class="secondary" id="dl-select-all">Select entire library</button><button type="button" class="secondary" id="dl-clear-selection">Clear selection</button>
     </div>
-    <p id="dl-selection" role="status"></p>
     <div id="dl-purchases"></div><div id="dl-purchase-pages" class="actions dl-pages"></div>
-    <details class="settings-help" id="dl-discovery"><summary>Check file availability</summary>
+    <details class="settings-help" id="dl-discovery"><summary>Advanced file checks</summary>
       <p>Checking file information uses the saved Humble Library. It starts no file transfers.</p>
       <div class="actions"><button id="dl-load" type="button">Check selected purchases</button><button id="dl-discover-new" class="secondary" type="button">Check new purchases</button></div>
       <div class="actions"><label>Other purchases to check <select id="dl-discover-scope"><option value="stale">Earlier file information</option><option value="retry">Unsuccessful checks</option><option value="all">Entire eligible library</option></select></label><button id="dl-discover-scope-check" class="secondary" type="button">Check these purchases</button></div>
-      <div class="actions"><button class="secondary" data-discover="stale" type="button">Refresh older information</button><button class="secondary" data-discover="retry" type="button">Retry unsuccessful checks</button><button class="secondary" data-discover="all" type="button">Check entire library</button></div>
       <div class="actions"><button id="dl-discover-pause" class="secondary" type="button">Pause checking</button><button id="dl-discover-resume" class="secondary" type="button">Resume checking</button><button id="dl-discover-cancel" class="secondary" type="button">Cancel checking</button></div>
       <p id="dl-load-status" role="status"></p>
     </details>
     <section aria-labelledby="dl-plan-heading">
-      <h3 id="dl-plan-heading">Download plan</h3>
-      <div class="actions"><button id="dl-plan" type="button">Review download plan</button><label><input id="dl-redownload" type="checkbox"> Allow new copies of completed files</label></div>
+      <h3 id="dl-plan-heading" tabindex="-1">Download plan</h3>
+      <label><input id="dl-redownload" type="checkbox"> Allow new copies of completed files</label>
       <p id="dl-plan-summary" role="status"></p>
-      <div id="dl-plan-list"></div><div id="dl-plan-pages" class="actions dl-pages"></div>
+      <div id="dl-plan-list"></div>
       <details class="settings-help" id="dl-unresolved-box" hidden><summary id="dl-unresolved-summary">Files to check</summary><ul id="dl-unresolved"></ul></details>
-      <button id="dl-start" type="button" disabled>Start selected downloads</button>
-      <p id="dl-start-status" role="status"></p>
     </section>
   </section>
   <section id="dl-preferences" aria-labelledby="dl-org-heading" hidden>
@@ -99,6 +100,12 @@
     <p id="dl-org-status" role="status"></p>
     <ul id="dl-org-list"></ul>
     <button id="dl-org-save" type="button">Save preferences</button>
+    <details class="settings-help"><summary>Download Manager settings and diagnostics</summary>
+      <p>Keep a signed-in Humble Library tab open. Transfers continue when you close the manager. The browser keeps its own download history.</p>
+      <button id="dl-disable" class="secondary" type="button">Turn off Download Manager</button>
+      <button id="dl-forget-account" class="secondary" type="button">Forget download account confirmation</button>
+      <button id="dl-report" class="secondary" type="button">Save compatibility report</button><p id="dl-report-status" role="status"></p>
+    </details>
   </section>
   <section id="dl-activity" aria-labelledby="dl-queue-heading" hidden>
     <h2 id="dl-queue-heading">Download activity</h2>
@@ -128,24 +135,34 @@
   </section>
   <section id="dl-backup" aria-labelledby="dl-backup-heading" hidden>
     <h2 id="dl-backup-heading">Backup</h2>
-    <p>Check a backup folder you already have, keep your download history when you move to another browser or computer, and download only what your backup is missing. Checking reads files on this computer only and never changes, moves or deletes them.</p>
-    <h3>Backup location</h3>
+    <div class="dl-backup-choices" role="group" aria-label="Backup workflow">
+      <button type="button" class="secondary" data-backup-mode="create" aria-pressed="false">Create a new backup</button>
+      <button type="button" class="secondary" data-backup-mode="update" aria-pressed="false">Update an existing backup</button>
+      <button type="button" class="secondary" data-backup-mode="verify" aria-pressed="false">Verify an existing backup</button>
+    </div>
+    <div id="dl-backup-create" hidden>
+      <p>Choose a destination in your browser’s download settings. Then review a plan for your eligible library. Files you already downloaded in this browser are skipped unless you choose new copies.</p>
+      <button id="dl-backup-create-plan" type="button">Prepare a library download plan</button>
+    </div>
+    <div id="dl-backup-check" hidden>
+    <h3>Choose the folder to check</h3>
+    <p>Checking reads this folder only. It cannot change the folder where your browser saves downloads.</p>
     <div class="dl-fields">
       <label>Location <select id="dl-backup-location"></select></label>
-      <label>Name for a new backup folder <input id="dl-backup-label" type="text" maxlength="80" placeholder="e.g. External drive"></label>
+      <label id="dl-backup-label-field" hidden>Name for this backup <input id="dl-backup-label" type="text" maxlength="80" placeholder="e.g. External drive"></label>
     </div>
     <p id="dl-backup-location-status" role="status"></p>
-    <h3>Check a backup folder</h3>
-    <p>Choose the folder that holds your Humble files: the whole backup, the Humble Library folder, one category, or one purchase folder. Only that folder is read.</p>
     <div class="dl-fields">
       <label>How thoroughly <select id="dl-backup-level">
         <option value="quick">Quick: find files and compare sizes</option>
-        <option value="uncertain">Confirm uncertain matches with checksums</option>
         <option value="full">Full: compare checksums for every file</option>
-        <option value="force">Full, ignoring earlier checks</option>
+        <optgroup label="Advanced checks">
+          <option value="uncertain">Verify only uncertain matches</option>
+          <option value="force">Recalculate all checksums</option>
+        </optgroup>
       </select></label>
     </div>
-    <p class="dl-muted" id="dl-backup-level-help">A quick check reads only names and sizes. A full check reads every file to compare Humble’s published checksums, which can take hours for a large backup.</p>
+    <p class="dl-muted" id="dl-backup-level-help">Quick checks use names and sizes. Choose Full to verify file contents against Humble’s available checksums. Full checks take longer.</p>
     <div class="actions"><button id="dl-backup-pick" type="button">Choose folder and check</button><button id="dl-backup-again" class="secondary" type="button" hidden>Check the same folder again</button><button id="dl-backup-cancel" class="secondary" type="button" hidden>Cancel check</button></div>
     <input id="dl-backup-input" type="file" webkitdirectory multiple hidden>
     <p id="dl-backup-progress" role="status" aria-live="polite"></p><progress id="dl-backup-bar" hidden aria-label="Backup check progress"></progress>
@@ -153,7 +170,7 @@
       <h3 id="dl-backup-review-heading">Review the results</h3>
       <p id="dl-backup-review-summary" role="status"></p>
       <p id="dl-backup-destination" class="dl-warning" hidden></p>
-      <fieldset id="dl-backup-coverage">
+      <details class="settings-help" id="dl-backup-coverage-panel"><summary>Which files should be in this folder?</summary><fieldset id="dl-backup-coverage" class="dl-vertical">
         <legend>What should this folder contain?</legend>
         <p class="dl-muted">A file counts as missing only if this folder is meant to hold it. Until you say so, files not found are “not known to be here”.</p>
         <label><input type="radio" name="dl-backup-coverage" value="partial" checked> Some of my library; I don’t know exactly what (nothing is marked missing)</label>
@@ -162,35 +179,40 @@
         <div id="dl-backup-coverage-types" class="dl-inline"></div>
         <label><input type="radio" name="dl-backup-coverage" value="complete"> Everything expected in the recognized place</label>
         <label><input type="checkbox" id="dl-backup-coverage-all-formats"> Every format, not only my preferred formats</label>
-      </fieldset>
-      <div id="dl-backup-folders" hidden>
+      </fieldset></details>
+      <details id="dl-backup-folders" class="settings-help" hidden><summary>Use the same folder names for new downloads</summary>
         <p id="dl-backup-folders-summary"></p>
         <label><input type="checkbox" id="dl-backup-keep-folders"> Use these folder names for future downloads of these purchases</label>
         <label><input type="checkbox" id="dl-backup-keep-layout"> Also organize future downloads in this layout</label>
-      </div>
-      <div id="dl-backup-review-list"></div><div id="dl-backup-review-pages" class="actions dl-pages"></div>
+      </details>
+      <details class="settings-help"><summary>File results and discrepancies</summary><div id="dl-backup-review-list"></div><div id="dl-backup-review-pages" class="actions dl-pages"></div></details>
       <div class="actions"><button id="dl-backup-apply" type="button">Save these results</button><button id="dl-backup-discard" class="secondary" type="button">Discard</button></div>
     </section>
     <h3>Backup summary</h3>
-    <div class="actions"><button id="dl-backup-summary-refresh" class="secondary" type="button">Update summary</button></div>
-    <p id="dl-backup-summary" role="status"></p><ul id="dl-backup-summary-list"></ul>
+    <p id="dl-backup-summary" role="status"></p>
+    <ul id="dl-backup-totals" class="dl-totals"></ul>
+    <details class="settings-help"><summary>Summary breakdown</summary><ul id="dl-backup-summary-list"></ul><button id="dl-backup-summary-refresh" class="secondary" type="button">Refresh summary</button></details>
+    <div id="dl-backup-update-plan" hidden>
     <h3>Download what the backup needs</h3>
-    <fieldset class="dl-fields"><legend>Include</legend>
       <label><input type="checkbox" data-include="new" checked> New and not yet downloaded files</label>
-      <label><input type="checkbox" data-include="repair"> Files missing from the checked folder</label>
+      <label><input type="checkbox" data-include="repair" checked> Files confirmed missing from the checked folder</label>
+    <details class="settings-help"><summary>Replacement and history options</summary><fieldset class="dl-vertical"><legend>Also include</legend>
       <label><input type="checkbox" data-include="replace"> Files present but different from Humble’s listing (Humble’s listed size or checksum may be out of date; a new copy is kept beside yours)</label>
       <label><input type="checkbox" data-include="updates"> Files Humble changed since your copy (kept beside the old one)</label>
       <label><input type="checkbox" data-include="retry"> Files that did not finish before</label>
       <label><input type="checkbox" id="dl-backup-trust"> Count imported history as downloaded (without checking a folder)</label>
-    </fieldset>
+    </fieldset></details>
     <p class="dl-muted">Downloads go to the browser’s download directory, which may differ from the folder you checked. Nothing starts until you review the plan and select Start.</p>
-    <div class="actions"><button id="dl-backup-plan" type="button">Review backup plan</button></div>
-    <h3>Download history</h3>
+    <div class="actions"><button id="dl-backup-plan" type="button">Prepare backup download plan</button></div>
+    </div>
+    </div>
+    <details class="settings-help"><summary>Import or export download history</summary>
     <p>A history file lists the files you downloaded or verified, with no download links or sign-in details. Importing one records it as history from elsewhere: it never proves the files are on this computer.</p>
     <div class="actions"><button id="dl-history-export" class="secondary" type="button">Export download history</button><label class="secondary-button">Import download history <input id="dl-history-import" type="file" accept=".json,application/json"></label></div>
     <p id="dl-history-port-status" role="status"></p>
     <div id="dl-history-import-review" hidden><ul id="dl-history-import-list"></ul>
       <div class="actions"><button id="dl-history-import-apply" type="button">Import history</button><button id="dl-history-import-cancel" class="secondary" type="button">Cancel</button></div></div>
+    </details>
   </section>
 </main>
 <script src="download-store.js"></script><script src="download-paths.js"></script><script src="download-core.js"></script><script src="download-backup.js"></script><script src="download-backup-access.js"></script><script src="downloads.js"></script><script src="downloads-backup.js"></script>
