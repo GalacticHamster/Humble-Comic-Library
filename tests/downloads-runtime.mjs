@@ -18,6 +18,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), firefox = p
 const manager = process.argv.includes('--manager'), evidence = process.argv.includes('--evidence');
 const planOnly = process.argv.includes('--plan-only');
 const workflows = process.argv.includes('--workflows');
+const phase6g = process.argv.includes('--phase6g');
 // --backup: the Backup view against a synthetic existing backup in a disposable folder.
 const backup = process.argv.includes('--backup'), scale = process.argv.includes('--scale');
 // --humble (Chrome): the real content script on an intercepted https://www.humblebundle.com page signs the files.
@@ -81,7 +82,7 @@ const temporary = await mkdtemp(join(tmpdir(), 'hcl-downloads-test-')), profile 
 await mkdir(profile); await mkdir(stage); await mkdir(downloads); await mkdir(extension);
 let child, driver;
 const checksSource = await readFile(join(root, 'tests/downloads-runtime-checks.js'), 'utf8');
-const scaleArg = process.argv.indexOf('--scale-files'), config = {port, slowSize: SLOW, firefox, workflows, scaleFiles: scaleArg > 0 ? Number(process.argv[scaleArg + 1]) : 16500};
+const scaleArg = process.argv.indexOf('--scale-files'), config = {port, slowSize: SLOW, firefox, workflows, phase6g, scaleFiles: scaleArg > 0 ? Number(process.argv[scaleArg + 1]) : 16500};
 // A synthetic backup in the reference backup tool's layout, inside this run's disposable folder.
 const backupDir = join(temporary, 'HumbleBundles_New');
 if (backup) {
@@ -128,6 +129,12 @@ try {
   }
   await replaceOnce('download-humble.js', 'const TEST_ORIGINS = Object.freeze([]);', `const TEST_ORIGINS = Object.freeze(['http://127.0.0.1:${port}']);`);
   if (!humble) await replaceOnce('download-background.js', 'const TEST_PROVIDER = false;', 'const TEST_PROVIDER = true;');
+  if (phase6g) {
+    // Keep the disposable observer page alive across the reset so it can inspect the installed
+    // worker's deletion result and both databases. The worker and production reset are unchanged.
+    await replaceOnce('downloads.js', "if (namespace === 'local' && changes.hclDownloadDataClearedAt) { if (!deleting) location.reload(); return; }",
+      "if (namespace === 'local' && changes.hclDownloadDataClearedAt) return;");
+  }
   if (!firefox) {
     // Chrome cannot accept an optional-permission prompt headlessly; the test package requests it at install.
     const m = JSON.parse(await readFile(join(extension, 'manifest.json'), 'utf8'));
@@ -149,13 +156,14 @@ try {
   }
   async function workflowEvidence(capture) {
     if (!evidence) return;
-    const out = join(root, 'audit-artifacts/download-management/phase7-usability');
+    const out = join(root, 'audit-artifacts/download-management', phase6g ? 'phase6g' : 'phase7-usability');
     await mkdir(out, {recursive: true});
     for (const phase of ['workflow-library-preview', 'workflow-backup', 'manager-scale']) {
       for (const c of (await phaseRunner(phase)).checks) log(c);
       await writeFile(join(out, (firefox ? 'firefox-' : 'chrome-') + phase + '.png'), Buffer.from(await capture(), 'base64'));
     }
     for (const c of (await phaseRunner('manager-zoom')).checks) log(c);
+    if (phase6g) for (const c of (await phaseRunner('workflow-clear-data')).checks) log(c);
   }
   const isLaunch = (url, selection) => {
     const parsed = new URL(url);

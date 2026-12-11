@@ -36,7 +36,7 @@ test('the five layouts', () => {
   assert.equal(path('bundle'), `Humble Library/${folder}/Astro City Volume 1.pdf`);
   assert.equal(path('year-type-bundle'), `Humble Library/2026/Comics/${folder}/Astro City Volume 1.pdf`);
   assert.equal(path('type-bundle-title'), `Humble Library/Comics/${folder}/Astro City Volume 1/Astro City Volume 1.pdf`);
-  assert.equal(path('type'), 'Humble Library/Comics/Astro City Volume 1.pdf');
+  assert.match(path('type'), /^Humble Library\/Comics\/Astro City Volume 1 \[[0-9a-f]{14}\]\.pdf$/u);
 });
 test('date formats, the literal calendar date, and unknown dates', () => {
   const d = P.calendarDate('2026-10-28T23:59:59.999Z');
@@ -77,7 +77,7 @@ test('distinct files with one name stay distinct and stable whatever else is pla
   const policy = P.normalizeOrganization({}), all = P.purchasePaths({files: [a, b, c], purchase: ASTRO, policy, folder: 'B'}).paths;
   assert.equal(new Set(all.values()).size, 3, 'no two files share a path');
   assert.equal(all.get(a.fileKey).split('/').at(-2), 'Issue One'); assert.equal(all.get(b.fileKey).split('/').at(-2), 'Issue Two');
-  assert.match(all.get(c.fileKey), /Issue One\/issue \[[0-9a-f]{6}\]\.cbz$/u);
+  assert.match(all.get(c.fileKey), /Issue One\/issue \[[0-9a-f]{14}\]\.cbz$/u);
   // Order of input never changes the result.
   assert.deepEqual([...P.purchasePaths({files: [c, b, a], purchase: ASTRO, policy, folder: 'B'}).paths].sort(), [...all].sort());
 });
@@ -89,9 +89,18 @@ test('unsafe names: reserved device names, traversal, invalid characters, traili
   const long = {title: 'A very long bundle title '.repeat(12), purchasedAt: '2026-01-02'}, policy = P.normalizeOrganization({date: 'YYYY-MM-DD'});
   const folder = P.bundleFolder(long, policy), f = file(1, {fileName: 'x'.repeat(140) + '.pdf', itemTitle: 'T'.repeat(90)});
   const path = P.purchasePaths({files: [f], purchase: long, policy: P.normalizeOrganization({date: 'YYYY-MM-DD', layout: 'type-bundle-title'}), folder}).paths.get(f.fileKey);
-  assert([...path].length <= P.LIMITS.path, path.length); assert(path.endsWith('x'.repeat(10) + '.pdf'), 'the file name is kept'); assert(path.startsWith('Humble Library/Comics/2026-01-02 '));
+  assert([...path].length <= P.LIMITS.path, path.length); assert.match(path, /\/x{10,}.*\.pdf$/u, 'the readable stem and extension are retained'); assert(path.startsWith('Humble Library/Comics/2026-01-02 '));
   // A useful title within the limits is not cut short.
   assert.equal(P.bundleFolder({title: 'B'.repeat(90), purchasedAt: null}, P.normalizeOrganization({})), 'B'.repeat(90));
+});
+test('a long custom root and long common stems fit without losing distinct files or extensions', () => {
+  const policy = P.normalizeOrganization({layout: 'type-bundle-title', root: 'Backup library '.repeat(20)});
+  const a = file(1, {fileName: 'Same very long name '.repeat(10) + 'A.pdf', itemTitle: 'Large title '.repeat(10)});
+  const b = file(2, {fileName: 'Same very long name '.repeat(10) + 'B.pdf', itemTitle: a.itemTitle});
+  const paths = P.purchasePaths({files: [a, b], purchase: ASTRO, policy, folder: 'Very long purchase '.repeat(10)}).paths;
+  assert.equal(paths.size, 2);
+  assert.equal(new Set(paths.values()).size, 2);
+  for (const path of paths.values()) assert(P.validRelativePath(path) && path.endsWith('.pdf'), path);
 });
 test('policies are validated; folder-affecting settings decide the policy key, file naming does not', () => {
   assert.throws(() => P.normalizeOrganization({layout: 'everything'})); assert.throws(() => P.normalizeOrganization({date: 'DD/MM'})); assert.throws(() => P.normalizeOrganization({root: '..'}));

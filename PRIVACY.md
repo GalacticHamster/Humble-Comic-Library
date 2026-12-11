@@ -54,10 +54,19 @@ An already saved GL feed remains after unlinking, clearing or uninstalling HB. R
 
 - **storage** saves library data, preferences, account relationships, and local working state.
 - **unlimitedStorage** allows large browser-local libraries and purchase histories to exceed the normal extension-storage quota. It adds no website access or remote storage. Available disk space and browser-wide storage limits can still cause saves to fail; the existing saved library is retained when a save fails.
-- **alarms** schedules background purchase-synchronization work and retries.
+- **alarms** schedules background purchase synchronization, Download Manager work and retries.
+- Optional **downloads** starts reviewed Download Manager transfers, tracks their progress and result, and can show a completed file in its folder. The browser asks for it when you first start downloads.
 - Content-script access to Humble pages reads listings, runs the user-started Library sync, and shows overlays.
 
 ## Retention and deletion
+
+### Download Manager beta
+
+When enabled, the Download Manager reads purchase-specific file listings and the download action from Humble through the signed-in tab. After a plan is approved, it requests a short-lived signed link for the selected file and passes the link to the browser's download API. Humble and its delivery service receive those requests. The extension keeps file identities, provider-relative file references, titles, formats, sizes, checksums, download preferences, queue state, and completion records locally. A record may include the intended relative path, the name assigned by the browser, and a native download ID used to track it. Signed URLs are not stored in the manager's database or exports. The browser can retain the URLs and file paths in its own download history.
+
+Backup verification reads names, sizes and, when requested, file contents from folders you explicitly choose. The results and relative paths are saved locally. Chrome can keep a folder handle so you can check the same folder again. Portable download-history exports contain file and purchase references, relative paths, completion or verification evidence, and a stable digest derived from the Humble account identifiers. The digest lets another installation recognize the same account and can link exports from that account. Download Manager data is separate from the regular Humble Library backup and is not shared with companion extensions.
+
+**Clear Download Manager data** in Download Manager Preferences asks for confirmation and requires active transfers to finish or be cancelled first. It clears local download metadata, preferences, queued work, history, folder handles and verification results for all saved accounts in this browser. It leaves downloaded files, the browser's own download history, regular library records and any history files you exported in place.
 
 Data remains in the browser until the user replaces it, selects **Clear library** in the extension options, or uninstalls the extension. **Clear library** removes locally stored titles, purchase summaries, provenance, key reminders, import/scan history, custom collection mappings, and pending purchase-navigation requests. Clear library also resets purchase-sync relationships, but does not clear the wishlist, general preferences, or saved companion override. Uninstalling removes extension storage according to the browser's normal behavior. Neither action deletes downloaded backups, browser history, provider records, or data already saved by a companion. These controls are not a secure-erasure guarantee.
 

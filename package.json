@@ -5,7 +5,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests",
+    "test": "node scripts/run-tests.mjs",
     "browser-check": "node tests/browser.mjs",
     "package": "powershell -ExecutionPolicy Bypass -Command \"& ./scripts/package-release.ps1 -Target Chrome\"",
     "package:firefox": "powershell -ExecutionPolicy Bypass -Command \"& ./scripts/package-release.ps1 -Target Firefox\"",

@@ -83,6 +83,11 @@
     p.preferences = Object.fromEntries(Object.entries(object(p.preferences) ? p.preferences : {}).filter(([k]) => CONTENT_TYPES.has(k)).map(([k, v]) => [k, formats(v)]));
     p.selectedFormats = formats(p.selectedFormats);
     p.keepAllPreferred = Array.isArray(p.keepAllPreferred) ? p.keepAllPreferred.filter(k => CONTENT_TYPES.has(k)) : [];
+    p.formatModes = Object.fromEntries(Object.keys(EDITIONS).flatMap(type => {
+      const mode = object(raw?.formatModes) && raw.formatModes[type];
+      return ['preferred', 'selected', 'all'].includes(mode) ? [[type, mode]] : [];
+    }));
+    p.duplicatePurchases = p.duplicatePurchases === 'separate' ? 'separate' : 'skip-identical';
     p.supplemental = p.supplemental !== false; p.redownload = p.redownload === true;
     delete p.layout;
     return p;
@@ -94,16 +99,22 @@
     const main = files.filter(f => !f.supplemental), extra = files.filter(f => f.supplemental);
     const type = main[0]?.contentType, editions = EDITIONS[type];
     const formats = [...new Set(main.map(f => f.format))];
+    const explicit = policy.formatModes?.[type];
+    const mode = explicit ?? policy.mode;
     let keep;
-    if (policy.mode === 'all') keep = new Set(formats);
-    else if (policy.mode === 'selected') keep = new Set(formats.filter(f => policy.selectedFormats.includes(f)));
+    if (mode === 'all') keep = new Set(formats);
+    else if (mode === 'selected') {
+      const wanted = explicit ? policy.preferences[type] ?? [] : policy.selectedFormats;
+      keep = new Set(formats.filter(f => wanted.includes(f) || explicit && !editions.has(f)));
+      if (explicit && !formats.some(f => wanted.includes(f) && editions.has(f)) && formats.some(f => editions.has(f))) notes.push('no-selected-format');
+    }
     else {
       const prefs = policy.preferences[type] ?? [];
       const alternatives = editions ? formats.filter(f => editions.has(f)) : formats;
       const companions = editions ? formats.filter(f => !editions.has(f)) : [];
       const available = prefs.filter(f => alternatives.includes(f));
       if (!prefs.length || !available.length) { keep = new Set(formats); if (prefs.length && alternatives.length) notes.push('no-preferred-format'); }
-      else keep = new Set([...(policy.keepAllPreferred.includes(type) ? available : available.slice(0, 1)), ...companions]);
+      else keep = new Set([...(!explicit && policy.keepAllPreferred.includes(type) ? available : available.slice(0, 1)), ...companions]);
       if (companions.length && available.length) notes.push('companion-files-kept');
     }
     for (const f of main) (keep.has(f.format) ? chosen : excluded).push(keep.has(f.format) ? f : { file: f, reason: 'format-not-selected' });
@@ -405,7 +416,7 @@
         // does not silently release them.
         const sessions = await t.query('sessions', {});
         if (active) for (const s of sessions) if (s.status === 'active' && s.accountId !== active) { s.status = 'held'; s.held = { reason: 'account-changed', at: stamp() }; await t.put('sessions', s); }
-        if (m.paused || m.blocked || m.cooldownUntil > t0 || !active || b.tripped) return { claimed: [], pending: true, m };
+        if (m.paused || m.blocked || m.cooldownUntil > t0 || !active || b.tripped) return [];
         const live = new Map(sessions.filter(s => s.status === 'active' && s.accountId === active).map(s => [s.id, s]));
         let running = 0;
         for (const s of ACTIVE) running += (await inState(t, active, s, 50)).length;
@@ -419,13 +430,33 @@
           await t.put('queue', it);
           out.push({ id: it.id, claim: it.claim, snapshot: JSON.parse(JSON.stringify(it)) });
         }
-        return { claimed: out, pending: true, m };
+        return out;
       });
-      try { schedule(claimed.pending && !claimed.m.paused ? 'soon' : null); } catch {}
-      for (const c of claimed.claimed) {
+      try { schedule(); } catch {}
+      for (const c of claimed) {
         if (c.resume) await resumeTransfer(c.resume);
         else acquire(c);
       }
+    }
+    async function nextWake() {
+      if (!api) return null;
+      const active = await account().catch(() => null), at = now();
+      return db.tx(['queue', 'sessions', 'control'], 'readonly', async t => {
+        const sessions = await t.query('sessions', {});
+        const accounts = new Set(sessions.filter(s => s.status !== 'closed').map(s => s.accountId));
+        for (const id of accounts) for (const state of ACTIVE) {
+          if (await t.count('queue', { index: 'state', prefix: [id, state] })) return at;
+        }
+        const live = new Set(sessions.filter(s => s.status === 'active' && s.accountId === active).map(s => s.id));
+        if (!live.size) return null;
+        const m = await control(t, 'queue', QUEUE_DEFAULT), b = await control(t, 'breaker', { tripped: null, events: [] });
+        if (m.paused || m.blocked && m.blocked.reason !== 'library-sync' || b.tripped) return null;
+        let wake = Infinity;
+        for (const state of ['queued', 'retry-wait']) for (const row of await inState(t, active, state, Infinity)) {
+          if (live.has(row.sessionId)) wake = Math.min(wake, Math.max(row.nextAttemptAt ?? at, m.cooldownUntil));
+        }
+        return Number.isFinite(wake) ? wake : null;
+      });
     }
     async function discard(id) { try { await api?.cancel(id); } catch {} }
     async function resumeTransfer(it) {
@@ -517,7 +548,7 @@
         await t.put('queue', it); await t.put('control', { ...m, ...metaPatch });
       };
       if (code === 'signin' || code === 'account' || code === 'account-unavailable') return hold('needs-signin', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
-      if (code === 'provider-unavailable' || code === 'incompatible' || code === 'library-sync') return hold('queued', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
+      if (['provider-unavailable', 'incompatible', 'download-action-unavailable', 'library-sync'].includes(code)) return hold('queued', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
       if (code === 'rate-limited') { const wait = Math.max(config.cooldownMs, int(result.retryAfterMs) ?? 0); return hold('retry-wait', { error: code, nextAttemptAt: now() + wait }, { cooldownUntil: now() + wait }); }
       if (code === 'transient') return retryOrFail(t, it, code);
       move(it, 'unresolved', { error: code }); await t.put('queue', it);
@@ -918,7 +949,7 @@
       return true;
     }
     return {
-      enqueue, pump, changed, command, sessions, sessionCommand, status, unblock, presence, show, history, historyFor, attempts, openFor,
+      enqueue, pump, changed, command, sessions, sessionCommand, status, unblock, presence, show, history, historyFor, attempts, openFor, nextWake,
       reconcile: async () => { reconciled = false; return pump(); },
       setDownloads(next) { api = next ?? null; reconciled = false; },
       get idle() { return !pumping; }, get lastError() { return lastError; }, config

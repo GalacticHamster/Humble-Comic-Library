@@ -132,6 +132,7 @@
             written += JSON.stringify(copy).length; puts++;
           },
           async delete(s, key) { if (mode !== 'readwrite') throw Error('ReadOnlyError'); const st = write(s), enc = encode(key), old = st.rows.get(enc); if (old) { unindex(st, s, old); st.rows.delete(enc); } deletes++; },
+          async clear(s) { if (mode !== 'readwrite') throw Error('ReadOnlyError'); deletes += read(s).rows.size; work.set(s, empty(s)); },
           async query(s, { index: idx, prefix, after, range, limit = Infinity, reverse = false } = {}) {
             const st = read(s), arr = st.order[idx ?? '$'], r = prefix ? prefixRange(prefix, after) : range ?? {};
             let from = r.lower === undefined ? 0 : bound(arr, r.lower, Boolean(r.lowerOpen));
@@ -192,6 +193,7 @@
         get: (s, key) => request(transaction.objectStore(s).get(key)),
         put: (s, value) => { written += JSON.stringify(value).length; puts++; return request(transaction.objectStore(s).put(value)); },
         delete: (s, key) => { deletes++; return request(transaction.objectStore(s).delete(key)); },
+        clear: s => request(transaction.objectStore(s).clear()),
         query(s, { index, prefix, after, range: r, limit = Infinity, reverse = false } = {}) {
           const source = index ? transaction.objectStore(s).index(index) : transaction.objectStore(s), kr = range(prefix ? prefixRange(prefix, after) : r);
           if (!reverse && Number.isFinite(limit)) return request(source.getAll(kr, limit));
@@ -221,5 +223,12 @@
     };
   }
 
-  global.LibraryDownloadStore = Object.freeze({ VERSION, SCHEMA, memory, indexedDB, cmp, validKey, prefixRange });
+  function clearBackupHandles(factory) {
+    return new Promise((resolve, reject) => {
+      const request = factory.deleteDatabase('hcl-backup-handles');
+      request.onsuccess = resolve;
+      request.onerror = () => reject(request.error);
+    });
+  }
+  global.LibraryDownloadStore = Object.freeze({ VERSION, SCHEMA, memory, indexedDB, clearBackupHandles, cmp, validKey, prefixRange });
 })(globalThis);

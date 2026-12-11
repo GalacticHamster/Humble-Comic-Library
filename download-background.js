@@ -9,17 +9,33 @@
   const M = global.LibraryDownloadMigration, Dv = global.LibraryDownloadDiscovery, Hy = global.LibraryDownloadHistory, Bk = global.LibraryDownloadBackup;
   if (!chrome?.runtime || !D || !H || !S || !P || !M || !Dv || !Hy || !Bk) return;
   const area = chrome.storage.local, ALARM = 'hcl-downloads';
+  const CLEARED = 'hclDownloadDataClearedAt';
   // Development test packages set this to true so an extension test page stands in for a Humble
   // tab; release packages always talk to Humble tabs.
   const TEST_PROVIDER = false;
   const remote = TEST_PROVIDER
     ? { register: async () => {}, count: async () => 1, send: async message => (await chrome.runtime.sendMessage({ type: 'HCL_DL_TEST_PROVIDER', message }).catch(() => null)) ?? { ok: false, code: 'provider-unavailable' } }
     : H.createRemote({ tabs: chrome.tabs, session: chrome.storage.session ?? { get: async v => v, set: async () => {} } });
-  const schedule = when => {
+  let scheduling = false, scheduleAgain = false, clearing = false, requests = 0;
+  const optedIn = async () => (await area.get({ hclDownloadsExperimental: false })).hclDownloadsExperimental === true;
+  function schedule() {
     if (!chrome.alarms) return;
-    if (!when) return;
-    chrome.alarms.get(ALARM).then(a => { if (!a) chrome.alarms.create(ALARM, { periodInMinutes: 1 }); }).catch(() => {});
-  };
+    scheduleAgain = true;
+    if (scheduling) return;
+    scheduling = true;
+    withService(async s => {
+      while (scheduleAgain) {
+        scheduleAgain = false;
+        const [queue, discovery] = !clearing && await optedIn()
+          ? await Promise.all([s.engine.nextWake(), account().then(id => s.discovery.nextWake(id))]) : [];
+        const due = Math.min(queue ?? Infinity, discovery ?? Infinity), old = await chrome.alarms.get(ALARM);
+        if (!Number.isFinite(due)) { if (old) await chrome.alarms.clear(ALARM); }
+        else if (!old || old.periodInMinutes || old.scheduledTime > Math.max(due, Date.now() + 60_000) + 500) {
+          await chrome.alarms.create(ALARM, { when: Math.max(due, Date.now() + 60_000) });
+        }
+      }
+    }).catch(() => {}).finally(() => { scheduling = false; if (scheduleAgain) schedule(); });
+  }
   const state = () => area.get(H.STATE_KEYS);
   const account = async () => (await area.get({ humbleAccountId: null })).humbleAccountId;
   const syncBusy = async () => {
@@ -49,18 +65,22 @@
   })();
   ready.catch(() => {});
   const withService = fn => ready.then(fn);
+  function runDiscovery(s) {
+    schedule();
+    return s.discovery.run().catch(() => {}).finally(schedule);
+  }
   // Downloads start only after the earlier storage has moved: until then the engine sees no
   // downloads permission, so nothing is started from a half-migrated queue.
   async function migrate({ db, engine }) {
     try { migration = await M.migrate({ area, db, provider: H.PROVIDER }); }
     catch (error) { migration = { state: 'error', error: D.redact(error?.message ?? error) }; }
-    const enabled = (await area.get({ hclDownloadsExperimental: false })).hclDownloadsExperimental === true;
-    engine.setDownloads(migration.state === 'done' && enabled ? chrome.downloads ?? null : null);
+    engine.setDownloads(migration.state === 'done' && await optedIn() ? chrome.downloads ?? null : null);
     if (migration.state === 'done') engine.pump();
   }
 
   // Reads one purchase through a Humble tab and admits its files for the active account.
   async function readPurchase(accountId, purchaseId) {
+    if (clearing || !await optedIn()) return { ok: false, code: 'manager-disabled' };
     if (await syncBusy()) return { ok: false, code: 'library-sync' };
     const inv = H.inventory(await state(), { dates: false }), purchase = inv.purchases.find(p => p.purchaseId === purchaseId);
     if (!inv.scope || inv.accountId !== accountId) return { ok: false, code: 'account' };
@@ -76,43 +96,55 @@
   // Firefox replaces the downloads namespace (and drops its listeners) when the permission is
   // removed and granted again, so listen on each namespace object once.
   let listeningOn = null;
-  const listen = () => { if (chrome.downloads?.onChanged && listeningOn !== chrome.downloads) { chrome.downloads.onChanged.addListener(d => { withService(s => s.engine.changed(d)).catch(() => {}); }); listeningOn = chrome.downloads; } };
+  const listen = () => { if (chrome.downloads?.onChanged && listeningOn !== chrome.downloads) { chrome.downloads.onChanged.addListener(d => { if (!clearing) withService(s => s.engine.changed(d)).catch(() => {}); }); listeningOn = chrome.downloads; } };
   // Registered synchronously at startup so a download event can wake the background.
   if (chrome.downloads) listen();
   const updateAccess = () => withService(async s => {
-    const enabled = (await area.get({ hclDownloadsExperimental: false })).hclDownloadsExperimental === true;
+    if (clearing) return;
+    const enabled = await optedIn();
     s.engine.setDownloads(migration.state === 'done' && enabled ? chrome.downloads ?? null : null);
     if (enabled && migration.state === 'done' && chrome.downloads) await s.engine.pump();
+    if (enabled) await s.discovery.unpause(['manager-disabled']);
+    schedule();
   });
   const holdForPermission = () => withService(async s => {
+    if (clearing) return;
     s.engine.setDownloads(null);
     await s.engine.command('pause-all', [], { holdWaiting: true });
+    schedule();
   });
   chrome.permissions?.onAdded?.addListener(p => {
     if (p.permissions?.includes('downloads')) { listen(); updateAccess().catch(() => {}); }
   });
   chrome.permissions?.onRemoved?.addListener(p => { if (p.permissions?.includes('downloads')) holdForPermission().catch(() => {}); });
   const resumeAfterSync = () => withService(async s => {
-    if (await syncBusy()) return;
+    if (clearing || !await optedIn() || await syncBusy()) return;
     await s.engine.unblock(['library-sync']);
     await s.discovery.unpause(['library-sync']);
-    s.discovery.run();
+    if (await s.discovery.nextWake(await account()) !== null) runDiscovery(s);
   });
   chrome.storage.onChanged?.addListener((changes, namespace) => {
     if (namespace === 'local' && Object.hasOwn(changes, 'hclLibraryEntitlementControl')) resumeAfterSync().catch(() => {});
     if (namespace === 'local' && changes.hclDownloadsExperimental?.newValue === false) holdForPermission().catch(() => {});
-    if (namespace === 'local' && Object.hasOwn(changes, 'hclDownloadsExperimental')) updateAccess().catch(() => {});
+    else if (namespace === 'local' && (changes.hclDownloadsExperimental?.newValue === true || Object.hasOwn(changes, 'humbleAccountId'))) updateAccess().catch(() => {});
   });
   chrome.alarms?.onAlarm.addListener(a => {
     if (a.name !== ALARM) return;
     withService(async s => {
+      if (clearing || !await optedIn()) { schedule(); return; }
       if (migration.state !== 'done') await migrate(s);
-      await resumeAfterSync();
-      s.engine.pump();
-      const accountId = await account();
-      if (accountId) { await s.discovery.unpause(['rate-limited']); const d = await s.discovery.status(accountId); if (d.counts.pending && !d.paused) s.discovery.run(); }
+      if (!await syncBusy()) {
+        if (await s.engine.nextWake() !== null) await s.engine.unblock(['library-sync']);
+        await s.discovery.unpause(['library-sync', 'rate-limited']);
+      } else if (await s.engine.nextWake() !== null) {
+        await s.engine.pump();
+      }
+      const due = await s.discovery.nextWake(await account());
+      if (due !== null && due <= Date.now()) runDiscovery(s);
+      schedule();
     }).catch(() => {});
   });
+  schedule();
 
   // ---------------------------------------------------------------- policies and paths
   const DEFAULT_FORMATS = D.DEFAULT_POLICY;
@@ -120,7 +152,7 @@
     const r = await db.tx(['policies'], 'readonly', t => t.get('policies', [accountId, 'default']));
     let organization;
     try { organization = P.normalizeOrganization({ root: H.ROOT, ...(r?.organization ?? {}) }); } catch { organization = P.normalizeOrganization({ root: H.ROOT }); }
-    return { organization, formats: { ...DEFAULT_FORMATS, ...(r?.formats ?? {}) }, savedAt: r?.savedAt ?? null };
+    return { organization, formats: D.policyOf({ ...DEFAULT_FORMATS, ...(r?.formats ?? {}), redownload: false }), savedAt: r?.savedAt ?? null };
   }
   // Folder names and paths for purchases under an organization policy. A purchase keeps the folder
   // it was first given under that policy; a new folder that would match another purchase's gets a
@@ -206,11 +238,6 @@
     const newest = (await engine.history(inv.accountId, { limit: 1 }))[0]?.completedAt ?? null;
     const lastBackupAt = [newest, lastCheck?.finishedAt].filter(Boolean).sort().at(-1) ?? null;
     const selected = new Set(include.flatMap(k => D.INCLUDE[k] ?? []));
-    // Published checksums of every completed download of this account, for identical content
-    // completed for another purchase (browser-download plans only; a folder check decides for a
-    // backup location).
-    const completedContent = new Set();
-    if (!locationId) await db.tx(['history'], 'readonly', async t => { for (const r of await t.query('history', { prefix: [inv.accountId] })) if (/^(md5|sha1):/u.test(r.signature ?? '')) completedContent.add(r.signature); });
     const out = new Map();
     for (const f of files) {
       const h = history.get(f.fileKey) ?? null, imported = imports.get(f.fileKey)?.record ? { ...imports.get(f.fileKey).record, conflict: imports.get(f.fileKey).conflict } : null;
@@ -222,16 +249,105 @@
         (lastCheck && (lastCheck.complete !== true || lastCheck.coverage?.mode === 'partial' ||
           (!saved.checkId && (!saved.observedAt || saved.observedAt < lastCheck.startedAt))))
       ) ? null : saved;
-      const category = D.incrementalCategory({ file: { ...D.normalizeFile(f), firstListedAt: f.firstListedAt ?? null }, history: h, imported, verification: v, open: open.has(f.fileKey), failed: failed.has(f.fileKey),
-        purchasedAt: purchased.get(f.purchaseId) ?? null, lastBackupAt, mode: locationId ? 'location' : mode, trustImported, equivalent: !h && completedContent.has(D.signature(D.normalizeFile(f))) });
+      const verification = v?.reason === 'content-confirmed-shared' ?
+        h || imported ? { ...v, reason: 'shared-with-another-purchase' } : null : v;
+      const category = D.incrementalCategory({ file: { ...D.normalizeFile(f), firstListedAt: f.firstListedAt ?? null }, history: h, imported, verification, open: open.has(f.fileKey), failed: failed.has(f.fileKey),
+        purchasedAt: purchased.get(f.purchaseId) ?? null, lastBackupAt, mode: locationId ? 'location' : mode, trustImported });
       out.set(f.fileKey, { category, include: selected.has(category), newCopy: Boolean(h) && ['missing', 'differs', 'changed'].includes(category), history: h, imported, verification: v });
     }
     return out;
   }
 
+  const bundleName = p => p.title?.normalize('NFC').trim().replace(/\s+/gu, ' ').toLowerCase() || null;
+  const logicalFile = f => JSON.stringify([f.itemTitle, f.contentType, f.fileName, f.format, f.supplemental, f.providerRef.platform,
+    f.expectedSize, f.checksums.md5 ?? null, f.checksums.sha1 ?? null]);
+
+  // Compare whole, independently described purchases. File membership is a multiset grouped by
+  // entitlement, so two copies, different tiers, and regrouped parts cannot silently coalesce.
+  function bundleIdentity(p, r, files) {
+    if (!bundleName(p) || !r?.observedAt || r.status !== 'complete' || r.unparsed !== 0 || r.redeemElsewhere !== 0 || !files.length) return null;
+    if (files.some(f => f.staleSince || !(f.expectedSize > 0) || !(f.checksums?.md5 || f.checksums?.sha1))) return null;
+    const byItem = new Map(), records = new Map(r.items.map(i => [i.itemId, i]));
+    for (const f of files) {
+      if (!byItem.has(f.itemId)) byItem.set(f.itemId, []);
+      byItem.get(f.itemId).push(logicalFile(f));
+    }
+    if (records.size !== p.items.length || byItem.size !== p.items.length || p.items.some(i => {
+      const item = records.get(i.itemId);
+      return !i.admitted || item?.resolution !== 'verified' || item.problems?.length || item.files !== byItem.get(i.itemId)?.length;
+    })) return null;
+    return JSON.stringify([bundleName(p), [...byItem.values()].map(list => JSON.stringify(list.sort())).sort()]);
+  }
+
+  async function duplicateGroups(db, engine, inv, native, records, filesByPurchase, rows, titles, keep, locationId) {
+    const eligible = new Set(native.filter(p => !keep.has(p.purchaseId) && (!titles || p.items.every(i => !i.admitted || titles.has(i.itemId)))).map(p => p.purchaseId));
+    const names = new Set(native.filter(p => eligible.has(p.purchaseId)).map(bundleName).filter(Boolean));
+    if (!names.size) return [];
+    const siblings = inv.purchases.filter(p => names.has(bundleName(p)));
+    const counts = new Map();
+    for (const p of siblings) counts.set(bundleName(p), (counts.get(bundleName(p)) ?? 0) + 1);
+    const repeated = siblings.filter(p => counts.get(bundleName(p)) > 1);
+    if (!repeated.length) return [];
+    const repeatedIds = new Set(repeated.map(p => p.purchaseId));
+    const groups = new Map(), selectedRows = new Map();
+    for (const row of rows) {
+      const id = row.file.purchaseId;
+      if (!repeatedIds.has(id)) continue;
+      if (!selectedRows.has(id)) selectedRows.set(id, []);
+      selectedRows.get(id).push(row);
+    }
+    await db.tx(['purchases', 'files'], 'readonly', async t => {
+      for (const p of repeated) {
+        const id = p.purchaseId;
+        if (keep.has(id) || selectedRows.has(id) && !eligible.has(id)) continue;
+        const r = records.get(id) ?? await t.get('purchases', [inv.accountId, id]);
+        if (r?.status !== 'complete') continue;
+        const files = filesByPurchase.get(id) ?? (await t.query('files', { index: 'purchase', prefix: [inv.accountId, id] }))
+          .filter(f => H.sameScope(inv.scope, f.providerRef));
+        const key = bundleIdentity(p, r, files);
+        if (!key) continue;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push({ id, files, rows: selectedRows.get(id) ?? [] });
+      }
+    });
+    const groupsWithChoice = [...groups.values()].filter(g => g.length > 1 && g.some(p => p.rows.some(r => r.include)));
+    if (!groupsWithChoice.length) return [];
+    const files = groupsWithChoice.flatMap(g => g.flatMap(p => p.files));
+    const keys = files.map(f => f.fileKey);
+    const history = locationId ? new Map() : await engine.historyFor(inv.accountId, keys);
+    const verified = locationId ? await db.tx(['verifications', 'checks'], 'readonly', async t => {
+      const check = (await t.query('checks', { index: 'location', prefix: [inv.accountId, locationId], reverse: true, limit: 1 }))[0];
+      return new Set(check ? (await t.query('verifications', { prefix: [inv.accountId, locationId] }))
+        .filter(v => v.checkId === check.id && v.state === 'located' && v.checksum?.result === 'match')
+        .map(v => JSON.stringify([v.fileKey, v.checksum.algorithm, v.checksum.expected])) : []);
+    }) : new Set();
+    const isComplete = f => locationId ? Object.entries(f.checksums).some(([a, digest]) => verified.has(JSON.stringify([f.fileKey, a, digest])))
+      : history.get(f.fileKey)?.signature === D.signature(f) && history.get(f.fileKey)?.sizeCheck !== 'differs-from-expected';
+    const exclusions = [];
+    for (const group of groupsWithChoice) {
+      // Every member already has the exact same full inventory. Compare the union of the requested
+      // file facts against a candidate already present, or require its own plan to cover the union.
+      const needed = new Set(group.flatMap(p => p.rows.filter(r => r.include).map(r => logicalFile(r.file))));
+      const ranked = group.map(p => {
+        const done = new Set(p.files.filter(isComplete).map(logicalFile));
+        const chosen = new Set(p.rows.filter(r => r.include).map(r => logicalFile(r.file)));
+        return { ...p, complete: [...needed].every(k => done.has(k)), covers: [...needed].every(k => done.has(k) || chosen.has(k)) };
+      }).filter(p => p.covers).sort((a, b) => Number(b.complete) - Number(a.complete) || a.id.localeCompare(b.id));
+      const representative = ranked[0];
+      if (!representative) continue;
+      for (const p of group) {
+        if (p.id === representative.id || !p.rows.some(r => r.include)) continue;
+        const saved = p.rows.filter(r => r.include);
+        exclusions.push({ purchaseId: p.id, representative: representative.id, files: saved.length, bytes: saved.reduce((n, r) => n + r.file.expectedSize, 0) });
+        for (const row of p.rows) Object.assign(row, { status: 'identical-bundle-copy', include: false, selectable: false });
+      }
+    }
+    return exclusions;
+  }
+
   // Every plan is computed here from saved, account-checked details: pages choose purchases, files
   // and a policy, never paths, links or file facts.
-  async function planFor(db, engine, { purchaseIds, itemIds, policy, organization: orgOverride, expectedAccount, incremental = null }) {
+  async function planFor(db, engine, { purchaseIds, itemIds, policy, organization: orgOverride, expectedAccount, incremental = null, keepPurchaseIds = [] }) {
     if (!keyList(purchaseIds, 2000) || itemIds != null && !keyList(itemIds, 50000)) throw Error('Choose up to 2,000 purchases.');
     const inv = H.inventory(await state());
     if (!inv.scope) throw Error('Sync your Humble Library first.');
@@ -241,17 +357,26 @@
     const native = inv.purchases.filter(p => ids.has(p.purchaseId));
     const purchases = native.map(purchaseContext);
     const eligibleByPurchase = new Map(native.map(p => [p.purchaseId, new Set(p.items.filter(i => i.admitted).map(i => i.itemId))]));
-    const filesByPurchase = new Map(), unresolved = [], loaded = [];
+    const filesByPurchase = new Map(), records = new Map(), unresolved = [], loaded = [];
     await db.tx(['files', 'purchases'], 'readonly', async t => {
+      const bulk = purchases.length > 100;
+      const cached = bulk ? new Map((await t.query('purchases', { prefix: [inv.accountId] })).map(r => [r.purchaseId, r])) : null;
+      if (bulk) for (const f of await t.query('files', { prefix: [inv.accountId] })) {
+        if (!cached.get(f.purchaseId)?.observedAt || !eligibleByPurchase.get(f.purchaseId)?.has(f.itemId) || !H.sameScope(inv.scope, f.providerRef)) continue;
+        if (!filesByPurchase.has(f.purchaseId)) filesByPurchase.set(f.purchaseId, []);
+        filesByPurchase.get(f.purchaseId).push(f);
+      }
       for (const p of purchases) {
-        const r = await t.get('purchases', [inv.accountId, p.purchaseId]);
+        const r = bulk ? cached.get(p.purchaseId) : await t.get('purchases', [inv.accountId, p.purchaseId]);
         if (!r?.observedAt) {
           unresolved.push({ purchaseId: p.purchaseId, purchaseTitle: p.title, title: p.title, resolution: 'unchecked' });
           continue;
         }
         loaded.push(p.purchaseId);
-        filesByPurchase.set(p.purchaseId, (await t.query('files', { index: 'purchase', prefix: [inv.accountId, p.purchaseId] }))
+        records.set(p.purchaseId, r);
+        if (!bulk) filesByPurchase.set(p.purchaseId, (await t.query('files', { index: 'purchase', prefix: [inv.accountId, p.purchaseId] }))
           .filter(f => eligibleByPurchase.get(p.purchaseId).has(f.itemId) && H.sameScope(inv.scope, f.providerRef)));
+        else if (!filesByPurchase.has(p.purchaseId)) filesByPurchase.set(p.purchaseId, []);
         for (const i of r.items ?? []) if (i.resolution !== 'verified' && (!titles || titles.has(i.itemId))) unresolved.push({ purchaseId: p.purchaseId, purchaseTitle: r.purchaseTitle, itemId: i.itemId, title: i.title, resolution: i.resolution, keptFiles: i.keptFiles ?? 0 });
       }
     });
@@ -270,11 +395,13 @@
       categories = await categorize(db, engine, inv, files.filter(f => !titles || titles.has(f.itemId)), { mode: locationId ? 'location' : 'record', locationId, trustImported: incremental.trustImported === true, include });
     }
     const plan = D.plan({ files: candidates, policy: preference, paths, history, unresolved, active, categories });
-    const all = categories ? plan : D.plan({ files: candidates, policy: { ...preference, mode: 'all', supplemental: true }, paths, history, unresolved, active });
+    const all = categories ? plan : D.plan({ files: candidates, policy: { ...preference, mode: 'all', formatModes: {}, supplemental: true }, paths, history, unresolved, active });
     const selected = new Set(plan.entries.filter(e => e.include).map(e => e.file.fileKey));
     const satisfied = new Set(['satisfied', 'satisfied-imported']);
     const rows = categories ? plan.entries.map(e => ({ ...e, selectable: e.status !== 'queued' && (!satisfied.has(e.status) || preference.redownload), newCopy: e.newCopy || (satisfied.has(e.status) && preference.redownload) }))
       : all.entries.map(e => ({ ...e, selectable: e.include, include: selected.has(e.file.fileKey) }));
+    const duplicatePurchases = preference.duplicatePurchases === 'skip-identical' ? await duplicateGroups(db, engine, inv, native, records, filesByPurchase, rows, titles,
+      new Set(keyList(keepPurchaseIds, 2000) ? keepPurchaseIds : []), incremental?.locationId ?? null) : [];
     const digestValue = [inv.accountId, inv.scope, preference.redownload, incremental ? JSON.stringify(incremental) : null, rows.map(e => {
       const { observedAt, ...facts } = e.file;
       // The latest completion recorded for the file: a plan reviewed before a copy finished (an
@@ -283,7 +410,7 @@
     })];
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(digestValue))));
     const stamp = Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
-    return { plan, rows, stamp, assign, folders, organization, loaded, accountId: inv.accountId, stale: new Set(files.filter(f => f.staleSince).map(f => f.fileKey)) };
+    return { plan, rows, stamp, assign, folders, organization, loaded, duplicatePurchases, accountId: inv.accountId, stale: new Set(files.filter(f => f.staleSince).map(f => f.fileKey)) };
   }
   const view = (f, stale) => ({ fileKey: f.fileKey, purchaseId: f.purchaseId, purchaseTitle: f.purchaseTitle, itemId: f.itemId, itemTitle: f.itemTitle, contentType: f.contentType, format: f.format, label: f.label, fileName: f.fileName, expectedSize: f.expectedSize, supplemental: f.supplemental, hasChecksum: Boolean(f.checksums.md5 || f.checksums.sha1), stale: stale.has(f.fileKey) });
   const historyView = r => ({ fileKey: r.fileKey, purchaseTitle: r.purchaseTitle, itemTitle: r.itemTitle, contentType: r.contentType, format: r.format,
@@ -292,6 +419,31 @@
 
   // ---------------------------------------------------------------- requests from this extension's pages
   const handlers = {
+    async 'delete-data'({ db, engine, discovery }, { confirmed }) {
+      if (confirmed !== true) throw Error('Confirm that you want to clear Download Manager data.');
+      if (requests !== 1 || discovery.running || !engine.idle) throw Error('Wait for file checks or downloads to settle and try again.');
+      const active = new Set(['signing', 'starting', 'downloading', 'paused']);
+      const tracked = await db.tx(['queue'], 'readonly', async t =>
+        (await t.query('queue')).some(row => active.has(row.state)));
+      const native = chrome.downloads ? await chrome.downloads.search({ state: 'in_progress' }) : [];
+      if (tracked || native.some(row => row.byExtensionId === chrome.runtime.id)) throw Error('Finish or cancel active downloads before clearing Download Manager data.');
+      engine.setDownloads(null);
+      const all = await area.get(null);
+      const oldKeys = [...M.legacyKeys(H.PROVIDER, all), ...Object.keys(all).filter(k => k.startsWith('hclDownloadAccountConfirmation:'))];
+      // Disable the bridge and invalidate other open reviews before clearing either database.
+      await area.set({ hclDownloadsExperimental: false, [CLEARED]: crypto.randomUUID() });
+      if (chrome.alarms) await chrome.alarms.clear(ALARM);
+      if (oldKeys.length) await area.remove(oldKeys);
+      await chrome.storage.session?.remove?.('hclDownloadProviderTabs');
+      await S.clearBackupHandles(global.indexedDB);
+      const names = Object.keys(S.SCHEMA);
+      await db.tx(names, 'readwrite', async t => {
+        for (const name of names) await t.clear(name);
+        await t.put('control', { key: M.KEY, version: M.VERSION, state: 'done', counts: {} });
+      });
+      migration = { state: 'done', counts: {} };
+      return { cleared: true };
+    },
     async 'confirm-provider-account'(_, {expectedAccount, confirmed}) {
       const inv = H.inventory(await state(), {dates: false});
       if (!inv.scope || inv.accountId !== expectedAccount || typeof confirmed !== 'boolean') throw Error('The saved account changed. Review your account again.');
@@ -309,7 +461,8 @@
     },
     async inventory({ db }) {
       const inv = H.inventory(await state());
-      const records = await db.tx(['purchases'], 'readonly', async t => { const m = new Map(); for (const p of inv.purchases) { const r = await t.get('purchases', [inv.accountId, p.purchaseId]); if (r) m.set(p.purchaseId, r); } return m; });
+      const records = await db.tx(['purchases'], 'readonly', async t => new Map(inv.accountId ?
+        (await t.query('purchases', { prefix: [inv.accountId] })).map(r => [r.purchaseId, r]) : []));
       const label = (await area.get({ humbleProfileLabel: '' })).humbleProfileLabel;
       return { bound: Boolean(inv.scope), accountId: inv.accountId, accountLabel: label, purchases: inv.purchases.map(p => { const r = records.get(p.purchaseId); return { purchaseId: p.purchaseId, title: p.title, purchasedAt: p.purchasedAt, folderDate: p.folderDate, dateSource: p.dateSource, firstSeenAt: p.firstSeenAt, items: p.items,
         contentTypes: [...new Set(p.items.map(i => i.contentType))], detailsLoadedAt: r?.observedAt ?? null, detailsStatus: r?.status ?? null, verifiedFiles: r?.items?.reduce((count, item) => count + (item.files ?? item.keptFiles ?? 0), 0) ?? 0 }; }) };
@@ -350,19 +503,21 @@
     },
     // Background discovery also accepts a scoped prepare request from plan review.
     async discover({ discovery }, { mode = 'new', purchaseIds = null, expectedAccount }) {
+      if (!await optedIn()) throw Error('Enable Download Manager to check files.');
       const inv = H.inventory(await state());
       if (!inv.scope) throw Error('Sync your Humble Library first.');
       if (expectedAccount !== undefined && expectedAccount !== inv.accountId) throw Error('The saved account changed. Review the selection again.');
       if (purchaseIds !== null && !keyList(purchaseIds, 2000)) throw Error('Choose up to 2,000 purchases.');
       const r = await discovery.start(inv.accountId, inv.purchases.filter(p => p.items.some(i => i.admitted)).map(p => ({ purchaseId: p.purchaseId, title: p.title })), { mode, purchaseIds });
-      if (!r.busy && (mode !== 'prepare' || r.marked)) { discovery.run(); schedule('soon'); }
+      if (!r.busy && (mode !== 'prepare' || r.marked)) runDiscovery({ discovery });
       return r;
     },
     async 'discovery-command'({ discovery }, { action, expectedAccount }) {
       const accountId = await account(); if (!accountId) throw Error('Sync your Humble Library first.');
       if (expectedAccount !== undefined && expectedAccount !== accountId) throw Error('The saved account changed. Open its availability view again.');
       if (!['pause', 'resume', 'cancel'].includes(action)) throw Error('Unknown discovery command.');
-      await discovery.command(action, accountId); if (action === 'resume') discovery.run();
+      if (action === 'resume' && !await optedIn()) throw Error('Enable Download Manager to resume file checks.');
+      await discovery.command(action, accountId); if (action === 'resume') runDiscovery({ discovery }); else schedule();
       return discovery.status(accountId);
     },
     async policy({ db }) {
@@ -374,20 +529,20 @@
       const accountId = await account(); if (!accountId) throw Error('Sync your Humble Library first.');
       if (expectedAccount !== undefined && expectedAccount !== accountId) throw Error('The saved account changed. Open its preferences again.');
       const org = P.normalizeOrganization({ root: H.ROOT, ...(organization ?? {}) }), f = D.policyOf({ ...DEFAULT_FORMATS, ...(formats ?? {}) });
-      const record = { accountId, name: 'default', organization: { ...org }, formats: { mode: f.mode, preferences: f.preferences, supplemental: f.supplemental, keepAllPreferred: f.keepAllPreferred, selectedFormats: f.selectedFormats }, savedAt: new Date().toISOString() };
+      const record = { accountId, name: 'default', organization: { ...org }, formats: { ...f, redownload: false }, savedAt: new Date().toISOString() };
       await db.tx(['policies'], 'readwrite', t => t.put('policies', record));
       return savedPolicy(db, accountId);
     },
     // Where files would go under an organization policy, without saving anything.
     async preview({ db, engine }, { purchaseIds, itemIds, organization, expectedAccount }) {
-      const { plan, folders } = await planFor(db, engine, { purchaseIds, itemIds, organization, expectedAccount, policy: { mode: 'all' } });
+      const { plan, folders } = await planFor(db, engine, { purchaseIds, itemIds, organization, expectedAccount, policy: { mode: 'all', formatModes: {}, duplicatePurchases: 'separate' } });
       const byPurchase = new Map();
       for (const e of plan.entries) if (!byPurchase.has(e.file.purchaseId)) byPurchase.set(e.file.purchaseId, e.target);
       return { folders: folders.map(f => ({ ...f, example: byPurchase.get(f.purchaseId) ?? null })) };
     },
     async plan({ db, engine }, message) {
-      const { plan, folders, stale, rows, stamp, organization } = await planFor(db, engine, message);
-      return { stamp, summary: plan.summary, notes: plan.notes, unresolved: plan.unresolved, policy: plan.policy, folders, organization,
+      const { plan, folders, stale, rows, stamp, organization, duplicatePurchases } = await planFor(db, engine, message);
+      return { stamp, summary: plan.summary, notes: plan.notes, unresolved: plan.unresolved, policy: plan.policy, folders, organization, duplicatePurchases,
         entries: rows.map(e => ({ ...view(e.file, stale), target: e.target, status: e.status, include: e.include, selectable: e.selectable, newCopy: e.newCopy ?? false })),
         excluded: plan.excluded.map(x => ({ ...view(x.file, stale), reason: x.reason })) };
     },
@@ -498,16 +653,21 @@
       const files = await eligibleFiles(db, inv, slice);
       const organizations = [saved.organization, ...Object.keys(P.PRESETS).map(k => P.normalizeOrganization({ preset: k, root: saved.organization.root }))];
       const layouts = new Map(); for (const o of organizations) layouts.set(P.policyKey(o), o);
-      const contexts = slice.map(purchaseContext), byPurchase = new Map(slice.map(p => [p.purchaseId, files.filter(f => f.purchaseId === p.purchaseId)]));
+      const contexts = slice.map(purchaseContext), byPurchase = new Map();
+      for (const file of files) {
+        if (!byPurchase.has(file.purchaseId)) byPurchase.set(file.purchaseId, []);
+        byPurchase.get(file.purchaseId).push(file);
+      }
       // The name an older tool may have used for the folder: the historical order's bundle name, when
       // the reconciliation associated it and it differs from the Library's purchase name.
       const historical = slice.filter(p => p.historicalTitle && p.historicalTitle !== p.title).map(p => ({ ...purchaseContext(p), title: p.historicalTitle }));
       const paths = new Map(), filePurchase = new Map(files.map(f => [f.fileKey, f.purchaseId]));
       const addPaths = (key, org, result) => {
+        const folders = new Map(result.folders.map(f => [f.purchaseId, f.folder]));
         for (const [fileKey, path] of result.paths) {
           const list = paths.get(fileKey) ?? []; if (list.some(p => p.path === path)) continue;
           // Where the purchase's own folder is in the path (null for layouts without one).
-          const folder = result.folders.find(f => f.purchaseId === filePurchase.get(fileKey))?.folder ?? null, at = folder && org.layout !== 'type' ? path.split('/').indexOf(folder) : -1;
+          const folder = folders.get(filePurchase.get(fileKey)), at = folder && org.layout !== 'type' ? path.split('/').indexOf(folder) : -1;
           list.push({ layout: key, path, folderAt: at > 0 ? at : null }); paths.set(fileKey, list);
         }
       };
@@ -521,7 +681,7 @@
       const prior = await db.tx(['verifications'], 'readonly', async t => { const m = new Map(); for (const k of keys) { const v = await t.get('verifications', [inv.accountId, locationId, k]); if (v) m.set(k, v); } return m; });
       for (const h of history.values()) if (h.intendedPath) { const list = paths.get(h.fileKey) ?? []; if (!list.some(p => p.path === h.intendedPath)) list.push({ layout: 'history', path: h.intendedPath }); paths.set(h.fileKey, list); }
       return {
-        page, pages: Math.ceil(native.length / PAGE), purchases: native.length,
+        page, pages: Math.ceil(native.length / PAGE), purchases: native.length, dataEpoch: (await area.get({ [CLEARED]: null }))[CLEARED],
         files: files.map(f => ({ fileKey: f.fileKey, purchaseId: f.purchaseId, purchaseTitle: f.purchaseTitle, itemTitle: f.itemTitle, contentType: f.contentType, fileName: f.fileName, format: f.format,
           expectedSize: f.expectedSize, checksums: { md5: f.checksums?.md5 ?? null, sha1: f.checksums?.sha1 ?? null }, supplemental: f.supplemental, wanted: chosen.has(f.fileKey),
           paths: paths.get(f.fileKey) ?? [], names: [history.get(f.fileKey)?.actualName].filter(Boolean), history: history.has(f.fileKey),
@@ -535,7 +695,8 @@
     // still the provider's checksum. A reused result is kept only if it continues an earlier match of
     // the same file in the same, established folder selection. An earlier match this check did not
     // repeat stays as earlier evidence, never as a result of this check.
-    async 'backup-apply'({ db }, { locationId, check, checkId, coverage: rawCoverage, results, selection: rawSelection = null, expectedAccount }) {
+    async 'backup-apply'({ db }, { locationId, check, checkId, coverage: rawCoverage, results, selection: rawSelection = null, expectedAccount, dataEpoch = null }) {
+      if (dataEpoch !== (await area.get({ [CLEARED]: null }))[CLEARED]) throw Error('Download Manager data was cleared. Check the folder again.');
       const accountId = await account();
       if (!accountId || accountId !== expectedAccount) throw Error('The saved account changed. Check the folder again.');
       if (typeof locationId !== 'string' || !Array.isArray(results) || results.length > 20000) throw Error('Invalid verification results.');
@@ -689,7 +850,7 @@
         out.bytes[c.category] = (out.bytes[c.category] ?? 0) + (f.expectedSize ?? 0);
         if (f.expectedSize == null) out.unknownSize++;
         const v = c.verification;
-        if (v?.checksum?.result === 'match') { out.evidence.checksumVerified++; if (v.method === 'reused') out.evidence.checksumReused++; else out.evidence.checksumFresh++; }
+        if (v?.state === 'located' && v.checksum?.result === 'match') { out.evidence.checksumVerified++; if (v.method === 'reused') out.evidence.checksumReused++; else out.evidence.checksumFresh++; }
         else if (v?.earlier?.expected && v.earlier.expected === f.checksums?.[v.earlier.algorithm]?.toLowerCase()) out.evidence.checksumEarlierOnly++;
         if (c.verification?.size === 'match') out.evidence.sizeMatched++;
         if (v?.state === 'located') out.evidence.located++;
@@ -749,14 +910,25 @@
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (message?.type === H.READY) {
       if (!humbleTab(sender)) return false;
-      remote.register(sender.tab.id).then(() => withService(async s => { await s.engine.unblock(['provider-unavailable']); await s.discovery.unpause(['provider-unavailable']); s.discovery.run(); })).catch(() => {});
+      remote.register(sender.tab.id).then(() => withService(async s => {
+        if (clearing || !await optedIn()) return;
+        await s.engine.unblock(['provider-unavailable']);
+        await s.discovery.unpause(['provider-unavailable']);
+        if (await s.discovery.nextWake(await account()) !== null) runDiscovery(s);
+      })).catch(() => {});
       return false;
     }
     if (message?.type !== 'HCL_DL') return false;
     if (!ownPage(sender)) { respond({ ok: false, error: 'Untrusted download request.' }); return false; }
     const handler = Object.hasOwn(handlers, message.op) ? handlers[message.op] : null;
     if (!handler) { respond({ ok: false, error: 'Unknown download request.' }); return false; }
-    withService(s => handler(s, message)).then(result => respond({ ok: true, result }), error => respond({ ok: false, error: D.redact(error?.message ?? error) }));
+    if (clearing) { respond({ ok: false, error: 'Download Manager data is being cleared.' }); return false; }
+    const deletion = message.op === 'delete-data';
+    if (deletion) clearing = true;
+    requests++;
+    const finish = () => { requests--; if (deletion) { clearing = false; schedule(); } };
+    withService(s => handler(s, message)).then(result => { finish(); respond({ ok: true, result }); },
+      error => { finish(); respond({ ok: false, error: D.redact(error?.message ?? error) }); });
     return true;
   });
   global.HumbleDownloadService = Object.freeze({ ready, remote, get migration() { return migration; } });

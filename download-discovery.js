@@ -16,7 +16,7 @@
   'use strict';
   const DEFAULTS = Object.freeze({ batch: 25, spacingMs: 1500, maxAttempts: 3, backoffMs: Object.freeze([60000, 300000, 1800000]), staleMs: 30 * 24 * 3600000 });
   // Conditions that concern the provider as a whole: discovery pauses instead of failing purchases.
-  const PROVIDER_WIDE = new Set(['provider-unavailable', 'signin', 'account', 'account-unavailable', 'incompatible', 'rate-limited', 'library-sync']);
+  const PROVIDER_WIDE = new Set(['provider-unavailable', 'signin', 'account', 'account-unavailable', 'incompatible', 'rate-limited', 'library-sync', 'manager-disabled']);
   const MODES = ['new', 'stale', 'retry', 'all', 'selected', 'prepare'];
   // Item outcomes that a later read would not change: the provider lists no file for the item (keys or
   // external delivery only), or the item is not accessible (gifted, revoked, temporary). A purchase whose
@@ -169,6 +169,18 @@
         return { state: c.state, paused: c.paused, mode: c.mode, startedAt: c.startedAt, finishedAt: c.finishedAt, counts, running: Boolean(running) };
       });
     }
+    async function nextWake(accountId) {
+      if (!accountId) return null;
+      return db.tx(['purchases', 'control'], 'readonly', async t => {
+        const c = await controlOf(t, accountId);
+        if (c.paused) {
+          if (c.paused.reason === 'rate-limited') return c.paused.retryAfter;
+          return c.paused.reason === 'library-sync' ? now() + 60_000 : null;
+        }
+        const pending = await t.query('purchases', { index: 'status', prefix: [accountId, 'pending'], limit: 50 });
+        return pending.length ? Math.min(...pending.map(p => p.nextAttemptAt ?? now())) : null;
+      });
+    }
     // Records saved before terminal outcomes were told apart: a partial purchase whose only gaps are
     // terminal is complete. From the saved items alone; no provider request. Idempotent.
     async function normalize(accountId) {
@@ -180,7 +192,7 @@
     }
     // Reads one purchase now (outside any batch), with the same merge rules. Returns the read result.
     async function readNow(accountId, purchaseId) { const { outcome, result } = await readAndStore(accountId, purchaseId, false); return { outcome, result }; }
-    return { start, run, command, unpause, status, readNow, normalize, get running() { return Boolean(running); }, config };
+    return { start, run, command, unpause, status, nextWake, readNow, normalize, get running() { return Boolean(running); }, config };
   }
 
   global.LibraryDownloadDiscovery = Object.freeze({ DEFAULTS, PROVIDER_WIDE, MODES, TERMINAL, merge, createDiscovery });

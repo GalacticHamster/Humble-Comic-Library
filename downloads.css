@@ -25,6 +25,7 @@
 #dl-selection { font-weight:600; }
 #dl-start-status { color:var(--gh-text-muted); }
 #dl-plan-heading { scroll-margin-top:10rem; }
+#dl-plan-heading ~ label { display:block; margin:.35rem 0; }
 .dl-select-row { display:grid; grid-template-columns:1.4rem minmax(0,1fr); align-items:start; border-top:1px solid var(--gh-border); }
 .dl-select-row > .dl-row { border:0; padding:.5rem 0; }
 .dl-select-row > label { margin:.72rem 0 0; font-size:0; line-height:1; }

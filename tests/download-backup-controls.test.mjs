@@ -27,7 +27,7 @@ test('negative control: identifying files by size alone would claim an unrelated
   const files = [pf('a', 'Volume 1.pdf', 777, 'One')], entries = [local('Elsewhere/unrelated.bin', 777)];
   const B = backupOf(load(['download-backup.js']));
   assert.equal(B.match(B.buildIndex(entries), files).results.get('a').state, 'unknown');
-  const broken = backupOf(altered('download-backup.js', [["      for (const n of f.names) for (const entry of index.byName.get(n) ?? []) consider(entry, n === f.lowerName ? 'provider' : 'recorded');", "      for (const entry of index.files) if (entry.size === f.expectedSize) consider(entry, 'provider');"]]));
+  const broken = backupOf(altered('download-backup.js', [["      for (const n of f.names) for (const entry of index.byName.get(n) ?? []) consider(entry, f.plannedNames.has(n) ? 'planned' : f.recordedNames.has(n) ? 'recorded' : 'provider');", "      for (const entry of index.files) if (entry.size === f.expectedSize) consider(entry, 'provider');"]]));
   assert.notEqual(broken.match(broken.buildIndex(entries), files).results.get('a').state, 'unknown', 'name lookups are what prevent it');
 });
 test('negative control: an incomplete listing would mark files missing', () => {

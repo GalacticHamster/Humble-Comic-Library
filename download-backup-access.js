@@ -79,10 +79,25 @@
   }
   // Keeping a handle (Chrome) in this browser only, in a small page-owned database.
   const handleStore = {
-    open: () => new Promise((res, rej) => { const r = indexedDB.open('hcl-backup-handles', 1); r.onupgradeneeded = () => r.result.createObjectStore('handles'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }),
-    async put(id, handle) { const db = await this.open(); await new Promise((res, rej) => { const t = db.transaction('handles', 'readwrite'); t.objectStore('handles').put(handle, id); t.oncomplete = res; t.onerror = () => rej(t.error); }); db.close(); },
-    async get(id) { const db = await this.open(); const v = await new Promise((res, rej) => { const r = db.transaction('handles').objectStore('handles').get(id); r.onsuccess = () => res(r.result ?? null); r.onerror = () => rej(r.error); }); db.close(); return v; },
-    async remove(id) { const db = await this.open(); await new Promise(res => { const t = db.transaction('handles', 'readwrite'); t.objectStore('handles').delete(id); t.oncomplete = res; t.onerror = res; }); db.close(); }
+    open: () => new Promise((res, rej) => {
+      const r = indexedDB.open('hcl-backup-handles', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('handles');
+      r.onsuccess = () => { r.result.onversionchange = () => r.result.close(); res(r.result); };
+      r.onerror = () => rej(r.error);
+    }),
+    async use(mode, operation) {
+      const db = await this.open();
+      try {
+        return await new Promise((res, rej) => {
+          const t = db.transaction('handles', mode), request = operation(t.objectStore('handles'));
+          t.oncomplete = () => res(request.result ?? null);
+          t.onabort = () => rej(t.error ?? Error('Backup folder storage was interrupted.'));
+        });
+      } finally { db.close(); }
+    },
+    put(id, handle) { return this.use('readwrite', store => store.put(handle, id)); },
+    get(id) { return this.use('readonly', store => store.get(id)); },
+    remove(id) { return this.use('readwrite', store => store.delete(id)); }
   };
   global.LibraryBackupAccess = Object.freeze({ fromInput, fromHandle, permission, verifier, handleStore, pickerAvailable: () => typeof global.showDirectoryPicker === 'function', MAX_FILES });
 })(globalThis);

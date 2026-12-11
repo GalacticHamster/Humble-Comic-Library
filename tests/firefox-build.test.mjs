@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const packageScript = path.join(root, 'scripts', 'package-release.ps1');
+const windowsPackaging = process.platform === 'win32' ? {} : { skip: 'Release packaging requires Windows PowerShell.' };
 const runtimeFiles = [
   'manifest.json',
   'LICENSE',
@@ -123,7 +124,7 @@ test('shared extension-ID validation accepts Chrome and conservative Gecko IDs o
   }
 });
 
-test('Chrome and Firefox packages have deterministic, target-specific manifests and runtime contents', () => {
+test('Chrome and Firefox packages have deterministic, target-specific manifests and runtime contents', windowsPackaging, () => {
   const outputDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'hcl-package-test-'));
   try {
     const chromePath = packageExtension('Chrome', outputDirectory);
@@ -167,7 +168,7 @@ test('Chrome and Firefox packages have deterministic, target-specific manifests 
   }
 });
 
-test('both packaged pages explicitly use the existing approved manifest tab icon',()=>{
+test('both packaged pages explicitly use the existing approved manifest tab icon',windowsPackaging,()=>{
  const outputDirectory=fs.mkdtempSync(path.join(os.tmpdir(),'hcl-package-test-'));
  try{for(const target of ['Chrome','Firefox']){
   const artifact=inspectZip(packageExtension(target,outputDirectory)),manifest=JSON.parse(artifact.manifest);

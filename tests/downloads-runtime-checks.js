@@ -153,6 +153,27 @@ async function installedDownloadChecks(phase, config) {
       await review([]);
       check(/1 completed file skipped/.test(label('dl-plan-summary')), 'completed preferred PDF is skipped without automatically picking another format');
       await prefer('EPUB', 'epub');
+      if (config.phase6g) {
+        nav('preferences');
+        const set = (kind, mode) => {
+          const choice = el('dl-format-mode-' + kind);
+          choice.value = mode;
+          choice.dispatchEvent(new Event('change', {bubbles: true}));
+        };
+        set('book', 'selected');
+        set('comic', 'all');
+        set('audiobook', 'preferred');
+        el('dl-org-save').click();
+        await until('saved type-specific modes', async () => (await request('policy')).formats.formatModes?.comic === 'all', 12000);
+        const p = await request('plan', {purchaseIds: ['purchase-1'], expectedAccount: ACCOUNT});
+        check(p.entries.filter(row => row.itemId === 'item-1' && row.include).length === 1 &&
+          p.entries.some(row => row.itemId === 'item-1' && row.fileName === 'prose.pdf' && !row.include),
+          'the saved selection skips the completed preferred PDF and includes the uncompleted EPUB');
+        set('book', 'preferred');
+        el('dl-org-save').click();
+        await until('preferred book restored', async () => (await request('policy')).formats.formatModes?.book === 'preferred', 12000);
+        nav('library');
+      }
       await start(['prose.epub'], 2);
       await clear();
       control('purchase/purchase-1').click();
@@ -360,7 +381,11 @@ async function installedDownloadChecks(phase, config) {
       const totals = (await request('state')).counts;
       check(totals.completed === (config.workflows ? 4 : 3) && el('dl-format-book').firstElementChild.textContent.startsWith(config.workflows ? 'EPUB' : 'PDF'), 'saved history and preferences are visible');
       const { libraryEntitlements } = await chrome.storage.local.get('libraryEntitlements');
-      const rows = Array.from({ length: 8250 }, (_, i) => obs('scale-item-' + i, 'Synthetic Title ' + i, 'scale-group-' + Math.floor(i / 40), 'Synthetic Purchase ' + Math.floor(i / 40), ['epub']));
+      const rows = Array.from({ length: 8250 }, (_, i) => {
+        const group = Math.floor(i / 40), copy = config.phase6g && group >= 100 && group < 110;
+        return obs('scale-item-' + i, 'Synthetic Title ' + (copy ? i % 40 : i), 'scale-group-' + group,
+          copy ? 'Synthetic Repeated Bundle' : 'Synthetic Purchase ' + group, ['epub']);
+      });
       libraryEntitlements.scopes[0].observations.push(...rows);
       nav('library');
       const start = performance.now();
@@ -390,13 +415,16 @@ async function installedDownloadChecks(phase, config) {
             items.push({ itemId: row.nativeId, title: row.title, resolution: 'verified', files: 2 });
             for (const format of ['epub', 'pdf']) {
               const name = row.nativeId + '.' + format;
+              const duplicate = row.parentTitle === 'Synthetic Repeated Bundle';
+              const providerName = duplicate ? row.title + '.' + format : name;
+              const checksum = duplicate ? (row.title.split(' ').at(-1) + (format === 'pdf' ? 'b' : 'a')).padStart(32, '0') : null;
               await t.put('files', { accountId: ACCOUNT, provider: 'humble', purchaseId: parent.parentId, purchaseTitle: parent.parentTitle,
-                itemId: row.nativeId, itemTitle: row.title, fileKey: 'humble:' + name, fileName: name, format, label: format.toUpperCase(),
-                contentType: 'book', expectedSize: 4096, supplemental: false, checksums: {}, observedAt, itemVerifiedAt: observedAt,
-                providerRef: { ...row.scope, purchaseId: parent.parentId, itemId: row.nativeId, link: name, platform: 'ebook' } });
+                itemId: row.nativeId, itemTitle: row.title, fileKey: 'humble:' + name, fileName: providerName, format, label: format.toUpperCase(),
+                contentType: 'book', expectedSize: 4096, supplemental: false, checksums: checksum ? {md5: checksum} : {}, observedAt, itemVerifiedAt: observedAt,
+                providerRef: { ...row.scope, purchaseId: parent.parentId, itemId: row.nativeId, link: providerName, platform: 'ebook' } });
             }
           }
-          await t.put('purchases', { accountId: ACCOUNT, purchaseId: parent.parentId, purchaseTitle: parent.parentTitle, status: 'complete', observedAt, items });
+          await t.put('purchases', { accountId: ACCOUNT, purchaseId: parent.parentId, purchaseTitle: parent.parentTitle, status: 'complete', observedAt, items, unparsed: 0, redeemElsewhere: 0 });
         }
       });
       await db.close();
@@ -404,7 +432,7 @@ async function installedDownloadChecks(phase, config) {
       await until('refreshed inventory', () => /Large synthetic library/.test(label('dl-account')), 30000);
       const plannedAt = performance.now();
       el('dl-plan').click();
-      await until('large reviewed plan', () => /8,25[0-6] files/.test(label('dl-plan-summary')), 75000);
+      await until('large reviewed plan', () => config.phase6g ? /7,89[0-6] files/.test(label('dl-plan-summary')) : /8,25[0-6] files/.test(label('dl-plan-summary')), 75000);
       const plannedIn = performance.now() - plannedAt;
       const planList = el('dl-plan-list'), mounted = planList.children.length;
       check(mounted >= 207 && mounted <= 209 && !planList.querySelector('input'), 'large plans mount one collapsed summary per purchase');
@@ -414,6 +442,14 @@ async function installedDownloadChecks(phase, config) {
       await until('expanded group details', () => firstGroup.parentElement.querySelectorAll('input').length === 40, 12000);
       check(planList.querySelectorAll('input').length === 40, 'only the expanded group mounts file details');
       firstGroup.scrollIntoView({block: 'center'});
+      if (config.phase6g) {
+        check(/9 identical bundle copies skipped/.test(label('dl-plan-advice')) && /1.4 MB/.test(label('dl-plan-advice')), 'the plan discloses count and estimated space saved');
+        const independentStart = performance.now();
+        el('dl-include-duplicates').click();
+        el('dl-plan').click();
+        await until('large plan with separate bundles', () => /8,25[0-6] files/.test(label('dl-plan-summary')) && !/bundle copies skipped/.test(label('dl-plan-advice')), 75000);
+        checks.push(`Nine proven duplicate bundles skipped; explicit include restores 360 files. Whole-library plan ${plannedIn.toFixed(0)} ms with comparison, ${(performance.now() - independentStart).toFixed(0)} ms with all purchases separate`);
+      }
       samples.sort((a, b) => a - b);
       checks.push(`${titleCount.toLocaleString()} titles, 209 purchases, 16,500 synthetic file records, 12 mounted purchase rows and ${mounted} plan summaries. Storage-to-render ${load.toFixed(0)} ms, search/filter median ${samples[10].toFixed(1)} ms and p95 ${samples[18].toFixed(1)} ms, whole-library select ${selectedIn.toFixed(1)} ms, large plan ${plannedIn.toFixed(0)} ms`);
     }
@@ -453,6 +489,19 @@ async function installedDownloadChecks(phase, config) {
       checks.push('native keyboard navigation, visible focus, dark theme and no horizontal overflow at 500 CSS pixels');
     }
     return { checks };
+  }
+  if (phase === 'workflow-clear-data') {
+    const before = await chrome.storage.local.get(['humbleAccountId', 'libraryEntitlements']);
+    const nativeCount = (await chrome.downloads.search({})).length;
+    await LibraryBackupAccess.handleStore.put('checkpoint:synthetic', {fixture: true});
+    const refused = await request('delete-data').catch(e => e);
+    check(/Confirm/.test(refused.message), 'installed worker requires confirmation');
+    check((await request('delete-data', {confirmed: true})).cleared === true, 'installed worker cleared manager data');
+    const state = await request('inventory');
+    check(state.purchases.length === 209 && state.purchases.every(p => !p.detailsLoadedAt), 'ownership remains while file details are gone');
+    check(JSON.stringify(await chrome.storage.local.get(['humbleAccountId', 'libraryEntitlements'])) === JSON.stringify(before), 'ownership payload is unchanged');
+    check((await chrome.downloads.search({})).length === nativeCount && await LibraryBackupAccess.handleStore.get('checkpoint:synthetic') === null, 'browser history is kept and folder checkpoints are cleared');
+    return {checks: ['installed confirmed deletion cleared manager stores and folder checkpoints, preserving ownership and native download history']};
   }
   if (phase === 'seed') { await seed(); return { checks: ['synthetic saved Library seeded'] }; }
   if (phase === 'plan-only') {

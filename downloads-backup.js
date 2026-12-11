@@ -137,9 +137,12 @@
     say('dl-backup-progress', 'Comparing ' + plural(index.files.length, 'file') + ' with your Humble Library…');
     // Expected files, one page of purchases at a time.
     const files = [];
+    let dataEpoch;
     for (let page = 0, pages = 1; page < pages; page++) {
       if (signal.aborted) return cancelled();
       const r = await M.request('backup-expected', { locationId, page, expectedAccount: scope });
+      if (page === 0) dataEpoch = r.dataEpoch;
+      else if (dataEpoch !== r.dataEpoch) throw Error('Download Manager data was cleared. Check the folder again.');
       files.push(...r.files); pages = r.pages;
       say('dl-backup-progress', 'Reading your library: ' + plural(files.length, 'file') + '…');
     }
@@ -215,7 +218,7 @@
         method: digests?.reused ? 'reused' : 'fresh', match: c ? (c.rank === 'path' ? 'expected-path' : c.nameKind === 'extension-changed' ? 'extension-differs' : 'name-and-size') : null,
         equivalent: r.equivalentContent ?? null });
     }
-    review = { locationId, selection, found: rows, rows: B.applyCoverage(rows, { mode: 'partial' }), scope: result.scope, coverage: result.coverage, complete: source.complete, partial: result.partial, ignored: result.ignoredFolders, rejected: result.rejected, truncated: result.truncated, level, startedAt, notes, root: source.root, id: crypto.randomUUID() };
+    review = { locationId, selection, found: rows, rows: B.applyCoverage(rows, { mode: 'partial' }), scope: result.scope, coverage: result.coverage, complete: source.complete, partial: result.partial, ignored: result.ignoredFolders, rejected: result.rejected, truncated: result.truncated, level, startedAt, notes, root: source.root, id: crypto.randomUUID(), dataEpoch };
     running(false);
     say('dl-backup-progress', 'Check finished. Review the results below; nothing is saved until you select Save these results.');
     reviewPage = 0;
@@ -310,7 +313,7 @@
     let written = 0;
     for (let i = 0; i < results.length || i === 0; i += 5000) {
       const last = i + 5000 >= results.length;
-      written += (await M.request('backup-apply', { locationId: r.locationId, results: results.slice(i, i + 5000), selection: r.selection, expectedAccount: M.account(), checkId: r.id, coverage,
+      written += (await M.request('backup-apply', { locationId: r.locationId, results: results.slice(i, i + 5000), selection: r.selection, expectedAccount: M.account(), checkId: r.id, coverage, dataEpoch: r.dataEpoch,
         check: last ? { id: r.id, startedAt: r.startedAt, complete: r.complete, scope: r.scope ? (r.scope.prefix || 'whole library') : 'undetermined', level: r.level === 'force' ? 'full' : r.level, counts, coverage } : null })).written;
       if (last) break;
     }

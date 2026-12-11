@@ -73,8 +73,16 @@
   //           names: []                   other names the file is known to have (a browser-assigned name),
   //           history: bool               a completion was recorded for this file }]
   function prepare(files) {
-    return files.map(f => ({ ...f, paths: (f.paths ?? []).map(p => { const s = segments(p.path), lower = (s ?? []).map(norm); return { layout: p.layout, segments: s, lower, cmp: comparable(lower), folderAt: Number.isInteger(p.folderAt) && p.folderAt > 0 && p.folderAt < lower.length - 1 ? p.folderAt : null }; }).filter(p => p.segments),
-      lowerName: norm(f.fileName), names: [...new Set([f.fileName, ...(f.names ?? [])].filter(Boolean).map(norm))] }));
+    return files.map(f => {
+      const paths = (f.paths ?? []).map(p => {
+        const s = segments(p.path), lower = (s ?? []).map(norm);
+        return { layout: p.layout, segments: s, lower, cmp: comparable(lower), folderAt: Number.isInteger(p.folderAt) && p.folderAt > 0 && p.folderAt < lower.length - 1 ? p.folderAt : null };
+      }).filter(p => p.segments);
+      const plannedNames = new Set(paths.map(p => p.lower.at(-1)));
+      const recordedNames = new Set((f.names ?? []).map(norm));
+      const names = [...new Set([norm(f.fileName), ...plannedNames, ...recordedNames])];
+      return { ...f, paths, plannedNames, recordedNames, names, lowerName: norm(f.fileName) };
+    });
   }
   // Longest common suffix of a local path and an expected path, the expected root folder excluded
   // (the selected folder may carry any name: a copy, a drive folder, the reference tool's folder).
@@ -120,7 +128,8 @@
         for (const p of f.paths) { const a = alignment(entry, p); const need = Math.min(2, a.e.length); if (a.k >= need && better(a)) best = { a, layout: p.layout }; }
         // A recorded browser name or a renamed extension aligns on the expected folders, with the
         // local name in place of the planned one.
-        if (!best && nameKind !== 'provider') for (const p of f.paths) {
+        if (!best && (nameKind === 'recorded' || nameKind === 'extension-changed')) for (const p of f.paths) {
+          if (nameKind === 'extension-changed' && norm(stemOf(entry.name)) !== norm(stemOf(p.lower.at(-1)))) continue;
           const swapped = { lower: [...p.lower.slice(0, -1), norm(entry.name)], cmp: [...p.cmp.slice(0, -1), norm(entry.name)], folderAt: p.folderAt }, a = alignment(entry, swapped), need = Math.min(2, a.e.length);
           if (a.k >= need && better(a)) best = { a, layout: p.layout };
         }
@@ -133,8 +142,10 @@
         if (!rank || prev && RANK[prev.rank] <= RANK[rank]) return;
         candidates.set(entry.id, { entry, rank, size, nameKind, alignment: best ? best.a.k : 0, exact: best ? best.a.exact : false, folder: best?.a.folder ?? null, layout: best?.layout ?? null, scope: best ? scopeOf(best.a, best.layout) : null });
       };
-      for (const n of f.names) for (const entry of index.byName.get(n) ?? []) consider(entry, n === f.lowerName ? 'provider' : 'recorded');
-      for (const entry of index.byStem.get(norm(stemOf(f.fileName))) ?? []) if (extOf(entry.name) !== extOf(f.fileName) && !f.names.includes(norm(entry.name))) consider(entry, 'extension-changed');
+      for (const n of f.names) for (const entry of index.byName.get(n) ?? []) consider(entry, f.plannedNames.has(n) ? 'planned' : f.recordedNames.has(n) ? 'recorded' : 'provider');
+      for (const stem of new Set(f.names.map(n => norm(stemOf(n))))) {
+        for (const entry of index.byStem.get(stem) ?? []) if (!f.names.includes(norm(entry.name))) consider(entry, 'extension-changed');
+      }
       const list = [...candidates.values()].sort((a, b) => score(a) - score(b) || b.alignment - a.alignment);
       results.set(f.fileKey, { file: f, candidates: list });
       for (const c of list) { if (!claims.has(c.entry.id)) claims.set(c.entry.id, []); claims.get(c.entry.id).push({ fileKey: f.fileKey, rank: c.rank, score: score(c) }); }

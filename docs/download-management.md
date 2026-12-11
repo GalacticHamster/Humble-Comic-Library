@@ -7,20 +7,20 @@ active account's verified Humble Library entitlements can authorize downloads.
 
 1. In **Select content**, search or filter by content type and file availability. Select the
    current page, all filtered titles, the entire eligible library, or individual purchases,
-   titles and files. Expanding a title shows files Humble has already listed. Use **Check file
-   availability** for selected or new purchases if file information is missing. Keep a
-   signed-in Humble Library tab open for these checks and for new download links.
-2. In **Preferences**, put your preferred book, comic and audiobook formats first, or select
-   all formats. Individual file choices can override a title's default selection. Choose
+   titles and files. Expanding a title shows files Humble has already listed. Preparing a plan
+   checks missing file information for the selection. Keep a signed-in Humble Library tab open
+   for these checks and for new download links.
+2. In **Preferences**, choose an independent format rule for books, comics and audiobooks.
+   Individual file choices can override a title's default selection. Choose
    a folder layout, root, date style, filename style and optional supplements. The path
    preview uses your selected purchase when files are available. Otherwise it shows an
    example. The root is relative to the browser's download directory, which the browser
    controls. Saved purchase folders retain their names for the same organization policy.
-3. Choose **Review download plan** to see the exact files, intended destinations, known
+3. Choose **Prepare download plan** to see the exact files, intended destinations, known
    bytes, unknown sizes, duplicates to skip and items needing a check. Review the updated
    plan if file information or account selection changes. Plans with more than 25 files or
    more than 5 GiB of known size require an additional confirmation.
-4. **Allow downloads** grants the browser's optional permission and enables transfers.
+4. **Start selected downloads** requests the browser's optional permission on first use.
    Browsing saved inventory and preferences remains available without permission. Allowing
    permission does not by itself queue files. Removing permission holds pending work.
    Native transfers may continue in the browser while the extension cannot monitor them.
@@ -161,7 +161,7 @@ determines which plans and records can be used.
 - An incomplete later reply never removes files verified before: an unresolved item keeps its
   earlier files, marked `staleSince`.
 - Discovery is bounded to 25 purchases per batch with 1.5 seconds between purchases, in addition
-  to the tab's request pacing. One-minute alarms resume work. Discovery supports new, stale
+  to the tab's request pacing. One-shot alarms resume pending work and retries. Discovery supports new, stale
   (older than 30 days), retry, all, and selected purchases. Account or provider-wide failures
   pause the job. A per-purchase failure is retried after 1, 5 and 30 minutes. Cancelling restores
   pending purchases to their prior states. Discovery saves metadata without queuing files or
@@ -178,7 +178,8 @@ determines which plans and records can be used.
 
 - The input is normalized files: `fileKey`, purchase and item titles, content type, format, label,
   size and checksums. `fileKey = humble:<itemId>:<hash(platform|key|link)>`.
-- Policy: format order per content type, mode, supplements, and new copy. The format orders are:
+- Policy: independent format rules per supported content type, supplements, duplicate bundles,
+  and new copies. The default format orders are:
 
   | Content type | Order |
   |---|---|
@@ -187,13 +188,22 @@ determines which plans and records can be used.
   | Audiobook | MP3 > M4B > M4A > FLAC > OGG > WAV > ZIP |
 - Preferences choose among each type's edition formats only. Other formats (source code, extras,
   unknown) are companions and are kept.
-- When an item has several distinct files in the chosen format, all of them are kept. Items with
-  no preferred format keep every format. Identical content (same md5 and size) is kept once.
+- When an item has several distinct files in a chosen format, all of them are kept. Highest
+  preferred falls back to all available editions when none match. All selected skips editions
+  outside its list. All available keeps every edition. The existing handling of media without
+  format rules and the distinction between supplemental and companion files are preserved.
+- Matching files inside one title can be combined when format, checksum and size agree. Across
+  purchases the default skips only identically named bundles with complete matching inventories
+  of items, formats, sizes and provider checksums. Incomplete listings, different tiers and changed
+  files remain separate. Matching files in unrelated bundles keep independent destinations.
 - Paths are relative to the browser's download folder. The organization policy offers
   `type-bundle`, `bundle`, `year-type-bundle`, `type-bundle-title` and `type` layouts.
   It supports a configurable root, compact, underscore, hyphen and readable bundle styles,
   and provider or compact file stems. The `hb-default`, `compact-dated` and
   `reference-compatible` presets set the usual combinations.
+- The flat **Content type / Files** layout gives each file a stable purchase-specific filename
+  suffix. It is the same whether planned alone or together with other purchases. Existing download
+  records retain their saved paths. Path fitting preserves extensions and disambiguating suffixes.
 - Dates come from the same historical/native reconciliation as Titles and Bundles & Orders
   (`HumbleLibraryBrowser.reconcile`), in this order:
   - **Historical order:** an imported historical order's own transaction date, when that order is
@@ -254,7 +264,8 @@ determines which plans and records can be used.
   outside transactions and is fenced by a claim token.
 - Each confirmed plan is a session. Held sessions (from migration or an account change) start
   nothing until released. *Resume all* and new plans never release them.
-- At most 2 concurrent transfers. Each pump runs on a 1-minute alarm and on events.
+- At most 2 concurrent transfers. Events wake the pump directly. A one-shot alarm covers active
+  transfer reconciliation, ready work and scheduled retries. Idle or disabled workers clear it.
 - An attempt record with a one-way URL digest is saved before `downloads.download()` is called. The
   signed link is passed straight to the browser and never stored.
 - Per-file limits survive restarts: 4 link requests, 3 transfer initiations, 5 resumes. A circuit
@@ -324,8 +335,8 @@ The background never contacts Humble. It asks a registered Humble tab (`HCL_DL_P
 - A signed link is accepted only if:
   - exactly one `ok` result names the file;
   - it is the matching `downloadKey`;
-  - it is HTTPS on the default port;
-  - the host is `humble.com`, `humblebundle.com` or a subdomain.
+  - it is HTTPS on the default port, without embedded credentials;
+  - the host is a subdomain of `humble.com` or `humblebundle.com`.
 
 ## 3. Reusability and the provider adapter boundary
 
@@ -552,8 +563,6 @@ Each preferred file is in one category:
 | `differs` | Present in the checked folder, but its size or checksum differs from Humble's listing (an older copy, or a listing that is out of date) | Replace |
 | `changed` | Humble's contents differ from the recorded version | Updates |
 | `needs-verification` | Recorded as downloaded (here, or in imported history that is not trusted), but not confirmed in the location | — |
-| `equivalent-present` | Content confirmed by checksum in the checked folder, but the same file belongs to more than one purchase; never this purchase's own copy | — |
-| `equivalent-downloaded` | Never downloaded itself, but content with the same published checksum was downloaded for another purchase of this account | — |
 | `uncertain` | Ambiguous or unconfirmed match in the checked folder | — |
 | `new-purchase` | Purchased after the last backup activity (verified purchase date) | New |
 | `newly-listed` | First listed after the last backup activity | New |
@@ -564,9 +573,11 @@ Each preferred file is in one category:
 The last backup activity is the newest recorded completion or the location's last check. A
 missing date never becomes "new". A changed file is downloaded as a new copy beside the old one;
 a repair is a new copy of the missing file, and a replacement a new copy beside a differing one.
-Categories without a group are never selected by default, so identical content is not
-downloaded again unnecessarily; any file can still be chosen in the plan, and a new copy can
-always be requested. A full check also reads a copy at its expected place whose size differs: if
+Categories without a group are never selected by default. A checksum match attributed to a
+different purchase does not satisfy this file's backup requirement. A separate bundle-level
+exclusion can use a complete matching purchase, with recorded completion for an ordinary plan
+or checksum-confirmed files in the checked location for a backup plan. The exclusion never
+records the skipped bundle as downloaded or verified. A full check also reads a copy at its expected place whose size differs: if
 its checksum matches Humble's, Humble's listed size is out of date and the copy is verified
 (`provider-size-outdated`). Incremental options and each file's latest recorded
 completion are part of the plan's review stamp: a plan reviewed for one selection cannot start
@@ -761,7 +772,10 @@ destinations by purchase. Expand a purchase to inspect or change individual file
 The browser asks for download permission when you first select **Start selected
 downloads**. Ordinary plans skip completed files. For an additional copy, select
 **Allow new copies of completed files** and review the plan again. In Preferences,
-move formats up or down to choose which file HB prefers.
+set the format rule for each media type and move formats up or down to change priority.
+Select **Include identical bundle purchases in this plan** for separate copies in one plan,
+or change the preference for future plans. The summary shows the skipped purchases and
+estimated space saved.
 
 The Backup tab offers three workflows. **Create a new backup** prepares a library
 download plan. **Update an existing backup** guides you through checking a folder,
@@ -770,3 +784,8 @@ backup** checks a folder without opening a download plan. Quick checks compare
 names and sizes. Choose Full to check file contents against Humble's available
 checksums. Files outside confirmed folder coverage remain unknown. The folder you
 check can differ from the destination set in your browser.
+
+**Clear Download Manager data** is available under **Preferences → Download Manager settings
+and diagnostics**. Finish or cancel active transfers first. Clearing applies to all saved
+accounts in this browser and disables the manager beta. It leaves downloaded files, browser
+history, exported files and saved Humble purchases in place.

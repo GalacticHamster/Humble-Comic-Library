@@ -89,6 +89,28 @@ test('companion files (source code, extras) are kept beside the preferred editio
   const p = planOf(tech);
   assert.deepEqual(chosen(p), ['code.epub', 'source-code.zip']); assert(p.notes.some(n => n.note === 'companion-files-kept'));
 });
+test('books, comics and audio can independently select formats without changing other media', () => {
+  const list = files([
+    [1, {format: 'epub', fileName: 'book.epub', contentType: 'book', itemId: 'book'}],
+    [2, {format: 'pdf', fileName: 'book.pdf', contentType: 'book', itemId: 'book'}],
+    [3, {format: 'mobi', fileName: 'book.mobi', contentType: 'book', itemId: 'book'}],
+    [4, {format: 'cbz', fileName: 'comic.cbz', contentType: 'comic', itemId: 'comic'}],
+    [5, {format: 'pdf', fileName: 'comic.pdf', contentType: 'comic', itemId: 'comic'}],
+    [6, {format: 'mp3', fileName: 'audio1.mp3', contentType: 'audiobook', itemId: 'audio'}],
+    [7, {format: 'mp3', fileName: 'audio2.mp3', contentType: 'audiobook', itemId: 'audio'}],
+    [8, {format: 'flac', fileName: 'audio.flac', contentType: 'audiobook', itemId: 'audio'}],
+    [9, {format: 'zip', fileName: 'software.zip', contentType: 'software', itemId: 'software'}],
+    [10, {format: 'zip', fileName: 'book-extra.zip', contentType: 'book', itemId: 'book', supplemental: true}]
+  ]);
+  const policy = {formatModes: {book: 'selected', comic: 'all', audiobook: 'preferred'},
+    preferences: {book: ['epub', 'mobi'], comic: ['cbz'], audiobook: ['wav', 'mp3']}};
+  assert.deepEqual(chosen(planOf(list, {policy})), ['audio1.mp3', 'audio2.mp3', 'book-extra.zip', 'book.epub', 'book.mobi', 'comic.cbz', 'comic.pdf', 'software.zip']);
+  const noEdition = planOf(list, {policy: {...policy, preferences: {...policy.preferences, book: ['azw3']}, supplemental: false}});
+  assert(noEdition.notes.some(note => note.itemId === 'book' && note.note === 'no-selected-format'));
+  assert(!noEdition.entries.some(e => e.file.itemId === 'book'));
+  const legacy = planOf(list, {policy: {mode: 'selected', selectedFormats: ['flac']}});
+  assert.deepEqual(chosen(legacy), ['audio.flac', 'book-extra.zip'], 'existing global selections keep their original behavior');
+});
 test('unknown formats and media are kept rather than silently dropped; supplements are configurable', () => {
   const odd = files([[1, {format: 'azw3', fileName: 'x.azw3'}], [2, {itemId: 'item-1', format: 'unknown', fileName: 'x.bin'}]]);
   const p = planOf(odd); assert.deepEqual(chosen(p), ['x.azw3', 'x.bin']); assert.equal(p.notes[0].note, 'no-preferred-format');

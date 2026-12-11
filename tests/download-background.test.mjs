@@ -23,19 +23,23 @@ export async function background({sources = {}, state = {}, campaigns = []} = {}
   let stored = {humbleAccountId: ACCOUNT, humbleProfileLabel: '', hclDownloadsExperimental: true,
     libraryEntitlements: {version: 1, scopes: [{...SCOPE, localAccountId: ACCOUNT, profileLabel: '', lastScan: null, sync: null,
       observations: [obs('item-1', 'Prose', 'purchase-1', 'Humble Book Bundle: Shelf', ['epub']), obs('item-2', 'Comic', 'purchase-1', 'Humble Book Bundle: Shelf', ['cbz']), obs('item-3', 'Later', 'purchase-2', 'Humble Book Bundle: Later', ['epub'])]}]}, ...state};
-  const listeners = [], downloads = fakeDownloads({extensionId: 'ext'});
+  const listeners = [], alarmListeners = [], downloads = fakeDownloads({extensionId: 'ext'});
+  let alarm = null, handlesCleared = 0;
   const area = {get: async d => d === null ? copy(stored) : typeof d === 'string' ? {[d]: copy(stored[d])} : Array.isArray(d) ? Object.fromEntries(d.map(k => [k, copy(stored[k])])) : {...copy(d), ...Object.fromEntries(Object.keys(d).filter(k => k in stored).map(k => [k, copy(stored[k])]))},
     set: async patch => { stored = {...stored, ...copy(patch)}; }, remove: async keys => { for (const k of [].concat(keys)) delete stored[k]; }};
   const event = () => ({addListener: f => listeners.push(f)});
   const chrome = {runtime: {id: 'ext', getURL: p => 'chrome-extension://ext/' + p, getManifest: () => ({version: 'test'}), onMessage: {addListener: f => listeners.push(f)}, sendMessage: async () => null},
-    storage: {local: area, session: {get: async d => ({...d}), set: async () => {}}, onChanged: event()}, alarms: {get: async () => null, create: () => {}, clear: async () => {}, onAlarm: event()},
+    storage: {local: area, session: {get: async d => ({...d}), set: async () => {}}, onChanged: event()}, alarms: {
+      get: async () => alarm, create: (name, options) => { alarm = {name, scheduledTime: options.when, ...options}; },
+      clear: async () => { alarm = null; }, onAlarm: {addListener: fn => alarmListeners.push(fn)}
+    },
     permissions: {onAdded: event(), onRemoved: event()}, tabs: {sendMessage: async () => { throw Error('no tab'); }}, downloads: {...downloads, onChanged: event(), show: () => {}}};
   const context = vm.createContext({console, URL, TextEncoder, TextDecoder, FormData, AbortSignal, Date, crypto: webcrypto, setTimeout, clearTimeout, structuredClone, chrome, navigator: {userAgent: 'Node'}});
   context.globalThis = context;
   for (const f of FILES) {
     vm.runInContext(sources[f] ?? fs.readFileSync(new URL('../' + f, import.meta.url), 'utf8'), context, {filename: f});
     // The background opens the memory store in place of IndexedDB.
-    if (f === 'download-store.js') { const S = context.LibraryDownloadStore, db = S.memory(); context.LibraryDownloadStore = {...S, indexedDB: async () => db}; context.testDb = db; }
+    if (f === 'download-store.js') { const S = context.LibraryDownloadStore, db = S.memory(); context.LibraryDownloadStore = {...S, indexedDB: async () => db, clearBackupHandles: async () => { handlesCleared++; }}; context.testDb = db; }
   }
   const service = await context.HumbleDownloadService.ready, db = context.testDb, D = context.LibraryDownloads;
   // Verified files, as discovery would admit them.
@@ -55,7 +59,10 @@ export async function background({sources = {}, state = {}, campaigns = []} = {}
     }
     if (!handled) reject(Error('no handler'));
   });
-  return {request, db, files, engine: service.engine, downloads, D, context, setAccount: id => { stored.humbleAccountId = id; }};
+  return {request, db, files, engine: service.engine, discovery: service.discovery, downloads, D, context,
+    get alarm() { return alarm; }, get handlesCleared() { return handlesCleared; },
+    fireAlarm() { const previous = alarm; alarm = null; for (const fn of alarmListeners) fn(previous ?? {name: 'hcl-downloads'}); },
+    setAccount: id => { stored.humbleAccountId = id; }};
 }
 
 const IDS = ['purchase-1', 'purchase-2'];
@@ -425,7 +432,7 @@ test('negative control: deriving the year from the current folder date would mov
   const plan = await b.request('plan', {purchaseIds: ['purchase-1'], policy: {mode: 'all'}, organization: YEARS, expectedAccount: ACCOUNT});
   assert.equal(targetsOf(plan)['purchase-1'], '2019/Books/Shelf');
 });
-test('identical content downloaded for another purchase is recognized, not selected by default, and still downloadable on request', async () => {
+test('identical content downloaded for a different bundle does not suppress that file', async () => {
   const b = await background(), [a, , c] = b.files, D = b.context.LibraryDownloads;
   // purchase-2's file has the same published content as purchase-1's first file, which was downloaded.
   await b.db.tx(['files', 'history'], 'readwrite', async t => {
@@ -434,7 +441,149 @@ test('identical content downloaded for another purchase is recognized, not selec
   });
   const ask = {purchaseIds: ['purchase-2'], policy: {mode: 'all'}, incremental: {include: ['new']}, expectedAccount: ACCOUNT}, plan = await b.request('plan', ask);
   const entry = plan.entries.find(e => e.fileKey === c.fileKey);
-  assert.deepEqual([entry.status, entry.include, entry.selectable], ['equivalent-downloaded', false, true]);
+  assert.deepEqual([entry.status, entry.include, entry.selectable], ['not-recorded', true, true]);
   const queued = await b.request('enqueue', {...ask, fileKeys: [c.fileKey], stamp: plan.stamp});
-  assert.equal(queued.added, 1, 'an explicit choice downloads it');
+  assert.equal(queued.added, 1, 'the default choice downloads it into the other bundle');
+});
+
+async function repeatedBundle() {
+  const b = await background(), area = b.context.chrome.storage.local;
+  const state = (await area.get('libraryEntitlements')).libraryEntitlements;
+  const first = state.scopes[0].observations.filter(o => o.parentId === 'purchase-1');
+  state.scopes[0].observations.push(...first.map(o => ({...o, nativeId: o.nativeId + '-copy', parentId: 'purchase-copy'})));
+  await area.set({libraryEntitlements: state});
+  await b.db.tx(['files', 'purchases'], 'readwrite', async t => {
+    const firstRecord = await t.get('purchases', [ACCOUNT, 'purchase-1']);
+    await t.put('purchases', {...firstRecord, purchaseId: 'purchase-copy', items: firstRecord.items.map(i => ({...i, itemId: i.itemId + '-copy'}))});
+    for (const f of b.files.filter(f => f.purchaseId === 'purchase-1')) await t.put('files', {...f, fileKey: f.fileKey + '-copy',
+      purchaseId: 'purchase-copy', itemId: f.itemId + '-copy', providerRef: {...f.providerRef, purchaseId: 'purchase-copy', itemId: f.itemId + '-copy'}});
+  });
+  return b;
+}
+const repeatPlan = {purchaseIds: ['purchase-1', 'purchase-copy'], expectedAccount: ACCOUNT};
+
+test('exact complete copies of a named bundle are planned once, with deliberate separate copies available', async () => {
+  const b = await repeatedBundle();
+  const plan = await b.request('plan', repeatPlan);
+  assert.deepEqual(copy(plan.duplicatePurchases), [{purchaseId: 'purchase-copy', representative: 'purchase-1', files: 2, bytes: 300}]);
+  assert(plan.entries.filter(row => row.purchaseId === 'purchase-copy').every(row => !row.selectable && !row.include));
+  assert.equal((await b.request('plan', {...repeatPlan, policy: {duplicatePurchases: 'separate'}})).entries.filter(row => row.include).length, 4);
+  assert.equal((await b.request('plan', {...repeatPlan, keepPurchaseIds: ['purchase-copy']})).entries.filter(row => row.include).length, 4);
+  assert.equal((await b.request('plan', {...repeatPlan, itemIds: ['item-1', 'item-1-copy']})).entries.filter(row => row.include).length, 2, 'partial selections stay independent');
+});
+
+test('partial data, different tiers and revised checksums keep bundle copies independent', async () => {
+  const b = await repeatedBundle();
+  const original = await b.db.tx(['purchases'], 'readonly', t => t.get('purchases', [ACCOUNT, 'purchase-copy']));
+  const put = value => b.db.tx(['purchases'], 'readwrite', t => t.put('purchases', value));
+  await put({...original, status: 'partial'});
+  assert.equal((await b.request('plan', repeatPlan)).duplicatePurchases.length, 0);
+  await put({...original, redeemElsewhere: 1});
+  assert.equal((await b.request('plan', repeatPlan)).duplicatePurchases.length, 0);
+  await put(original);
+  await b.db.tx(['files'], 'readwrite', async t => {
+    const f = await t.get('files', [ACCOUNT, b.files[0].fileKey + '-copy']);
+    await t.put('files', {...f, checksums: {md5: 'c'.repeat(32)}});
+  });
+  assert.equal((await b.request('plan', repeatPlan)).duplicatePurchases.length, 0);
+});
+
+test('later plans can use a complete equivalent purchase without writing fictitious completion', async () => {
+  const b = await repeatedBundle();
+  const files = b.files.filter(f => f.purchaseId === 'purchase-1');
+  await b.db.tx(['history'], 'readwrite', async t => {
+    for (const f of files) await t.put('history', {accountId: ACCOUNT, fileKey: f.fileKey, purchaseId: f.purchaseId,
+      completedAt: '2026-11-03T00:00:00.000Z', signature: b.D.signature(f)});
+  });
+  const ask = {...repeatPlan, purchaseIds: ['purchase-copy']};
+  assert.equal((await b.request('plan', ask)).duplicatePurchases[0].representative, 'purchase-1');
+  assert.equal((await b.request('plan', {...ask, incremental: {include: ['new']}})).duplicatePurchases[0].representative, 'purchase-1');
+  assert.equal((await b.request('plan', {...ask, incremental: {locationId: 'browser-downloads', include: ['new']}})).duplicatePurchases.length, 0, 'any recorded completion elsewhere is not a verified backup');
+  await b.db.tx(['checks', 'verifications'], 'readwrite', async t => {
+    await t.put('checks', {id: 'latest', accountId: ACCOUNT, locationId: 'browser-downloads', startedAt: '2026-11-04T00:00:00.000Z'});
+    for (const f of files) await t.put('verifications', {accountId: ACCOUNT, locationId: 'browser-downloads', fileKey: f.fileKey,
+      state: 'located', checksum: {algorithm: 'md5', expected: f.checksums.md5, result: 'match'}, checkId: 'latest'});
+  });
+  const update = await b.request('plan', {...ask, incremental: {locationId: 'browser-downloads', include: ['new', 'repair']}});
+  assert.equal(update.duplicatePurchases[0].representative, 'purchase-1', 'the checked folder supplies its own evidence');
+  assert.equal((await b.db.tx(['verifications'], 'readonly', t => t.query('verifications'))).length, 2);
+  assert.equal((await b.db.tx(['history'], 'readonly', t => t.query('history'))).length, 2);
+});
+
+test('flat paths survive separately planned purchases and backup lookup', async () => {
+  const b = await repeatedBundle(), organization = {layout: 'type'};
+  await b.request('policy-set', {organization, expectedAccount: ACCOUNT});
+  const ask = {...repeatPlan, policy: {duplicatePurchases: 'separate'}};
+  const together = await b.request('plan', ask);
+  const apart = await Promise.all(ask.purchaseIds.map(purchaseId => b.request('plan', {...ask, purchaseIds: [purchaseId]})));
+  const targets = plan => plan.entries.map(e => e.target).sort();
+  assert.deepEqual(copy(targets(together)), copy(apart.flatMap(targets).sort()));
+  assert.equal(new Set(targets(together)).size, 4);
+  const expected = await b.request('backup-expected', {locationId: 'browser-downloads', expectedAccount: ACCOUNT});
+  const file = together.entries.find(e => e.fileName === 'prose.epub');
+  const B = b.context.LibraryDownloadBackup;
+  const found = B.match(B.buildIndex([{path: file.target, size: file.expectedSize}]), expected.files);
+  assert.equal(found.results.get(file.fileKey).state, 'located');
+  assert.notEqual(found.results.get(file.fileKey + '-copy').state, 'located');
+});
+
+test('an idle or disabled worker cancels the old repeating alarm without writing queue state', async () => {
+  const b = await background();
+  await settle();
+  assert.equal(b.alarm, null);
+  const puts = b.db.stats.puts;
+  b.context.chrome.alarms.create('hcl-downloads', {periodInMinutes: 1});
+  b.fireAlarm();
+  await settle();
+  assert.equal(b.alarm, null);
+  assert.equal(b.db.stats.puts, puts);
+  await b.context.chrome.storage.local.set({hclDownloadsExperimental: false});
+  b.fireAlarm();
+  await settle();
+  assert.equal(b.alarm, null);
+  assert.equal(b.db.stats.puts, puts);
+});
+
+test('a one-shot alarm covers pending discovery and clears when it becomes blocked', async () => {
+  const b = await background();
+  await b.discovery.start(ACCOUNT, [{purchaseId: 'purchase-1'}], {mode: 'all'});
+  const later = Date.now() + 300_000;
+  await b.db.tx(['purchases'], 'readwrite', async t => {
+    const row = await t.get('purchases', [ACCOUNT, 'purchase-1']);
+    await t.put('purchases', {...row, nextAttemptAt: later});
+  });
+  b.fireAlarm();
+  await settle();
+  assert.equal(b.alarm?.when, later, 'the next wake uses the persisted retry deadline');
+  assert.equal(b.alarm.periodInMinutes, undefined);
+  await b.db.tx(['purchases'], 'readwrite', async t => {
+    const row = await t.get('purchases', [ACCOUNT, 'purchase-1']);
+    await t.put('purchases', {...row, nextAttemptAt: null});
+  });
+  b.fireAlarm();
+  await settle();
+  assert.equal((await b.discovery.status(ACCOUNT)).paused.reason, 'provider-unavailable');
+  assert.equal(b.alarm, null, 'the registered provider tab can wake work after it becomes available');
+});
+
+test('confirmed deletion clears only manager data and refuses active transfers or stale folder results', async () => {
+  const b = await background(), area = b.context.chrome.storage.local;
+  await settle();
+  const before = await area.get(['libraryEntitlements', 'humbleAccountId']);
+  await b.request('confirm-provider-account', {expectedAccount: ACCOUNT, confirmed: true});
+  await assert.rejects(b.request('delete-data', {}), /Confirm/u);
+  const active = {id: 'synthetic-active', state: 'downloading', accountId: ACCOUNT, seq: 1};
+  await b.db.tx(['queue'], 'readwrite', t => t.put('queue', active));
+  await assert.rejects(b.request('delete-data', {confirmed: true}), /Finish or cancel/u);
+  assert.equal(b.handlesCleared, 0);
+  await b.db.tx(['queue'], 'readwrite', t => t.delete('queue', active.id));
+  await area.set({'dlm:humble:0': {historical: true}, 'unrelated': 'retained'});
+  assert.equal((await b.request('delete-data', {confirmed: true})).cleared, true);
+  assert.equal(b.handlesCleared, 1);
+  assert.deepEqual(await area.get(['libraryEntitlements', 'humbleAccountId']), before);
+  assert.equal((await area.get('unrelated')).unrelated, 'retained');
+  assert.equal((await area.get({'dlm:humble:0': null}))['dlm:humble:0'], null);
+  assert.equal((await area.get('hclDownloadsExperimental')).hclDownloadsExperimental, false);
+  assert(Object.entries(b.db.snapshot()).every(([key, records]) => key === 'control' || !records.length));
+  await assert.rejects(b.request('backup-apply', {locationId: 'browser-downloads'}), /Check the folder again/u);
 });

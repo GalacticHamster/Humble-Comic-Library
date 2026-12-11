@@ -92,7 +92,7 @@ function savedState(observations = [observation('item-1', 'Synthetic Prose'), ob
 
 test('signed links are accepted only from HTTPS Humble download hosts', () => {
   for (const ok of ['https://dl.humble.com/a.epub?t=1', 'https://cdn.humble.com/x', 'https://dl.humblebundle.com/x']) assert.equal(H.allowUrl(new URL(ok)), true, ok);
-  for (const bad of ['http://dl.humble.com/a', 'https://dl.humble.com:8443/a', 'https://humble.com.evil.example/a', 'https://evilhumble.com/a', 'https://127.0.0.1/a', 'ftp://dl.humble.com/a']) assert.equal(H.allowUrl(new URL(bad)), false, bad);
+  for (const bad of ['http://dl.humble.com/a', 'https://dl.humble.com:8443/a', 'https://synthetic@cdn.humble.com/a', 'https://humble.com.evil.example/a', 'https://evilhumble.com/a', 'https://127.0.0.1/a', 'ftp://dl.humble.com/a']) assert.equal(H.allowUrl(new URL(bad)), false, bad);
 });
 test('downloadable purchases come only from the active saved account’s existing Library records', () => {
   const inv = H.inventory(savedState([observation('item-1', 'Synthetic Prose'), observation('gone', 'Gifted Book', {gift: 'gifted'}), observation('k1', 'Game', {namespace: 'steam', delivery: null}), observation('k2', 'Only Key', {namespace: 'steam', delivery: null, parentId: 'keys-only'})]));
@@ -199,20 +199,21 @@ test('a remembered action skips discovery after a reload; a stale one is replace
   assert.deepEqual(copy(await bg.acquire(item)), {ok: true, url: 'https://dl.humble.com/x?t=SECRET'});
   assert.equal(saved, ACTION); await bg.acquire(item); assert.equal(sent[1].hint, ACTION);
 });
-test('a changed action identifier is rediscovered once; a persistent mismatch stops as incompatible', async () => {
+test('a changed action identifier is rediscovered once; a persistent mismatch stops with an action error', async () => {
   const p = provider(); await p.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE});
   p.state.action = NEXT_ACTION; p.clock.t += 600000;
   const url = await p.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE});
   assert.match(url, /^https:\/\/dl\.humble\.com\//u);
   assert.deepEqual(p.requests.filter(r => r.method === 'POST').map(r => r.headers['Next-Action']), [ACTION, ACTION, NEXT_ACTION]);
   const broken = provider({post: () => response('Server action not found.', {status: 404, type: 'text/plain'})});
-  await assert.rejects(broken.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE}), e => e.code === 'incompatible');
+  await assert.rejects(broken.source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE}), e => e.code === 'download-action-unavailable');
   assert.equal(broken.requests.filter(r => r.method === 'POST').length, 2);
   for (const source of [chunk(null), chunk(ACTION) + chunk(NEXT_ACTION)]) {
     const none = provider({post: () => { throw Error('must not sign'); }});
     const f = none.fetcher;
     const s = H.createSource({fetcher: async (path, init) => path.endsWith('product-downloads.js') ? response(source, {type: 'application/javascript'}) : f(path, init), now: () => 0, sleep: async () => {}});
-    await assert.rejects(s.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE}), e => e.code === 'incompatible');
+    await assert.rejects(s.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE}), e => e.code === 'download-action-unavailable');
+    assert.equal(none.requests.filter(r => r.method === 'POST').length, 0);
   }
 });
 test('provider failures map to sign-in, rate-limit, transient and refusal outcomes', async () => {

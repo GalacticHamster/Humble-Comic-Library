@@ -208,26 +208,36 @@
     for (const f of ordered) {
       let parts = [...dirOf(f), nameOf(f)];
       if (counts.get(keyOf(parts)) > 1 && policy.layout !== 'type-bundle-title' && policy.layout !== 'type') { parts = [...dirOf(f), segment(f.itemTitle), nameOf(f)]; renamed.push(f.fileKey); }
-      if (used.has(keyOf(parts))) {
-        const { stem, ext } = splitName(parts.at(-1)), tag = ' [' + hash(f.fileKey).slice(0, 6) + ']';
-        parts[parts.length - 1] = fileName(stem + tag + (ext ? '.' + ext : ''));
-        if (!renamed.includes(f.fileKey)) renamed.push(f.fileKey);
-      }
-      used.add(keyOf(parts));
-      paths.set(f.fileKey, fit(parts));
+      try {
+        const flat = policy.layout === 'type';
+        const fitted = flat ? null : fit(parts);
+        const collision = flat || used.has(pathKey(fitted));
+        const target = collision ? fit(parts, ' [' + hash(JSON.stringify([purchase.purchaseId, f.fileKey])).slice(0, 14) + ']') : fitted;
+        if (used.has(pathKey(target))) continue;
+        used.add(pathKey(target));
+        if (collision && !renamed.includes(f.fileKey)) renamed.push(f.fileKey);
+        paths.set(f.fileKey, target);
+      } catch { /* An unfit file is reported by the planner without invalidating other files. */ }
     }
     return { paths, renamed };
   }
-  // Within the path limit: shorten the title folder, then the bundle folder, never the file name or root.
-  function fit(parts) {
-    try { return joinPath(parts); } catch (error) { if (!/too long/u.test(error.message)) throw error; }
+  // Preserve the extension and disambiguators even when the complete path needs shortening.
+  function fit(parts, suffix = '') {
     const out = [...parts];
-    for (let i = out.length - 2; i >= 1; i--) {
-      const over = [...out.join('/')].length - LIMITS.path;
-      if (over <= 0) break;
-      const keep = Math.max(12, [...out[i]].length - over);
-      out[i] = segment(out[i], { max: keep });
+    const shortFile = (name, max, tail) => {
+      const { stem, ext } = splitName(name), extension = ext ? '.' + ext : '';
+      const budget = max - [...tail].length - extension.length;
+      if (budget < 1) throw Error('Download path is too long.');
+      return segment(stem, { max: budget, fallback: 'f' }) + tail + extension;
+    };
+    const last = out.length - 1;
+    if (suffix) out[last] = shortFile(out[last], LIMITS.file, suffix);
+    const excess = () => [...out.join('/')].length - LIMITS.path;
+    for (let i = last - 1; i >= 0 && excess() > 0; i--) {
+      const length = [...out[i]].length, keep = Math.max(i ? 26 : 20, length - excess());
+      if (keep < length) out[i] = segment(out[i], { max: keep - 11 }) + '_' + hash(out[i]).slice(0, 10);
     }
+    if (excess() > 0) out[last] = shortFile(parts[last], [...out[last]].length - excess(), suffix || ' [' + hash(parts[last]).slice(0, 14) + ']');
     return joinPath(out);
   }
 

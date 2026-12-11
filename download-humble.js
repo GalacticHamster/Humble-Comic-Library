@@ -20,7 +20,8 @@
   const TEST_ORIGINS = Object.freeze([]);
   function allowUrl(url) {
     if (TEST_ORIGINS.includes(url.origin)) return true;
-    return url.protocol === 'https:' && url.port === '' && (url.hostname === 'dl.humble.com' || url.hostname.endsWith('.humble.com') || url.hostname.endsWith('.humblebundle.com'));
+    return url.protocol === 'https:' && url.port === '' && !url.username && !url.password &&
+      (url.hostname.endsWith('.humble.com') || url.hostname.endsWith('.humblebundle.com'));
   }
 
   // ------------------------------------------------------------ inventory admission
@@ -443,10 +444,13 @@
       }
       entry.source = source;
       for (const [index, path] of paths.slice(0, 40).entries()) {
-        let r; try { r = await paced(path, { credentials: 'omit', signal: AbortSignal.timeout(12000) }); } catch { entry.unreadable++; continue; }
-        entry.fetched++;
-        if (!r.ok) { entry.unreadable++; continue; }
-        const source = await r.text();
+        let source;
+        try {
+          const r = await paced(path, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(12000) });
+          entry.fetched++;
+          if (!r.ok) { entry.unreadable++; continue; }
+          source = await r.text();
+        } catch { entry.unreadable++; continue; }
         if (source.length > 4000000) continue;
         for (const a of actionIn(source)) found.add(a);
         if (found.size) {
@@ -457,7 +461,7 @@
         }
       }
       remember(trace.discovery, { ...entry, candidates: found.size, identifierLength: found.size === 1 ? [...found][0].length : null, changed: found.size === 1 && action !== null && !found.has(action) });
-      if (found.size !== 1) throw fail('incompatible', 'Could not identify the Library download action.');
+      if (found.size !== 1) throw fail('download-action-unavailable', 'Could not identify the Library download action.');
       return [...found][0];
     }
     async function post(purchaseId, itemId) {
@@ -491,7 +495,7 @@
             catch (error) { remember(trace.signing, { outcome: errorCode(error), shape }); throw error; }
           } catch (error) {
             // A changed page build retires the action: look again once from a fresh page.
-            if (error.code !== 'stale' || round) throw error.code === 'stale' ? fail('incompatible', 'Humble’s signing response changed.') : error;
+            if (error.code !== 'stale' || round) throw error.code === 'stale' ? fail('download-action-unavailable', 'Humble’s signing response changed.') : error;
             remember(trace.discovery, { outcome: 'action-retired', from: actionFrom });
             action = null; actionFrom = null; d = await detail(ref.purchaseId, scope, -1);
           }
