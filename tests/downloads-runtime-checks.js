@@ -45,7 +45,7 @@ async function installedDownloadChecks(phase, config) {
     return request('enqueue', { purchaseIds: [purchaseId], policy, fileKeys: keys, stamp: plan.stamp });
   };
 
-  const seed = () => chrome.storage.local.set({ humbleAccountId: ACCOUNT, humbleProfileLabel: '', hclDownloadsExperimental: true, libraryEntitlements: { version: 1, scopes: [{ principalId: 'principal-A', userId: 'hub-A', localAccountId: ACCOUNT, profileLabel: '', lastScan: null, sync: null,
+  const seed = (enabled = true) => chrome.storage.local.set({ humbleAccountId: ACCOUNT, humbleProfileLabel: '', hclDownloadsExperimental: enabled, libraryEntitlements: { version: 1, scopes: [{ principalId: 'principal-A', userId: 'hub-A', localAccountId: ACCOUNT, profileLabel: '', lastScan: null, sync: null,
       observations: [obs('item-1', 'Synthetic Prose', 'purchase-1', PURCHASES['purchase-1'].title, ['epub', 'pdf']), obs('item-2', 'Synthetic Comic', 'purchase-1', PURCHASES['purchase-1'].title, ['cbz']),
         ...PURCHASES['purchase-2'].items.map(([id, title]) => obs(id, title, 'purchase-2', PURCHASES['purchase-2'].title, ['epub']))] }] } });
   if (phase === 'workflow-options-titles' || phase === 'workflow-options-groups') {
@@ -70,6 +70,103 @@ async function installedDownloadChecks(phase, config) {
     await until('selection from the Library link', () => document.getElementById('dl-selection').textContent.startsWith(titles + ' title') &&
       /in 1 purchase/.test(document.getElementById('dl-selection').textContent), 12000);
     return {checks: ['Download Manager applied the source selection in the new tab']};
+  }
+  if (phase === 'ordinary-bootstrap') {
+    await seed(false);
+    return {checks: []};
+  }
+  if (phase === 'ordinary-start' || phase === 'ordinary-blocked') {
+    const el = id => document.getElementById(id);
+    const control = key => [...document.querySelectorAll('[data-control]')].find(n => n.dataset.control === key);
+    const select = async key => (await until(key, () => control(key), 10000)).click();
+    const open = async key => {
+      const summary = await until(key, () => control('open/' + key), 10000);
+      if (!summary.parentElement.open) summary.click();
+    };
+    const nav = view => document.querySelector('[data-view="' + view + '"]').click();
+    const start = () => {
+      if (config.firefox) document.documentElement.dataset.hclChecks = 'click-start';
+      else el('dl-start').click();
+    };
+    if (phase === 'ordinary-start') {
+      check((await request('state')).counts.queued === 0 && !(await request('sessions')).length, 'engine starts idle');
+      const tabCount = (await chrome.tabs.query({})).length;
+      await chrome.storage.local.set({hclDownloadsExperimental: true});
+      await until('already-open library tab connected', async () => (await request('state')).providerTabs === 1, 12000).catch(async e => {
+        const {providerTabs, experimental, migration} = await request('state');
+        throw Error(e.message + ': ' + JSON.stringify({providerTabs, experimental, migration}));
+      });
+      await chrome.storage.local.set({hclDownloadsExperimental: false});
+      await until('download manager disabled', async () => !(await request('state')).experimental, 10000);
+      await chrome.storage.local.set({hclDownloadsExperimental: true});
+      await chrome.storage.session.remove('hclDownloadProviderTabs');
+      await until('local probe recovers an existing bridge without a saved registration', async () => (await request('check-humble-tab')).ready, 12000);
+      const providerTab = (await chrome.tabs.query({})).find(tab => tab.url === base + '/home/library');
+      check(providerTab, 'the opened synthetic library tab is identifiable');
+      const activated = new Promise(resolve => {
+        const listener = ({tabId}) => { if (tabId === providerTab.id) { chrome.tabs.onActivated.removeListener(listener); resolve(true); } };
+        chrome.tabs.onActivated.addListener(listener);
+      });
+      el('dl-open-humble').click();
+      const managerTab = await chrome.tabs.getCurrent();
+      check((await chrome.tabs.get(providerTab.id)).active || await Promise.race([activated, sleep(5000).then(() => false)]), 'opening the library activates the existing tab: ' + el('dl-message').textContent + ' ' + document.documentElement.dataset.hclOrdinaryError);
+      check((await chrome.tabs.query({})).length === tabCount, 'opening the library reused the existing tab');
+      await chrome.tabs.update(managerTab.id, {active: true});
+
+      check((await request('metadata', {purchaseId: 'purchase-1'})).files === 4, 'real bridge verifies the fixture account and caches its four files');
+      await request('command', {action: 'pause-all', expectedAccount: ACCOUNT});
+      const db = await LibraryDownloadStore.indexedDB(indexedDB, 'hcl-downloads-humble'), now = new Date().toISOString();
+      await db.tx(['files', 'sessions', 'queue'], 'readwrite', async t => {
+        const files = await t.query('files', {prefix: [ACCOUNT]});
+        for (const [i, name] of ['comic vol 1.cbz', 'comic vol 2.cbz', 'prose.pdf'].entries()) {
+          const file = files.find(f => f.fileName === name), held = i === 0, id = 'prior-' + i;
+          await t.put('sessions', {id, accountId: ACCOUNT, status: held ? 'held' : 'active', held: held ? {reason: 'held-by-request'} : null, planned: 1, createdAt: now, initiations: 0, label: id});
+          await t.put('queue', {id, accountId: ACCOUNT, sessionId: id, seq: i - 10, file, fileKey: file.fileKey, target: 'fixture/' + name,
+            state: i === 2 ? 'paused' : 'queued', downloadId: null, resumeId: null, signings: 0, initiations: 0, resumes: 0, holds: 0, claim: 0, updatedAt: now});
+        }
+      });
+      await db.close();
+      nav('activity');
+      await until('distinct old states', () => /1 group held/.test(el('dl-queue-status').textContent) &&
+        /1 file paused/.test(el('dl-queue-status').textContent) && !el('dl-resume-all').hidden, 10000);
+      nav('library');
+      await open('p/purchase-1');
+      await select('title/purchase-1/item-1');
+      el('dl-plan').click();
+      await until('new plan ready during a pause', () => !el('dl-start').disabled && /this plan only/.test(el('dl-start-status').textContent), 15000);
+      start();
+      await until('only the new file completed', async () => (await request('state')).counts.completed === 1, 30000);
+      const groups = await request('sessions'), state = await request('state');
+      check(state.paused && state.counts.paused === 1 && state.counts.queued === 2, 'global and individual pauses were preserved: ' + JSON.stringify({paused: state.paused, counts: state.counts, groups: groups.map(s => [s.label, s.status, s.counts])}));
+      check(groups.filter(s => s.id.startsWith('prior-')).every(s => !s.initiations) &&
+        groups.find(s => s.id === 'prior-0').status === 'held', 'older authorized, held, and individually paused groups did not start');
+      await request('session-command', {action: 'cancel', sessionId: 'prior-1', expectedAccount: ACCOUNT});
+      await request('session-command', {action: 'cancel', sessionId: 'prior-2', expectedAccount: ACCOUNT});
+      await until('no resume action for held-only work', () => el('dl-resume-all').hidden && /1 group held/.test(el('dl-queue-status').textContent), 10000);
+      return {checks: ['idle engine, existing authenticated fixture tab, registration recovery and tab reuse',
+        'first Start during global pause completed only the reviewed file and preserved earlier held, queued and paused work',
+        'Activity distinguishes held and paused work and hides Resume when only held work remains']};
+    }
+    nav('library');
+    await open('p/purchase-1');
+    await open('purchase-1/item-1');
+    const pdf = await until('PDF override', () => [...el('dl-purchases').querySelectorAll('label')]
+      .find(n => n.textContent.includes('prose.pdf'))?.firstElementChild, 12000);
+    pdf.click();
+    el('dl-plan').click();
+    await until('reviewed PDF plan', () => !el('dl-start').disabled, 10000);
+    start();
+    await until('blocked group explains action and counts as attention', () => /Blocked\. Humble did not provide a usable download action/.test(el('dl-sessions').textContent) &&
+      /1 need attention/.test(el('dl-queue-status').textContent) && /Check Humble connection/.test(el('dl-sessions').textContent), 35000);
+    check((await request('state')).counts.completed === 1, 'the signing failure did not start another file');
+    nav('library');
+    el('dl-clear-selection').click();
+    await open('p/purchase-1');
+    await select('title/purchase-1/item-2');
+    el('dl-plan').click();
+    await until('inline resolution for a blocked new plan', () => !el('dl-resolve-start').hidden &&
+      el('dl-start').disabled && /Humble did not provide a usable download action/.test(el('dl-start-status').textContent), 15000);
+    return {checks: ['a real signing-action refusal is shown as blocked, counts as attention and offers recovery in both Activity and the new plan']};
   }
   if (phase.startsWith('manager-') || ['workflow-ui', 'workflow-backup', 'workflow-library-preview'].includes(phase)) {
     const el = id => document.getElementById(id), label = id => el(id).textContent;
@@ -675,7 +772,7 @@ async function installedDownloadChecks(phase, config) {
     mode = 'unavailable';
     await planAndQueue('purchase-1', ['comic vol 1.cbz'], { redownload: true });
     await until('provider unavailable is reported', async () => (await request('state')).blocked?.reason === 'provider-unavailable');
-    mode = 'ok'; await request('command', { action: 'resume-all' });
+    mode = 'ok'; await request('retry-download-block', {reason: 'provider-unavailable', expectedAccount: ACCOUNT});
     await until('continues after the provider returns', async () => (await item('comic vol 1.cbz'))?.state === 'completed');
     checks.push('without a Humble tab the queue waits, then continues');
 
@@ -722,6 +819,7 @@ async function installedDownloadChecks(phase, config) {
     const s = await request('state'); check(s.permission, 'permission granted again');
     // This page's stand-in provider listener starts now; a link request made before it existed blocked the queue.
     await request('command', { action: 'resume-all' });
+    if ((await request('state')).blocked?.reason === 'provider-unavailable') await request('retry-download-block', {reason: 'provider-unavailable', expectedAccount: ACCOUNT});
     check((await item('prose.epub')).state === 'queued', 'resume all does not release the affected group');
     for (const group of (await request('sessions')).filter(row => row.open && row.held?.reason === 'permission-revoked')) {
       await request('session-command', { action: 'release', sessionId: group.id });

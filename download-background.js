@@ -14,8 +14,8 @@
   // tab; release packages always talk to Humble tabs.
   const TEST_PROVIDER = false;
   const remote = TEST_PROVIDER
-    ? { register: async () => {}, count: async () => 1, send: async message => (await chrome.runtime.sendMessage({ type: 'HCL_DL_TEST_PROVIDER', message }).catch(() => null)) ?? { ok: false, code: 'provider-unavailable' } }
-    : H.createRemote({ tabs: chrome.tabs, session: chrome.storage.session ?? { get: async v => v, set: async () => {} } });
+    ? { register: async () => {}, count: async () => 1, focus: async () => false, send: async message => (await chrome.runtime.sendMessage({ type: 'HCL_DL_TEST_PROVIDER', message }).catch(() => null)) ?? { ok: false, code: 'provider-unavailable' } }
+    : H.createRemote({ tabs: chrome.tabs, windows: chrome.windows, session: chrome.storage.session ?? { get: async v => v, set: async () => {} } });
   let scheduling = false, scheduleAgain = false, clearing = false, requests = 0;
   const optedIn = async () => (await area.get({ hclDownloadsExperimental: false })).hclDownloadsExperimental === true;
   function schedule() {
@@ -476,7 +476,7 @@
       const size = Number.isInteger(page) ? 40 : 1000;
       const s = await engine.status({ states: Array.isArray(queueStates) ? queueStates.filter(v => D.STATES.includes(v)) : D.STATES, limit: summaryOnly ? 0 : size, offset: Number.isInteger(page) ? Math.max(0, Math.min(page, 2500)) * size : 0 });
       const flag = (await area.get({ hclDownloadsExperimental: false })).hclDownloadsExperimental === true, accountId = s.activeAccount;
-      return { ...s, permission: Boolean(chrome.downloads), experimental: flag, providerTabs: await remote.count(), migration: { state: migration.state, counts: migration.counts ?? null },
+      return { ...s, permission: Boolean(chrome.downloads), experimental: flag, providerTabs: flag ? await remote.count() : 0, migration: { state: migration.state, counts: migration.counts ?? null },
         discovery: accountId ? await discovery.status(accountId) : null, syncBusy: await syncBusy() };
     },
     async inventory({ db }) {
@@ -567,7 +567,7 @@
         excluded: plan.excluded.map(x => ({ ...view(x.file, stale), reason: x.reason })) };
     },
     async enqueue({ db, engine }, message) {
-      const { fileKeys, label, stamp: confirmed, confirmedLarge } = message;
+      const { fileKeys, label, stamp: confirmed, confirmedLarge, startNewPlan } = message;
       if (!keyList(fileKeys, 50000) || !fileKeys.length) throw Error('Choose files to download.');
       const { hclDownloadsExperimental } = await area.get({ hclDownloadsExperimental: false });
       if (!hclDownloadsExperimental || !chrome.downloads || migration.state !== 'done') throw Error('Enable downloads before starting the plan.');
@@ -578,7 +578,17 @@
       if ((chosen.length > 25 || chosen.reduce((bytes,e) => bytes + (e.file.expectedSize ?? 0), 0) > 5 * 1024 ** 3) && confirmedLarge !== true) throw Error('Confirm the large download plan first.');
       const used = new Set(chosen.map(e => e.file.purchaseId));
       return engine.enqueue(chosen.map(e => ({ file: e.file, target: e.target, ...(typeof e.newCopy === 'boolean' ? { newCopy: e.newCopy } : {}) })), { expectedAccount: accountId, validateSavedFiles: true,
-        newCopy: plan.policy.redownload, folders: assign.filter(a => used.has(a.purchaseId)), label: typeof label === 'string' ? label : null });
+        newCopy: plan.policy.redownload, folders: assign.filter(a => used.has(a.purchaseId)), label: typeof label === 'string' ? label : null, startNewPlan: startNewPlan === true });
+    },
+    async 'focus-humble-tab'() { return remote.focus(); },
+    async 'check-humble-tab'() { return { ready: Boolean(await optedIn() && await remote.count(true)) }; },
+    async 'retry-download-block'({ engine, discovery }, { expectedAccount, reason, preparation }) {
+      if (!await optedIn() || !expectedAccount || await account() !== expectedAccount) throw Error('Select the saved Humble account before retrying.');
+      if (reason !== 'disk-full' && !await remote.count(true)) throw Error('Reload the existing Humble Library tab, then check again.');
+      if (preparation === true && ['provider-unavailable', 'signin', 'account', 'account-unavailable', 'incompatible'].includes(reason)) {
+        await discovery.unpause([reason]);
+        runDiscovery({ discovery });
+      } else await engine.retryBlock(reason, expectedAccount);
     },
     async command({ engine }, { action, ids, expectedAccount }) {
       if (!['pause', 'resume', 'cancel', 'retry', 'pause-all', 'resume-all', 'clear-finished', 'review-download-again', 'review-mark-complete', 'reset-safety-stop'].includes(action) || ids !== undefined && !keyList(ids, 50000)) throw Error('Unknown download command.');

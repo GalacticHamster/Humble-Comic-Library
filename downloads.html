@@ -121,10 +121,10 @@
     <h2 id="dl-queue-heading">Download activity</h2>
     <p id="dl-queue-status" role="status"></p>
     <p id="dl-safety" role="alert" hidden></p>
-    <div class="actions"><button id="dl-pause-all" class="secondary" type="button">Pause all</button><button id="dl-resume-all" class="secondary" type="button">Resume active groups</button>
+    <div class="actions"><button id="dl-pause-all" class="secondary" type="button" hidden>Pause existing work</button><button id="dl-resume-all" class="secondary" type="button" hidden>Resume previously authorized groups</button>
       <button id="dl-safety-reset" type="button" hidden>Continue after checking</button></div>
     <h3>Download groups</h3>
-    <p>Held groups require their own release. Starting a new plan or resuming active groups leaves held groups in place.</p>
+    <p>Release a held group from its own controls. A new plan starts independently of earlier paused work.</p>
     <div id="dl-sessions"></div>
     <label>Show transfers <select id="dl-queue-filter"><option value="open">Active and waiting</option><option value="problems">Needs attention</option><option value="finished">Completed or cancelled</option></select></label>
     <button id="dl-cancel-selected" class="secondary" type="button" disabled>Cancel selected transfers</button>

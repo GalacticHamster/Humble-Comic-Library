@@ -17,7 +17,8 @@ import {chromePipe, firefoxMarionette, freePort} from './native-protocol.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), firefox = process.argv.includes('--firefox'), humble = process.argv.includes('--humble');
 const manager = process.argv.includes('--manager'), evidence = process.argv.includes('--evidence');
 const planOnly = process.argv.includes('--plan-only');
-const workflows = process.argv.includes('--workflows');
+const ordinary = process.argv.includes('--ordinary');
+const workflows = ordinary || process.argv.includes('--workflows');
 const phase6g = process.argv.includes('--phase6g');
 // --backup: the Backup view against a synthetic existing backup in a disposable folder.
 const backup = process.argv.includes('--backup'), scale = process.argv.includes('--scale');
@@ -29,13 +30,22 @@ let binary; for (const c of candidates.filter(Boolean)) try { await access(c); b
 if (!binary) throw Error(`Set ${firefox ? 'FIREFOX_BIN' : 'CHROME_BIN'} to run installed download checks.`);
 
 const SLOW = 320 * 1024, requests = [];
+let refuseSigning = false;
 // Synthetic file contents that differ for every name (distinct volumes never share a checksum).
 const body = (name, size) => { const seed = [...name].reduce((a, c) => a + c.charCodeAt(0), 0), b = Buffer.alloc(size); for (let i = 0; i < size; i++) b[i] = (i * 31 + seed) & 255; return b; };
 const SIZES = {'prose.epub': 1000, 'prose.pdf': 2000, 'comic vol 1.cbz': 3000, 'comic vol 2.cbz': 3000, 'expiring.epub': 1000, 'slow.epub': SLOW, 'cancel.epub': SLOW, 'restart.epub': SLOW};
 if (workflows) SIZES['mismatch.epub'] = 400;
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1'), name = decodeURIComponent(url.pathname.replace(/^\/files\//u, ''));
-  requests.push({name, token: url.searchParams.get('token'), range: req.headers.range ?? null});
+  if (ordinary && (url.pathname.startsWith('/home/library') || url.pathname.startsWith('/_next/static/chunks/'))) {
+    let postData = '';
+    for await (const chunk of req) postData += chunk;
+    const reply = await serveHumble({request: {url: url.href, headers: req.headers, method: req.method, postData}});
+    res.writeHead(reply.responseCode, Object.fromEntries(reply.responseHeaders.map(h => [h.name, h.value])));
+    res.end(Buffer.from(reply.body, 'base64'));
+    return;
+  }
+  if (url.pathname.startsWith('/files/')) requests.push({name, token: url.searchParams.get('token'), range: req.headers.range ?? null});
   if (name === 'expired') { res.writeHead(403, {'Content-Type': 'text/plain'}); res.end('expired'); return; }
   const size = SIZES[name]; if (!size) { res.writeHead(404); res.end(); return; }
   let data = body(name, size), status = 200; const headers = {'Content-Type': 'application/octet-stream', 'Accept-Ranges': 'bytes'};
@@ -69,9 +79,9 @@ async function serveHumble({request}) {
   const reply = (body, type, code = 200) => ({responseCode: code, responseHeaders: [{name: 'Content-Type', value: type}], body: Buffer.from(body).toString('base64')});
   if (url.pathname === '/_next/static/chunks/product-downloads.js') return reply('self.a=1;(0,r.createServerReference)("' + 'e'.repeat(40) + '",r.callServer,void 0,r.findSourceMapURL,"revealKey");(0,r.createServerReference)("' + HUMBLE_ACTION + '",r.callServer,void 0,r.findSourceMapURL,"getSignedUrlsForEntitlements")', 'text/javascript');
   if (url.pathname === '/_next/static/chunks/app-shell.js') return reply('self.b=2;', 'text/javascript');
-  if (url.pathname === '/home/library/purchase-1' && request.method === 'GET') return reply(humblePage(), 'text/html; charset=utf-8');
+  if (['/home/library', '/home/library/purchase-1'].includes(url.pathname) && request.method === 'GET') return reply(humblePage(), 'text/html; charset=utf-8');
   if (url.pathname === '/home/library/purchase-1' && request.method === 'POST') {
-    if (headers['next-action'] !== HUMBLE_ACTION) return reply('Server action not found.', 'text/plain', 404);
+    if (refuseSigning || headers['next-action'] !== HUMBLE_ACTION) return reply('Server action not found.', 'text/plain', 404);
     const [[id]] = JSON.parse(request.postData), item = HUMBLE_ITEMS.find(i => i[0] === id);
     const map = {['synthetic_' + id]: {ebook: Object.fromEntries(item[2].map(([, web]) => [encodeLink(web), 'http://127.0.0.1:' + port + '/files/' + encodeURIComponent(web) + '?token=SYNTHETIC_SECRET']))}};
     return reply('0:{"a":"$@1","f":"","b":"synthetic"}\n1:' + JSON.stringify({ok: true, data: {signedUrls: map}}) + '\n', 'text/x-component');
@@ -128,7 +138,19 @@ try {
     execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Expand-Archive -LiteralPath $env:HCL_ZIP -DestinationPath $env:HCL_DIR -Force'], {windowsHide: true, env: {...process.env, HCL_ZIP: join(stage, `Humble-Comic-Library-${version}${firefox ? '-firefox' : ''}.zip`), HCL_DIR: extension}});
   }
   await replaceOnce('download-humble.js', 'const TEST_ORIGINS = Object.freeze([]);', `const TEST_ORIGINS = Object.freeze(['http://127.0.0.1:${port}']);`);
-  if (!humble) await replaceOnce('download-background.js', 'const TEST_PROVIDER = false;', 'const TEST_PROVIDER = true;');
+  if (!humble && !ordinary) await replaceOnce('download-background.js', 'const TEST_PROVIDER = false;', 'const TEST_PROVIDER = true;');
+  if (ordinary) {
+    const m = JSON.parse(await readFile(join(extension, 'manifest.json'), 'utf8'));
+    m.host_permissions = ['http://127.0.0.1/*'];
+    m.permissions.push('tabs');
+    m.content_scripts = [{ matches: ['http://127.0.0.1/*'], js: ['library-entitlements.js', 'download-paths.js', 'download-core.js', 'download-humble.js', 'ordinary-bridge.js'] }];
+    await writeFile(join(extension, 'manifest.json'), JSON.stringify(m));
+    await writeFile(join(extension, 'ordinary-bridge.js'), 'HumbleDownloads.installBridge();document.documentElement.dataset.hclOrdinaryBridge = "loaded";');
+    await replaceOnce('download-background.js', "new URL(sender.url).origin === 'https://www.humblebundle.com'", "new URL(sender.url).origin === 'http://127.0.0.1:" + port + "'");
+    await replaceOnce('downloads.js', "url: 'https://www.humblebundle.com/home/library'", `url: 'http://127.0.0.1:${port}/home/library'`);
+    await replaceOnce('downloads.html', '<script src="downloads.js">', '<script src="ordinary-observer.js"></script><script src="downloads.js">');
+    await writeFile(join(extension, 'ordinary-observer.js'), 'addEventListener("error", e => document.documentElement.dataset.hclOrdinaryError = e.message);');
+  }
   if (phase6g) {
     // Keep the disposable observer page alive across the reset so it can inspect the installed
     // worker's deletion result and both databases. The worker and production reset are unchanged.
@@ -143,6 +165,17 @@ try {
   }
   const log = check => console.log(`PASS installed ${firefox ? 'Firefox' : 'Chrome'}: ${check}`);
   let phaseRunner, reload, enable;
+  async function ordinaryChecks(openProvider, selectManager) {
+    await phaseRunner('ordinary-bootstrap');
+    await openProvider();
+    await selectManager();
+    for (const c of (await phaseRunner('ordinary-start')).checks) log(c);
+    await selectManager();
+    refuseSigning = true;
+    for (const c of (await phaseRunner('ordinary-blocked')).checks) log(c);
+    assert.deepEqual(requests.map(r => r.name), ['prose.epub']);
+    assert.equal(humbleRequests.filter(r => r.method === 'POST').length, 3, 'one initial signing plus the bounded retry for an unavailable signing action');
+  }
   async function workflowChecks(openOptions, findLaunch) {
     for (const c of (await phaseRunner('workflow-ui')).checks) log(c);
     const options = await openOptions();
@@ -243,7 +276,22 @@ try {
       const r = await driver.send('WebDriver:ExecuteAsyncScript', {script: 'const done=arguments[arguments.length-1];const {AddonManager}=ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");AddonManager.getAddonByID(arguments[0]).then(a=>a.reload()).then(()=>done(true),e=>done(String(e)));', args: [id], newSandbox: true});
       assert.equal(r.value ?? r, true); await driver.send('Marionette:SetContext', {value: 'content'});
     };
-    await open(); await enable();
+    await open();
+    if (ordinary) {
+      const value = r => r.value ?? r, managerTab = value(await driver.send('WebDriver:GetWindowHandle'));
+      await ordinaryChecks(async () => {
+        const handle = value(await driver.send('WebDriver:NewWindow', {type: 'tab'})).handle;
+        await driver.send('WebDriver:SwitchToWindow', {handle});
+        await driver.send('WebDriver:Navigate', {url: 'http://127.0.0.1:' + port + '/home/library'});
+        for (let n = 0; n < 60; n++) {
+          const r = await driver.send('WebDriver:ExecuteScript', {script: 'return document.documentElement.dataset.hclOrdinaryBridge;', args: []});
+          if (value(r) === 'loaded') return;
+          await pause(100);
+        }
+        throw Error('The installed Firefox content script did not load at the synthetic library.');
+      }, () => driver.send('WebDriver:SwitchToWindow', {handle: managerTab}));
+    } else {
+    await enable();
     for (let n = 0; n < 100; n++) { const r = await driver.send('WebDriver:ExecuteAsyncScript', {script: 'chrome.storage.local.get("hclDownloadsExperimental").then(v=>arguments[arguments.length-1](v.hclDownloadsExperimental===true));', args: []}); if ((r.value ?? r) === true) break; await pause(100); }
     log(workflows ? 'the beta was enabled before requesting download permission' : 'the disposable fixture has download permission');
     if (workflows) {
@@ -299,6 +347,7 @@ try {
     // Leave a slow transfer running, then restart the extension mid-download.
     await reload(); log('extension restarted mid-download'); await open();
     }
+    }
   } else {
     await mkdir(join(profile, 'Default'));
     await writeFile(join(profile, 'Default', 'Preferences'), JSON.stringify({download: {default_directory: downloads, prompt_for_download: false, directory_upgrade: true}, savefile: {default_directory: downloads}}));
@@ -316,7 +365,18 @@ try {
       for (let n = 0; n < 1600; n++) { const r = await driver.send('Runtime.evaluate', {expression: 'document.documentElement.dataset.hclChecks ?? null', returnByValue: true}, tab); if (r.result.value) { const v = JSON.parse(r.result.value); assert.equal(v.error, undefined, v.error); return v; } await pause(250); }
       throw Error(`Installed ${phase} checks did not finish.`);
     };
-    if (workflows) {
+    if (ordinary) {
+      await ordinaryChecks(async () => {
+        const opened = await driver.send('Target.createTarget', {url: 'http://127.0.0.1:' + port + '/home/library'});
+        const tab = (await driver.send('Target.attachToTarget', {targetId: opened.targetId, flatten: true})).sessionId;
+        for (let n = 0; n < 60; n++) {
+          const r = await driver.send('Runtime.evaluate', {expression: 'document.documentElement.dataset.hclOrdinaryBridge === "loaded"', returnByValue: true}, tab);
+          if (r.result.value) return;
+          await pause(100);
+        }
+        throw Error('The synthetic provider tab did not load.');
+      }, () => driver.send('Target.activateTarget', {targetId: target.targetId}));
+    } else if (workflows) {
       const attach = async targetId => (await driver.send('Target.attachToTarget', {targetId, flatten: true})).sessionId;
       const loaded = async (targetId, pathname) => {
         const tab = await attach(targetId);

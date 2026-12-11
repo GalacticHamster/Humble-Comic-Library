@@ -249,6 +249,8 @@
   // review: the engine cannot verify the outcome and will not start another transfer automatically.
   const STATES = ['queued', 'signing', 'starting', 'downloading', 'paused', 'retry-wait', 'review', 'completed', 'failed', 'cancelled', 'needs-signin', 'unresolved'];
   const ACTIVE = new Set(['signing', 'starting', 'downloading']);
+  const runnableSession = (session, paused) => session?.status === 'active' && (!paused || session.startWhilePaused === true);
+  const RETRYABLE_BLOCK = new Set(['provider-unavailable', 'incompatible', 'download-action-unavailable', 'signin', 'account', 'account-unavailable', 'disk-full']);
   const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'unresolved']);
   const OPEN = STATES.filter(s => !TERMINAL.has(s));
   const TRANSITIONS = {
@@ -334,10 +336,13 @@
     // entries: [{file, target}] from a confirmed plan. A new session is created for them unless
     // sessionId names an active session of the same account. folders: stable folder assignments to
     // record with them ([{accountId, policyKey, purchaseId, folder, year}]).
-    async function enqueue(entries, { redownload = false, newCopy = false, sessionId = null, folders = [], label = null, expectedAccount, validateSavedFiles = false } = {}) {
+    async function enqueue(entries, { redownload = false, newCopy = false, sessionId = null, folders = [], label = null, expectedAccount, validateSavedFiles = false, startNewPlan = false } = {}) {
       if (expectedAccount !== undefined && await account() !== expectedAccount) throw Error('The saved account changed. Review the plan again.');
       const r = await tx(async t => {
         const m = await control(t, 'queue', QUEUE_DEFAULT), skipped = [], added = [];
+        if (startNewPlan && (m.blocked || m.cooldownUntil > now() || (await control(t, 'breaker', {})).tripped)) {
+          throw Error('Downloads are on hold. Review the reason before starting this plan.');
+        }
         const valid = [];
         for (const raw of entries) {
           let file;
@@ -369,7 +374,8 @@
           if (open.length) { skipped.push({ fileKey: file.fileKey, reason: 'already-queued' }); continue; }
           const previous = await t.get('history', [file.accountId, file.fileKey]);
           if (previous && previous.signature === signature(file) && !redownload && !copy) { skipped.push({ fileKey: file.fileKey, reason: 'completed-before' }); continue; }
-          if (!session) { session = { id: uuid(), accountId: file.accountId, createdAt: stamp(), status: 'active', held: null, label: label ? cleanText(label, 80) : null, planned: 0, initiations: 0 }; }
+          if (!session) { session = { id: uuid(), accountId: file.accountId, createdAt: stamp(), status: 'active', held: null, label: label ? cleanText(label, 80) : null, planned: 0, initiations: 0,
+            ...(startNewPlan && m.paused ? { startWhilePaused: true } : {}) }; }
           const at = stamp(), item = {
             id: uuid(), seq: ++m.seq, accountId: file.accountId, sessionId: session.id, fileKey: file.fileKey, file, target, state: 'queued',
             kind: copy && previous ? 'new-copy' : previous ? 'redownload' : 'initial',
@@ -416,12 +422,21 @@
         // does not silently release them.
         const sessions = await t.query('sessions', {});
         if (active) for (const s of sessions) if (s.status === 'active' && s.accountId !== active) { s.status = 'held'; s.held = { reason: 'account-changed', at: stamp() }; await t.put('sessions', s); }
-        if (m.paused || m.blocked || m.cooldownUntil > t0 || !active || b.tripped) return [];
-        const live = new Map(sessions.filter(s => s.status === 'active' && s.accountId === active).map(s => [s.id, s]));
+        if (m.blocked || m.cooldownUntil > t0 || !active || b.tripped) return [];
+        const live = new Set(sessions.filter(s => s.accountId === active && runnableSession(s, m.paused)).map(s => s.id));
+        if (!live.size) return [];
         let running = 0;
         for (const s of ACTIVE) running += (await inState(t, active, s, 50)).length;
-        const ready = [...await inState(t, active, 'queued', 100), ...(await inState(t, active, 'retry-wait', 200)).filter(it => it.nextAttemptAt <= t0)]
-          .filter(it => live.has(it.sessionId)).sort((a, b) => a.seq - b.seq).slice(0, Math.max(0, config.concurrency - running));
+        const slots = Math.max(0, config.concurrency - running);
+        if (!slots) return [];
+        const due = it => live.has(it.sessionId) && (it.state === 'queued' || it.state === 'retry-wait' && it.nextAttemptAt <= t0);
+        const queued = await inState(t, active, 'queued', 100), retries = await inState(t, active, 'retry-wait', 200);
+        let candidates = [...queued, ...retries].filter(due);
+        if (candidates.length < slots && (queued.length === 100 || retries.length === 200)) {
+          candidates = [];
+          for (const id of live) for (const row of await t.query('queue', { index: 'session', prefix: [id] })) if (due(row)) candidates.push(row);
+        }
+        const ready = candidates.sort((a, b) => a.seq - b.seq).slice(0, slots);
         const out = [];
         for (const it of ready) {
           if (it.state === 'retry-wait' && it.resumeId !== null && t0 - Date.parse(it.updatedAt) < config.resumeWindowMs && it.resumes < config.maxResumes) { out.push({ resume: it }); continue; }
@@ -447,10 +462,9 @@
         for (const id of accounts) for (const state of ACTIVE) {
           if (await t.count('queue', { index: 'state', prefix: [id, state] })) return at;
         }
-        const live = new Set(sessions.filter(s => s.status === 'active' && s.accountId === active).map(s => s.id));
-        if (!live.size) return null;
         const m = await control(t, 'queue', QUEUE_DEFAULT), b = await control(t, 'breaker', { tripped: null, events: [] });
-        if (m.paused || m.blocked && m.blocked.reason !== 'library-sync' || b.tripped) return null;
+        const live = new Set(sessions.filter(s => s.accountId === active && runnableSession(s, m.paused)).map(s => s.id));
+        if (!live.size || m.blocked && m.blocked.reason !== 'library-sync' || b.tripped) return null;
         let wake = Infinity;
         for (const state of ['queued', 'retry-wait']) for (const row of await inState(t, active, state, Infinity)) {
           if (live.has(row.sessionId)) wake = Math.min(wake, Math.max(row.nextAttemptAt ?? at, m.cooldownUntil));
@@ -490,19 +504,24 @@
       if (!object(result)) result = { ok: false, code: 'transient' };
       let url = null;
       if (result.ok) { try { url = new URL(result.url); } catch { url = null; } }
+      const stillActive = await account().catch(() => null);
       // Intent is recorded before the browser is asked, in the attempt journal, so a restart in
       // between is reconciled from evidence rather than by starting a second transfer.
       const start = await tx(async t => {
         const it = await t.get('queue', id);
         if (!it || it.state !== 'signing' || it.claim !== claim) return null; // cancelled or superseded meanwhile
+        const session = await t.get('sessions', it.sessionId), m = await control(t, 'queue', QUEUE_DEFAULT);
+        if (stillActive !== it.accountId || !runnableSession(session, m.paused) || result.ok && (m.blocked || m.cooldownUntil > now())) {
+          move(it, 'queued', { error: null });
+          await t.put('queue', it);
+          return null;
+        }
         if (!result.ok) { await failAcquire(t, it, result); return null; }
         if (!url || url.username || url.password || !provider.allowUrl(url)) { move(it, 'unresolved', { error: 'unexpected-download-host' }); await t.put('queue', it); return null; }
         if (!api) { move(it, 'queued', { error: 'downloads-permission-missing' }); await t.put('queue', it); return null; }
         const b = await control(t, 'breaker', { tripped: null, events: [] });
         if (b.tripped) { move(it, 'queued', { error: 'safety-stop' }); await t.put('queue', it); return null; }
         if (it.initiations >= config.maxInitiations) { move(it, 'failed', { error: 'transfer-limit' }); await t.put('queue', it); return null; }
-        const session = await t.get('sessions', it.sessionId);
-        if (!session || session.status !== 'active') { move(it, 'queued', { error: null }); await t.put('queue', it); return null; }
         // Plan enforcement: a session never initiates far more transfers than it planned files.
         const allowance = session.planned + Math.max(config.breakerMinMargin, Math.ceil(session.planned * config.breakerPlanMargin));
         if (session.initiations >= allowance) { await tripBreaker(t, 'plan-exceeded', `${session.initiations} transfers for ${session.planned} planned files`); move(it, 'queued', { error: 'safety-stop' }); await t.put('queue', it); return null; }
@@ -548,7 +567,7 @@
         await t.put('queue', it); await t.put('control', { ...m, ...metaPatch });
       };
       if (code === 'signin' || code === 'account' || code === 'account-unavailable') return hold('needs-signin', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
-      if (['provider-unavailable', 'incompatible', 'download-action-unavailable', 'library-sync'].includes(code)) return hold('queued', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
+      if (['provider-unavailable', 'incompatible', 'download-action-unavailable', 'library-sync', 'validation-disarmed'].includes(code)) return hold('queued', { error: code }, { blocked: { reason: code, accountId: it.accountId, at: stamp() } });
       if (code === 'rate-limited') { const wait = Math.max(config.cooldownMs, int(result.retryAfterMs) ?? 0); return hold('retry-wait', { error: code, nextAttemptAt: now() + wait }, { cooldownUntil: now() + wait }); }
       if (code === 'transient') return retryOrFail(t, it, code);
       move(it, 'unresolved', { error: code }); await t.put('queue', it);
@@ -710,7 +729,11 @@
         // Interrupted between recording the intent and saving the browser's ID: the crash window.
         for (const it of await db.tx(['queue'], 'readonly', t => inState(t, accountId, 'starting', 500))) await recoverStart(it);
         for (const state of ['downloading', 'paused']) {
-          for (const it of await db.tx(['queue'], 'readonly', t => inState(t, accountId, state, 2000))) await check(it);
+          for (const it of await db.tx(['queue'], 'readonly', t => inState(t, accountId, state, 2000))) {
+            // A file paused before any native start has nothing in browser history to reconcile.
+            if (state === 'paused' && it.downloadId == null) continue;
+            await check(it);
+          }
         }
       }
     }
@@ -766,8 +789,10 @@
       const r = await tx(async t => {
         const m = await control(t, 'queue', QUEUE_DEFAULT); let changedCount = 0;
         if (op === 'pause-all' || op === 'resume-all') {
-          // resume-all clears the queue-wide pause and provider holds; it never releases a held session.
-          await t.put('control', { ...m, paused: op === 'pause-all', ...(op === 'resume-all' ? { blocked: null, cooldownUntil: 0 } : {}) });
+          await t.put('control', { ...m, paused: op === 'pause-all' });
+          if (op === 'pause-all') for (const s of await t.query('sessions', {})) {
+            if (s.startWhilePaused) await t.put('sessions', { ...s, startWhilePaused: false });
+          }
           if (op === 'pause-all' && options.holdWaiting && active) {
             for (const s of await t.query('sessions', { index: 'account', prefix: [active] })) {
               if (s.status !== 'active') continue;
@@ -811,7 +836,6 @@
           } else continue;
           await t.put('queue', it); changedCount++;
         }
-        if (op === 'retry' && m.blocked) await t.put('control', { ...(await control(t, 'queue', QUEUE_DEFAULT)), blocked: null });
         return { changed: changedCount };
       });
       for (const id of toPause) { try { await api?.pause(id); } catch {} }
@@ -835,7 +859,7 @@
           const open = items.filter(it => !TERMINAL.has(it.state)).length;
           const sum = (rows, field) => rows.reduce((total, row) => total + (field(row) ?? 0), 0);
           const completed = items.filter(it => it.state === 'completed'), pending = items.filter(it => !TERMINAL.has(it.state));
-          out.push({ id: s.id, createdAt: s.createdAt, status: s.status, held: s.held, label: s.label, planned: s.planned, initiations: s.initiations, open, counts,
+          out.push({ id: s.id, createdAt: s.createdAt, status: s.status, held: s.held, startWhilePaused: s.startWhilePaused === true, label: s.label, planned: s.planned, initiations: s.initiations, open, counts,
             bytesComplete: sum(completed, it => it.bytes), bytesRemaining: sum(pending, it => it.file.expectedSize), unknownRemaining: pending.filter(it => it.file.expectedSize === null).length });
         }
         return out;
@@ -872,6 +896,22 @@
     async function unblock(reasons) {
       await tx(async t => { const m = await control(t, 'queue', QUEUE_DEFAULT); if (m.blocked && reasons.includes(m.blocked.reason)) await t.put('control', { ...m, blocked: null }); }, ['control']);
       return pump();
+    }
+    async function retryBlock(reason, expectedAccount) {
+      if (!RETRYABLE_BLOCK.has(reason) || !expectedAccount || await account() !== expectedAccount) return false;
+      const cleared = await tx(async t => {
+        const m = await control(t, 'queue', QUEUE_DEFAULT);
+        if (m.blocked?.reason !== reason || m.blocked.accountId !== expectedAccount) return false;
+        for (const row of await inState(t, expectedAccount, 'needs-signin', Infinity)) {
+          if (row.error !== reason || (await t.get('sessions', row.sessionId))?.status !== 'active') continue;
+          move(row, 'queued', { error: null });
+          await t.put('queue', row);
+        }
+        await t.put('control', { ...m, blocked: null });
+        return true;
+      });
+      if (cleared) pump();
+      return cleared;
     }
     // The queue view: counts per state and a page of entries; never URLs, browser paths or provider references.
     async function status({ accountId = null, states = OPEN, limit = 200, offset = 0 } = {}) {
@@ -949,7 +989,7 @@
       return true;
     }
     return {
-      enqueue, pump, changed, command, sessions, sessionCommand, status, unblock, presence, show, history, historyFor, attempts, openFor, nextWake,
+      enqueue, pump, changed, command, sessions, sessionCommand, status, unblock, retryBlock, presence, show, history, historyFor, attempts, openFor, nextWake,
       reconcile: async () => { reconciled = false; return pump(); },
       setDownloads(next) { api = next ?? null; reconciled = false; },
       get idle() { return !pumping; }, get lastError() { return lastError; }, config

@@ -8,8 +8,9 @@ active account's verified Humble Library entitlements can authorize downloads.
 1. In **Select content**, search or filter by content type and file availability. Select the
    current page, all filtered titles, the entire eligible library, or individual purchases,
    titles and files. Expanding a title shows files Humble has already listed. Preparing a plan
-   checks missing file information for the selection. Keep a signed-in Humble Library tab open
-   for these checks and for new download links.
+   checks missing file information for the selection. The manager reuses an open Humble
+   Library tab for these checks and for new download links. Keep it signed in. If you just
+   reloaded the extension, reload that Humble tab and use **Check Humble connection**.
 2. In **Preferences**, choose an independent format rule for books, comics and audiobooks.
    Individual file choices can override a title's default selection. Choose
    a folder layout, root, date style, filename style and optional supplements. The path
@@ -24,11 +25,15 @@ active account's verified Humble Library entitlements can authorize downloads.
    Browsing saved inventory and preferences remains available without permission. Allowing
    permission does not by itself queue files. Removing permission holds pending work.
    Native transfers may continue in the browser while the extension cannot monitor them.
+   If existing work is globally paused, starting a reviewed plan runs that plan alone.
+   The plan shows any sign-in, account, permission, or safety hold that needs attention.
 
-**Activity** shows groups and individual transfers, with progress and approximate speed
-or time remaining where the browser reports enough information. Pause all applies to
-active transfers and stops new ones. Resume all keeps held groups held. To continue held
-work, review and release the specific group. Use the browser's Downloads UI to review an
+**Activity** shows progress, ready files, individually paused files, held groups and files
+that need attention. **Pause all** stops scheduling and pauses active transfers. Use
+**Resume previously authorized work** to resume that scheduling. To continue a held group,
+review and release it individually. A temporary interruption can show an automatic retry.
+If Humble's file information or download action cannot be read, the affected group shows
+the blocker and offers a connection check. Use the browser's Downloads UI to review an
 uncertain transfer before confirming it or authorizing another copy. The manager can be
 closed while the background and browser continue already authorized work.
 

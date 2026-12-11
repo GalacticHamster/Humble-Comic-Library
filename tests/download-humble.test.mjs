@@ -310,6 +310,25 @@ test('provider tabs fail over and report when none is available', async () => {
   await remote.register(2); await remote.register(1);
   assert.equal((await remote.send({})).tab, 2); assert.equal(await remote.count(), 1);
 });
+test('a missed registration is recovered using local probes and the library tab is preferred', async () => {
+  const checks = [], focused = [];
+  const tabs = {
+    query: async () => [{id: 1}, {id: 2}, {id: 3}, {id: 4, discarded: true}],
+    sendMessage: async (id, request, frame) => {
+      assert.equal(request.op, 'bridge-status');
+      assert.equal(frame.frameId, 0);
+      checks.push(id);
+      if (id === 1) throw Error('No receiver');
+      return {ready: true, library: id === 3};
+    },
+    update: async (id, options) => { assert.equal(options.active, true); focused.push(id); }
+  };
+  const remote = H.createRemote({tabs, session: {get: async value => value, set: async () => {}}});
+  assert.equal(await remote.count(), 2);
+  assert.deepEqual(checks, [1, 2, 3]);
+  assert.equal(await remote.focus(), true);
+  assert.deepEqual(focused, [3]);
+});
 test('a Humble tab signed in to another account or signed out does not stop a tab that can sign', async () => {
   let store = {};
   const session = {get: async d => ({...d, ...copy(store)}), set: async v => { store = {...store, ...copy(v)}; }};

@@ -518,27 +518,25 @@
   // ------------------------------------------------------------ content-script bridge
   let bridge = null, watching = false, enabled = false;
   function installBridge({ runtime = global.chrome?.runtime, storage = global.chrome?.storage?.local, changes = global.chrome?.storage?.onChanged, fetcher } = {}) {
-    if (!runtime?.onMessage || !storage) return;
-    // A tab that was open before downloads were turned on starts answering as soon as they are,
-    // and stops answering when they are turned off, without a reload.
-    if (!watching && changes?.addListener) {
-      watching = true;
-      changes.addListener((change, areaName) => {
-        if (areaName !== 'local' || !change.hclDownloadsExperimental) return;
-        enabled = change.hclDownloadsExperimental.newValue === true;
-        if (enabled && !bridge) installBridge({ runtime, storage, changes, fetcher });
-      });
-    }
-    if (bridge) return;
-    bridge = 'pending';
-    storage.get({ hclDownloadsExperimental: false }).then(v => {
-      if (v.hclDownloadsExperimental !== true) { bridge = null; return; }
-      const source = createSource(fetcher ? { fetcher } : {});
-      bridge = source; enabled = true;
+    if (!runtime?.onMessage || !storage || watching) return;
+    watching = true;
+    let changed = false;
+    const announce = () => runtime.sendMessage({ type: READY }).catch(() => {});
+    function setEnabled(next) {
+      enabled = next === true;
+      if (!enabled) return;
+      if (bridge) { announce(); return; }
+      const source = bridge = createSource(fetcher ? { fetcher } : {});
       runtime.onMessage.addListener((message, sender, respond) => {
         if (message?.type !== MESSAGE || !enabled) return false;
         // Only this extension's background may ask; pages and other extensions cannot.
         if (sender?.id !== runtime.id || sender.tab) return false;
+        // This only tests the local content-script connection. It does not contact Humble or
+        // attest to the account; metadata and signing still verify the authenticated response.
+        if (message.op === 'bridge-status') {
+          respond({ ready: true, library: /^\/home\/library(?:\/|$)/u.test(global.location?.pathname ?? '') });
+          return false;
+        }
         if (message.op === 'diagnostics') { respond({ ok: true, report: source.report() }); return false; }
         const scope = object(message.scope) ? { principalId: message.scope.principalId, userId: message.scope.userId, confirmed: message.scope.confirmed === true } : null;
         if (!scope || typeof scope.principalId !== 'string' || typeof scope.userId !== 'string') { respond({ ok: false, code: 'invalid' }); return false; }
@@ -548,27 +546,67 @@
         work.then(respond, error => respond({ ok: false, code: errorCode(error), retryAfterMs: Number.isFinite(error?.retryAfter) ? error.retryAfter : null }));
         return true;
       });
-      runtime.sendMessage({ type: READY }).catch(() => {});
-    }, () => { bridge = null; });
+      announce();
+    }
+    changes?.addListener((change, areaName) => {
+      if (areaName !== 'local' || !change.hclDownloadsExperimental) return;
+      changed = true;
+      setEnabled(change.hclDownloadsExperimental.newValue);
+    });
+    // A settings change delivered during the initial read is newer than that snapshot.
+    storage.get({ hclDownloadsExperimental: false }).then(value => {
+      if (!changed) setEnabled(value.hclDownloadsExperimental);
+    }).catch(() => {});
   }
 
   // ------------------------------------------------------------ background side
   // Humble tabs that announced themselves; the most recent first. Kept for the browser session only.
   // A first request in a fresh Humble tab may discover the action from up to 40 paced scripts
   // (about a minute) before signing: the reply is awaited long enough not to be dropped.
-  function createRemote({ tabs, session, timeoutMs = 180000 }) {
+  function createRemote({ tabs, windows, session, timeoutMs = 180000 }) {
     const KEY_TABS = 'hclDownloadProviderTabs';
     const list = async () => { try { return (await session.get({ [KEY_TABS]: [] }))[KEY_TABS].filter(Number.isInteger); } catch { return []; } };
     const save = async v => { try { await session.set({ [KEY_TABS]: v.slice(0, 5) }); } catch {} };
+    let checked = null, probing = null;
+    async function readyTabs(force = false) {
+      if (!tabs.query) return (await list()).map(id => ({ id, library: false }));
+      if (!force && checked && Date.now() < checked.until) return checked.tabs;
+      if (probing) return probing;
+      probing = (async () => {
+        const known = await list(), current = await tabs.query({}).catch(() => []);
+        const ids = [...new Set([...known, ...current.filter(t => !t.discarded).map(t => t.id)])].filter(Number.isInteger).slice(0, 80);
+        const found = await Promise.all(ids.map(async id => {
+          let timer;
+          try {
+            const reply = await Promise.race([tabs.sendMessage(id, { type: MESSAGE, op: 'bridge-status' }, { frameId: 0 }),
+              new Promise(resolve => { timer = setTimeout(() => resolve(null), 800); })]);
+            return reply?.ready === true ? { id, library: reply.library === true } : null;
+          } catch { return null; }
+          finally { clearTimeout(timer); }
+        }));
+        const ready = found.filter(Boolean).sort((a, b) => Number(b.library) - Number(a.library)).slice(0, 5);
+        checked = { tabs: ready, until: Date.now() + (ready.length ? 10000 : 3000) };
+        return ready;
+      })().finally(() => { probing = null; });
+      return probing;
+    }
     return {
-      async register(tabId) { if (Number.isInteger(tabId)) await save([tabId, ...(await list()).filter(t => t !== tabId)]); },
-      async count() { return (await list()).length; },
+      async register(tabId) { if (Number.isInteger(tabId)) { await save([tabId, ...(await list()).filter(t => t !== tabId)]); checked = null; } },
+      async count(force = false) { return (await readyTabs(force)).length; },
+      async focus() {
+        const tab = (await readyTabs(true))[0];
+        if (!tab || !tabs.update) return false;
+        let activated;
+        try { activated = await tabs.update(tab.id, { active: true }); } catch { checked = null; return false; }
+        if (Number.isInteger(activated?.windowId)) await windows?.update(activated.windowId, { focused: true }).catch(() => {});
+        return true;
+      },
       // A tab signed out, or signed in to another Humble account (for example in another container
       // or profile window), does not stop work another Humble tab can do: each tab checks the account
       // itself, so the next tab is asked and the first such answer is kept for when none succeeds.
       async send(message) {
         let refused = null;
-        for (const tabId of await list()) {
+        for (const { id: tabId } of await readyTabs()) {
           let timer;
           try {
             const reply = await Promise.race([tabs.sendMessage(tabId, message, { frameId: 0 }), new Promise((_, reject) => { timer = setTimeout(() => reject(Error('timeout')), timeoutMs); })]);
@@ -582,6 +620,7 @@
           } catch (error) { if (String(error?.message) === 'timeout') return { ok: false, code: 'transient' }; }
           finally { clearTimeout(timer); }
           await save((await list()).filter(t => t !== tabId));
+          checked = null;
         }
         return refused ?? { ok: false, code: 'provider-unavailable' };
       }

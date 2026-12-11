@@ -64,6 +64,6 @@ test('negative control: a held session would be released by unrelated work', asy
   };
   assert.deepEqual(await run(load(['download-store.js', 'download-paths.js', 'download-core.js']).LibraryDownloads), ['t1.epub', 't3.epub'], 'the held file never starts');
   // The session is checked when work is claimed and again before a transfer starts: both are removed.
-  const broken = altered('download-core.js', [['.filter(it => live.has(it.sessionId))', ''], ["if (!session || session.status !== 'active') { move(it, 'queued', { error: null }); await t.put('queue', it); return null; }", "if (!session) { move(it, 'queued', { error: null }); await t.put('queue', it); return null; }"]], ['download-store.js', 'download-paths.js']).LibraryDownloads;
+  const broken = altered('download-core.js', [["session?.status === 'active' && (!paused || session.startWhilePaused === true)", "Boolean(session)"]], ['download-store.js', 'download-paths.js']).LibraryDownloads;
   assert((await run(broken)).includes('t2.epub'), 'the session check is what keeps it held');
 });

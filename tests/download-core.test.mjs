@@ -200,12 +200,14 @@ test('sign-in and account failures pause work instead of retrying unauthenticate
   for (const code of ['signin', 'account']) {
     const s = setup({results: [{ok: false, code}]}); await s.engine.enqueue([1, 2, 3].map(n => entry(file(n)))); await settle();
     const st = await s.engine.status();
-    assert.equal(st.blocked.reason, code); assert.equal(st.counts['needs-signin'], 1); assert.equal(downloadsStarted(s.api), 1, 'the second claimed file still downloads');
+    assert.equal(st.blocked.reason, code); assert.equal(st.counts['needs-signin'], 1); assert.equal(downloadsStarted(s.api), 0, 'a concurrent claim does not start under the account hold');
     await s.engine.pump(); await settle(); assert.equal(s.acquired.length, 2, 'no further link requests while blocked');
-    await s.engine.command('resume-all'); await settle(); assert.equal(s.acquired.length, 3);
-    await s.engine.command('retry', st.items.filter(i => i.state === 'needs-signin').map(i => i.id)); await settle();
-    assert.equal((await states(s.engine))['item-1'], 'queued');
-    await s.engine.changed(s.api.finish(1)); await settle(); assert.equal(s.acquired.length, 4);
+    await s.engine.command('resume-all'); await settle(); assert.equal(s.acquired.length, 2, 'schedule controls cannot clear an account hold');
+    assert.equal(await s.engine.retryBlock(code, OTHER), false);
+    assert.equal(await s.engine.retryBlock(code, ACCOUNT), true);
+    await settle();
+    assert.equal(downloadsStarted(s.api), 2);
+    await s.engine.changed(s.api.finish(1)); await settle(); assert.equal(s.acquired.length, 5);
   }
 });
 test('a missing Humble tab holds the queue until a provider tab registers', async () => {
@@ -286,6 +288,16 @@ test('Firefox-style pause (interrupted, USER_CANCELED, paused) is a pause, not a
   await restarted.changed(s.api.finish(1)); await settle(); assert.equal((await states(restarted))['item-1'], 'completed');
   const c = setup(); await c.engine.enqueue([entry(file(2))]); await settle();
   await c.engine.changed(c.api.interrupt(1, 'USER_CANCELED')); await settle(); assert.equal((await states(c.engine))['item-2'], 'cancelled');
+});
+test('reconciliation preserves a file paused before any native transfer', async () => {
+  const s = setup();
+  await s.engine.command('pause-all');
+  await s.engine.enqueue([entry(file(1))]);
+  await s.engine.command('pause', [(await items(s.engine))[0].id]);
+  const restarted = s.make();
+  await restarted.pump();
+  assert.equal((await states(restarted))['item-1'], 'paused');
+  assert.equal(s.acquired.length, 0);
 });
 test('a file cancelled while its link is requested is never started', async () => {
   let release; const gate = new Promise(r => { release = r; });
@@ -587,12 +599,12 @@ test('negative control: without the circuit breaker and plan allowance, replacem
   const limits = {maxInitiations: 1000, maxAttempts: 1000, breakerEvents: 4, breakerMinMargin: 1000};
   assert.equal(await forbidden(L, limits), 5);
   // The breaker is checked when work is claimed and again before a transfer starts: both are removed.
-  const noBreaker = without([["if (m.paused || m.blocked || m.cooldownUntil > t0 || !active || b.tripped)", 'if (m.paused || m.blocked || m.cooldownUntil > t0 || !active)'],
+  const noBreaker = without([["if (m.blocked || m.cooldownUntil > t0 || !active || b.tripped)", 'if (m.blocked || m.cooldownUntil > t0 || !active)'],
     ["if (b.tripped) { move(it, 'queued', { error: 'safety-stop' }); await t.put('queue', it); return null; }", '']]);
   assert(await forbidden(noBreaker, limits) > 5);
   // With the breaker removed, the plan allowance alone still stops the session.
   assert.equal(await forbidden(noBreaker, {...limits, breakerMinMargin: 3}), 4);
-  const neither = without([["if (m.paused || m.blocked || m.cooldownUntil > t0 || !active || b.tripped)", 'if (m.paused || m.blocked || m.cooldownUntil > t0 || !active)'],
+  const neither = without([["if (m.blocked || m.cooldownUntil > t0 || !active || b.tripped)", 'if (m.blocked || m.cooldownUntil > t0 || !active)'],
     ["if (b.tripped) { move(it, 'queued', { error: 'safety-stop' }); await t.put('queue', it); return null; }", ''],
     ['if (session.initiations >= allowance)', 'if (false)']]);
   assert(await forbidden(neither, {...limits, breakerMinMargin: 3}) > 4);
