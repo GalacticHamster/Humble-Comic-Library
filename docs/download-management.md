@@ -775,7 +775,9 @@ downloads**. Ordinary plans skip completed files. For an additional copy, select
 set the format rule for each media type and move formats up or down to change priority.
 Select **Include identical bundle purchases in this plan** for separate copies in one plan,
 or change the preference for future plans. The summary shows the skipped purchases and
-estimated space saved.
+estimated space saved. Expand it to see the skipped and retained copies, available dates,
+matching file counts and checksum evidence. Matching entries that Humble lists without files
+can coexist with a complete downloadable inventory.
 
 The Backup tab offers three workflows. **Create a new backup** prepares a library
 download plan. **Update an existing backup** guides you through checking a folder,

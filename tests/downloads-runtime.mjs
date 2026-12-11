@@ -156,7 +156,7 @@ try {
   }
   async function workflowEvidence(capture) {
     if (!evidence) return;
-    const out = join(root, 'audit-artifacts/download-management', phase6g ? 'phase6g' : 'phase7-usability');
+    const out = join(root, 'audit-artifacts/download-management', phase6g ? 'valiant-repeat' : 'phase7-usability');
     await mkdir(out, {recursive: true});
     for (const phase of ['workflow-library-preview', 'workflow-backup', 'manager-scale']) {
       for (const c of (await phaseRunner(phase)).checks) log(c);

@@ -386,7 +386,9 @@ async function installedDownloadChecks(phase, config) {
         return obs('scale-item-' + i, 'Synthetic Title ' + (copy ? i % 40 : i), 'scale-group-' + group,
           copy ? 'Synthetic Repeated Bundle' : 'Synthetic Purchase ' + group, ['epub']);
       });
-      libraryEntitlements.scopes[0].observations.push(...rows);
+      const placeholders = config.phase6g ? Array.from({length: 10}, (_, i) =>
+        obs('repeat-link-' + i, 'Companion bundle link', 'scale-group-' + (100 + i), 'Synthetic Repeated Bundle', [])) : [];
+      libraryEntitlements.scopes[0].observations.push(...rows, ...placeholders);
       nav('library');
       const start = performance.now();
       await chrome.storage.local.set({ libraryEntitlements });
@@ -424,6 +426,8 @@ async function installedDownloadChecks(phase, config) {
                 providerRef: { ...row.scope, purchaseId: parent.parentId, itemId: row.nativeId, link: providerName, platform: 'ebook' } });
             }
           }
+          const placeholder = placeholders.find(row => row.parentId === parent.parentId);
+          if (placeholder) items.push({itemId: placeholder.nativeId, title: placeholder.title, resolution: 'no-direct-download', files: 0, problems: []});
           await t.put('purchases', { accountId: ACCOUNT, purchaseId: parent.parentId, purchaseTitle: parent.parentTitle, status: 'complete', observedAt, items, unparsed: 0, redeemElsewhere: 0 });
         }
       });
@@ -443,11 +447,20 @@ async function installedDownloadChecks(phase, config) {
       check(planList.querySelectorAll('input').length === 40, 'only the expanded group mounts file details');
       firstGroup.scrollIntoView({block: 'center'});
       if (config.phase6g) {
-        check(/9 identical bundle copies skipped/.test(label('dl-plan-advice')) && /1.4 MB/.test(label('dl-plan-advice')), 'the plan discloses count and estimated space saved');
+        const review = el('dl-duplicate-review');
+        check(!review.hidden && !review.open && /9 identical bundle copies skipped/.test(label('dl-duplicate-summary')) && /1.4 MB/.test(label('dl-duplicate-summary')), 'the default collapsed summary discloses count and estimated space saved');
+        el('dl-duplicate-summary').click();
+        await until('expanded duplicate evidence', () => review.open && Boolean(el('dl-duplicate-list').getClientRects().length), 10000);
+        check(el('dl-duplicate-list').children.length === 9 && /Skipped: Synthetic Repeated Bundle/.test(label('dl-duplicate-list')) &&
+          /Kept: Synthetic Repeated Bundle/.test(label('dl-duplicate-list')) && /Purchase date unknown/.test(label('dl-duplicate-list')) &&
+          /80 matching files/.test(label('dl-duplicate-list')) && /1 matching entry with no direct download/.test(label('dl-duplicate-list')) &&
+          /40 files skipped/.test(label('dl-duplicate-list')) && /MD5 matched on 80 files/.test(label('dl-duplicate-list')) &&
+          /published checksums/.test(review.textContent),
+          'each exclusion distinguishes the full matching inventory from selected files skipped: ' + el('dl-duplicate-list').firstElementChild?.textContent);
         const independentStart = performance.now();
         el('dl-include-duplicates').click();
         el('dl-plan').click();
-        await until('large plan with separate bundles', () => /8,25[0-6] files/.test(label('dl-plan-summary')) && !/bundle copies skipped/.test(label('dl-plan-advice')), 75000);
+        await until('large plan with separate bundles', () => /8,25[0-6] files/.test(label('dl-plan-summary')) && review.hidden, 75000);
         checks.push(`Nine proven duplicate bundles skipped; explicit include restores 360 files. Whole-library plan ${plannedIn.toFixed(0)} ms with comparison, ${(performance.now() - independentStart).toFixed(0)} ms with all purchases separate`);
       }
       samples.sort((a, b) => a - b);

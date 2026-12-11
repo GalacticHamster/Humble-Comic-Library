@@ -465,11 +465,49 @@ const repeatPlan = {purchaseIds: ['purchase-1', 'purchase-copy'], expectedAccoun
 test('exact complete copies of a named bundle are planned once, with deliberate separate copies available', async () => {
   const b = await repeatedBundle();
   const plan = await b.request('plan', repeatPlan);
-  assert.deepEqual(copy(plan.duplicatePurchases), [{purchaseId: 'purchase-copy', representative: 'purchase-1', files: 2, bytes: 300}]);
+  assert.deepEqual(copy(plan.duplicatePurchases), [{purchaseId: 'purchase-copy', representative: 'purchase-1', files: 2, bytes: 300,
+    skipped: {title: 'Humble Book Bundle: Shelf', copy: 2, purchasedAt: null, relatedOrderDate: null},
+    retained: {title: 'Humble Book Bundle: Shelf', copy: 1, purchasedAt: null, relatedOrderDate: null},
+    matchedFiles: 2, matchedNonDownloads: 0, checksums: {md5: 2, sha1: 0}, coverage: 'plan'}]);
   assert(plan.entries.filter(row => row.purchaseId === 'purchase-copy').every(row => !row.selectable && !row.include));
   assert.equal((await b.request('plan', {...repeatPlan, policy: {duplicatePurchases: 'separate'}})).entries.filter(row => row.include).length, 4);
   assert.equal((await b.request('plan', {...repeatPlan, keepPurchaseIds: ['purchase-copy']})).entries.filter(row => row.include).length, 4);
   assert.equal((await b.request('plan', {...repeatPlan, itemIds: ['item-1', 'item-1-copy']})).entries.filter(row => row.include).length, 2, 'partial selections stay independent');
+});
+
+test('matching resolved entries with no direct download do not block checksum-backed bundle equivalence', async () => {
+  const b = await repeatedBundle(), area = b.context.chrome.storage.local;
+  const state = (await area.get('libraryEntitlements')).libraryEntitlements;
+  const ids = repeatPlan.purchaseIds;
+  for (const id of ids) state.scopes[0].observations.push(obs(id + '-placeholder', 'Sample bundle link', id, 'Humble Book Bundle: Shelf', []));
+  await area.set({libraryEntitlements: state});
+  const set = async (id, resolution, problems = []) => b.db.tx(['purchases'], 'readwrite', async t => {
+    const row = await t.get('purchases', [ACCOUNT, id]);
+    const entry = {itemId: id + '-placeholder', resolution, files: 0, problems};
+    await t.put('purchases', {...row, items: [...row.items.filter(item => item.itemId !== entry.itemId), entry]});
+  });
+  for (const id of ids) await set(id, 'no-direct-download');
+  const plan = await b.request('plan', repeatPlan);
+  assert.equal(plan.duplicatePurchases[0].matchedNonDownloads, 1);
+  assert.equal(plan.duplicatePurchases[0].matchedFiles, 2);
+  assert.equal(plan.duplicatePurchases[0].bytes, 300);
+
+  await set(ids[1], 'not-accessible');
+  assert.equal((await b.request('plan', repeatPlan)).duplicatePurchases.length, 0);
+  await set(ids[1], 'no-direct-download', ['malformed-download']);
+  assert.equal((await b.request('plan', repeatPlan)).duplicatePurchases.length, 0);
+  await set(ids[1], 'no-direct-download');
+  state.scopes[0].observations.at(-1).title = 'Different bundle link';
+  await area.set({libraryEntitlements: state});
+  assert.equal((await b.request('plan', repeatPlan)).duplicatePurchases.length, 0);
+
+  state.scopes[0].observations.at(-1).title = 'Sample bundle link';
+  await area.set({libraryEntitlements: state});
+  await b.db.tx(['files'], 'readwrite', async t => {
+    const f = await t.get('files', [ACCOUNT, b.files[0].fileKey + '-copy']);
+    await t.put('files', {...f, checksums: {}});
+  });
+  assert.equal((await b.request('plan', repeatPlan)).duplicatePurchases.length, 0, 'downloadable files still require checksums');
 });
 
 test('partial data, different tiers and revised checksums keep bundle copies independent', async () => {

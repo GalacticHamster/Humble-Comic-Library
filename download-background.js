@@ -265,18 +265,30 @@
   // Compare whole, independently described purchases. File membership is a multiset grouped by
   // entitlement, so two copies, different tiers, and regrouped parts cannot silently coalesce.
   function bundleIdentity(p, r, files) {
-    if (!bundleName(p) || !r?.observedAt || r.status !== 'complete' || r.unparsed !== 0 || r.redeemElsewhere !== 0 || !files.length) return null;
+    if (!bundleName(p) || p.otherEntitlements !== 0 || !r?.observedAt || r.status !== 'complete' || r.unparsed !== 0 || r.redeemElsewhere !== 0 || !files.length) return null;
     if (files.some(f => f.staleSince || !(f.expectedSize > 0) || !(f.checksums?.md5 || f.checksums?.sha1))) return null;
     const byItem = new Map(), records = new Map(r.items.map(i => [i.itemId, i]));
     for (const f of files) {
       if (!byItem.has(f.itemId)) byItem.set(f.itemId, []);
       byItem.get(f.itemId).push(logicalFile(f));
     }
-    if (records.size !== p.items.length || byItem.size !== p.items.length || p.items.some(i => {
-      const item = records.get(i.itemId);
-      return !i.admitted || item?.resolution !== 'verified' || item.problems?.length || item.files !== byItem.get(i.itemId)?.length;
-    })) return null;
-    return JSON.stringify([bundleName(p), [...byItem.values()].map(list => JSON.stringify(list.sort())).sort()]);
+    if (records.size !== p.items.length || r.items.length !== records.size) return null;
+    const content = [], nonDownloads = [];
+    for (const i of p.items) {
+      const item = records.get(i.itemId), listed = byItem.get(i.itemId);
+      if (!i.admitted || !item || item.problems?.length) return null;
+      // A resolved link or placeholder has no bytes to checksum. Require it to appear in both
+      // inventories with the same title and type, and never substitute it for an unresolved file.
+      if (item.resolution === 'no-direct-download' && item.files === 0 && !listed && i.title) {
+        nonDownloads.push(JSON.stringify([i.title, i.contentType]));
+      } else {
+        if (item.resolution !== 'verified' || !listed?.length || item.files !== listed.length) return null;
+        content.push(JSON.stringify(listed.sort()));
+        byItem.delete(i.itemId);
+      }
+    }
+    if (byItem.size) return null;
+    return { key: JSON.stringify([bundleName(p), content.sort(), nonDownloads.sort()]), nonDownloads: nonDownloads.length };
   }
 
   async function duplicateGroups(db, engine, inv, native, records, filesByPurchase, rows, titles, keep, locationId) {
@@ -284,8 +296,13 @@
     const names = new Set(native.filter(p => eligible.has(p.purchaseId)).map(bundleName).filter(Boolean));
     if (!names.size) return [];
     const siblings = inv.purchases.filter(p => names.has(bundleName(p)));
-    const counts = new Map();
-    for (const p of siblings) counts.set(bundleName(p), (counts.get(bundleName(p)) ?? 0) + 1);
+    const counts = new Map(), labels = new Map();
+    for (const p of siblings) {
+      const name = bundleName(p), copy = (counts.get(name) ?? 0) + 1;
+      counts.set(name, copy);
+      labels.set(p.purchaseId, { title: p.title, copy, purchasedAt: p.purchasedAt,
+        relatedOrderDate: p.dateSource === 'historical-order-repeat' ? p.folderDate : null });
+    }
     const repeated = siblings.filter(p => counts.get(bundleName(p)) > 1);
     if (!repeated.length) return [];
     const repeatedIds = new Set(repeated.map(p => p.purchaseId));
@@ -304,10 +321,10 @@
         if (r?.status !== 'complete') continue;
         const files = filesByPurchase.get(id) ?? (await t.query('files', { index: 'purchase', prefix: [inv.accountId, id] }))
           .filter(f => H.sameScope(inv.scope, f.providerRef));
-        const key = bundleIdentity(p, r, files);
-        if (!key) continue;
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push({ id, files, rows: selectedRows.get(id) ?? [] });
+        const identity = bundleIdentity(p, r, files);
+        if (!identity) continue;
+        if (!groups.has(identity.key)) groups.set(identity.key, []);
+        groups.get(identity.key).push({ id, files, nonDownloads: identity.nonDownloads, rows: selectedRows.get(id) ?? [] });
       }
     });
     const groupsWithChoice = [...groups.values()].filter(g => g.length > 1 && g.some(p => p.rows.some(r => r.include)));
@@ -338,7 +355,10 @@
       for (const p of group) {
         if (p.id === representative.id || !p.rows.some(r => r.include)) continue;
         const saved = p.rows.filter(r => r.include);
-        exclusions.push({ purchaseId: p.id, representative: representative.id, files: saved.length, bytes: saved.reduce((n, r) => n + r.file.expectedSize, 0) });
+        exclusions.push({ purchaseId: p.id, representative: representative.id, files: saved.length, bytes: saved.reduce((n, r) => n + r.file.expectedSize, 0),
+          skipped: labels.get(p.id), retained: labels.get(representative.id), matchedFiles: p.files.length, matchedNonDownloads: p.nonDownloads,
+          checksums: { md5: p.files.filter(f => f.checksums.md5).length, sha1: p.files.filter(f => f.checksums.sha1).length },
+          coverage: representative.complete ? locationId ? 'verified-backup' : 'recorded-downloads' : 'plan' });
         for (const row of p.rows) Object.assign(row, { status: 'identical-bundle-copy', include: false, selectable: false });
       }
     }

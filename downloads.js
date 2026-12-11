@@ -110,6 +110,9 @@
     if (!keepIncremental) { incremental = null; $('dl-include-duplicates').checked = false; }
     text('dl-plan-summary', '');
     text('dl-plan-advice', '');
+    $('dl-duplicate-review').hidden = true;
+    $('dl-duplicate-review').open = false;
+    $('dl-duplicate-list').replaceChildren();
     plan = null;
     picked.clear();
     $('dl-start').disabled = true;
@@ -491,11 +494,9 @@
       n(response.unresolved.length) + ' need a file check. Folder: ' + currentOrganization() + '.' +
       // Humble lists some files with no content; they are shown here and never downloaded.
       (response.excluded.some(x => x.reason === 'provider-empty-file') ? ' ' + plural(response.excluded.filter(x => x.reason === 'provider-empty-file').length, 'file') + ' that Humble lists as empty (0 bytes) ' + (response.excluded.filter(x => x.reason === 'provider-empty-file').length === 1 ? 'is' : 'are') + ' not included.' : ''));
-    const duplicates = response.duplicatePurchases ?? [];
     const badPaths = response.excluded.filter(row => row.reason === 'no-path').length;
     const missingFormats = response.notes.filter(note => note.note === 'no-selected-format').length;
     text('dl-plan-advice', [
-      duplicates.length ? plural(duplicates.length, 'identical bundle copy', 'identical bundle copies') + ' skipped. Estimated space saved: ' + bytes(duplicates.reduce((n, r) => n + r.bytes, 0)) + '.' : '',
       badPaths ? plural(badPaths, 'file') + ' could not fit the destination path. Try a shorter folder name or a flatter layout.' : '',
       missingFormats ? plural(missingFormats, 'title') + ' had none of the selected formats. Choose another format in Preferences or select an individual file.' : ''
     ].filter(Boolean).join(' '));
@@ -513,6 +514,32 @@
   function currentOrganization() {
     return [plan.response.organization.root, P.LAYOUTS[plan.response.organization.layout]].join(' · ');
   }
+  function renderDuplicateReview(duplicates) {
+    const review = $('dl-duplicate-review');
+    review.hidden = !duplicates.length;
+    review.open = false;
+    const purchase = value => {
+      const showDate = value.purchasedAt || value.relatedOrderDate;
+      const date = showDate ? new Date(showDate) : null;
+      const formatted = date && Number.isFinite(date.getTime()) ? date.toLocaleDateString(undefined, {
+        dateStyle: 'medium', timeZone: showDate.endsWith('T00:00:00.000Z') ? 'UTC' : undefined
+      }) : '';
+      const evidence = value.purchasedAt ? 'Purchased ' : 'Associated historical order ';
+      return value.title + ' · Copy ' + n(value.copy) + (formatted ? ' · ' + evidence + formatted : ' · Purchase date unknown');
+    };
+    const coverage = { plan: 'Included in this plan', 'verified-backup': 'Verified in the checked backup', 'recorded-downloads': 'Matching downloads already recorded' };
+    text('dl-duplicate-summary', plural(duplicates.length, 'identical bundle copy', 'identical bundle copies') +
+      ' skipped · ' + bytes(duplicates.reduce((total, row) => total + row.bytes, 0)) + ' estimated savings');
+    $('dl-duplicate-list').replaceChildren(...duplicates.map(row => make('li', {},
+      make('strong', {textContent: 'Skipped: ' + purchase(row.skipped)}),
+      make('div', {textContent: 'Kept: ' + purchase(row.retained) + ' · ' + coverage[row.coverage]}),
+      make('div', {className: 'dl-muted', textContent: plural(row.matchedFiles, 'matching file') +
+        (row.matchedNonDownloads ? ' · ' + plural(row.matchedNonDownloads, 'matching entry', 'matching entries') + ' with no direct download' : '') +
+        ' · ' + plural(row.files, 'file') + ' skipped · ' + bytes(row.bytes) + ' estimated savings'}),
+      make('div', {className: 'dl-muted', textContent: Object.entries({'MD5': row.checksums.md5, 'SHA-1': row.checksums.sha1})
+        .filter(([, count]) => count).map(([algorithm, count]) => algorithm + ' matched on ' + plural(count, 'file')).join(' · ')})
+    )));
+  }
   function renderPlan() {
     const groups = new Map();
     for (const row of plan.response.entries) {
@@ -520,6 +547,7 @@
       groups.get(row.purchaseId).push(row);
     }
     plan.groups = groups;
+    renderDuplicateReview(plan.response.duplicatePurchases ?? []);
     const renderFile = r => {
       const note = r.status === 'identical-bundle-copy' ? 'Identical bundle copy skipped' : categoryNames[r.status];
       return make('div', { className: 'dl-row' }, checkbox(r.itemTitle + ' · ' + r.fileName, picked.has(r.fileKey), on => {
