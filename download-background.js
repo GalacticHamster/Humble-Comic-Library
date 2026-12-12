@@ -50,8 +50,11 @@
   const ready = (async () => {
     const db = await S.indexedDB(global.indexedDB, 'hcl-downloads-' + H.PROVIDER);
     const actions = {
-      get: async () => (await db.tx(['control'], 'readonly', t => t.get('control', 'provider-action'))).id ?? null,
-      set: id => db.tx(['control'], 'readwrite', t => t.put('control', { key: 'provider-action', id, learnedAt: new Date().toISOString() }))
+      get: async () => (await db.tx(['control'], 'readonly', t => t.get('control', 'provider-action')))?.id ?? null,
+      set: id => db.tx(['control'], 'readwrite', t => t.put('control', { key: 'provider-action', id, learnedAt: new Date().toISOString() })),
+      remove: id => db.tx(['control'], 'readwrite', async t => {
+        if ((await t.get('control', 'provider-action'))?.id === id) await t.delete('control', 'provider-action');
+      })
     };
     const provider = H.backgroundProvider({ area, remote, actions });
     const engine = D.createEngine({ db, downloads: null, extensionId: chrome.runtime.id, provider: { ...provider,

@@ -138,6 +138,7 @@ async function installedDownloadChecks(phase, config) {
       el('dl-plan').click();
       await until('new plan ready during a pause', () => !el('dl-start').disabled && /this plan only/.test(el('dl-start-status').textContent), 15000);
       start();
+      await until('startup stage reaches Activity from the Humble tab', () => /download method is being located/.test(el('dl-startup').textContent) && /\d of \d/.test(el('dl-startup').textContent), 12000);
       await until('only the new file completed', async () => (await request('state')).counts.completed === 1, 30000);
       const groups = await request('sessions'), state = await request('state');
       check(state.paused && state.counts.paused === 1 && state.counts.queued === 2, 'global and individual pauses were preserved: ' + JSON.stringify({paused: state.paused, counts: state.counts, groups: groups.map(s => [s.label, s.status, s.counts])}));
@@ -147,6 +148,7 @@ async function installedDownloadChecks(phase, config) {
       await request('session-command', {action: 'cancel', sessionId: 'prior-2', expectedAccount: ACCOUNT});
       await until('no resume action for held-only work', () => el('dl-resume-all').hidden && /1 group held/.test(el('dl-queue-status').textContent), 10000);
       return {checks: ['idle engine, existing authenticated fixture tab, registration recovery and tab reuse',
+        'the production content script delivered its cold signing-discovery stage through the background to Activity',
         'first Start during global pause completed only the reviewed file and preserved earlier held, queued and paused work',
         'Activity distinguishes held and paused work and hides Resume when only held work remains']};
     }
@@ -160,8 +162,17 @@ async function installedDownloadChecks(phase, config) {
     await until('reviewed PDF plan', () => !el('dl-start').disabled, 10000);
     start();
     await until('blocked group explains action and counts as attention', () => /Blocked\. Humble did not provide a usable download action/.test(el('dl-sessions').textContent) &&
-      /1 need attention/.test(el('dl-queue-status').textContent) && /Check Humble connection/.test(el('dl-sessions').textContent), 35000);
+      /1 need attention/.test(el('dl-queue-status').textContent) && /Retry getting download links/.test(el('dl-sessions').textContent), 35000);
     check((await request('state')).counts.completed === 1, 'the signing failure did not start another file');
+    const db = await LibraryDownloadStore.indexedDB(indexedDB, 'hcl-downloads-humble');
+    try { check(!await db.tx(['control'], 'readonly', t => t.get('control', 'provider-action')), 'the rejected remembered action does not survive in the worker cache'); }
+    finally { await db.close(); }
+    nav('library');
+    el('dl-plan').click();
+    await until('queued selection identifies the blocked files', () => !el('dl-resolve-start').hidden &&
+      /already queued.*queue is blocked/.test(el('dl-start-status').textContent) && el('dl-start').disabled, 15000);
+    el('dl-resolve-start').click();
+    await until('queued plan links directly to Activity', () => !el('dl-activity').hidden, 10000);
     nav('library');
     el('dl-clear-selection').click();
     await open('p/purchase-1');
@@ -169,7 +180,8 @@ async function installedDownloadChecks(phase, config) {
     el('dl-plan').click();
     await until('inline resolution for a blocked new plan', () => !el('dl-resolve-start').hidden &&
       el('dl-start').disabled && /Humble did not provide a usable download action/.test(el('dl-start-status').textContent), 15000);
-    return {checks: ['a real signing-action refusal is shown as blocked, counts as attention and offers recovery in both Activity and the new plan']};
+    return {checks: ['a signing conflict clears the remembered action and shows a link-specific retry without starting a transfer',
+      'reviewing already-queued files explains the blocker and links directly to Activity']};
   }
   if (phase.startsWith('manager-') || ['workflow-ui', 'workflow-backup', 'workflow-library-preview'].includes(phase)) {
     const el = id => document.getElementById(id), label = id => el(id).textContent;

@@ -23,6 +23,8 @@ active account's verified Humble Library entitlements can authorize downloads.
    bytes, unknown sizes, duplicates to skip and items needing a check. Review the updated
    plan if file information or account selection changes. Plans with more than 25 files or
    more than 5 GiB of known size require an additional confirmation.
+   A selection that is already queued links to **Activity**. A selection already downloaded
+   links to **History**. Reviewing the same selection again creates no duplicate queue entries.
 4. **Start selected downloads** requests the browser's optional permission on first use.
    Browsing saved inventory and preferences remains available without permission. Allowing
    permission does not by itself queue files. Removing permission holds pending work.
@@ -31,14 +33,16 @@ active account's verified Humble Library entitlements can authorize downloads.
    The plan shows any sign-in, account, permission, or safety hold that needs attention.
 
 **Activity** acknowledges a started plan at once and says what is happening while links are
-gathered: reading the purchase, locating Humble's download method (first time only, about a
-minute because requests are paced to roughly one per second; the result is remembered), or
-requesting the link, with elapsed time, or the next retry time. It shows progress, ready files, individually paused files, held groups and files
+gathered: reading the purchase, locating Humble's download method, or requesting the link.
+The search may take about a minute because requests are paced to roughly one per second.
+The manager remembers a method that worked and checks again when Humble rejects it as stale.
+Activity also shows the next retry time, ready files, individually paused files, held groups and files
 that need attention. **Pause all** stops scheduling and pauses active transfers. Use
 **Resume previously authorized work** to resume that scheduling. To continue a held group,
 review and release it individually. A temporary interruption can show an automatic retry.
-If Humble's file information or download action cannot be read, the affected group shows
-the blocker and offers a connection check. Use the browser's Downloads UI to review an
+If Humble's file information cannot be read, the affected group offers a connection check.
+If the connection works but Humble declines the signing action, the group offers a link retry.
+Use the browser's Downloads UI to review an
 uncertain transfer before confirming it or authorizing another copy. The manager can be
 closed while the background and browser continue already authorized work.
 

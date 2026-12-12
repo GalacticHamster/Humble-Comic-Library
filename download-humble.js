@@ -465,15 +465,17 @@
           break;
         }
       }
-      remember(trace.discovery, { ...entry, candidates: found.size, identifierLength: found.size === 1 ? [...found][0].length : null, changed: found.size === 1 && action !== null && !found.has(action) });
+      remember(trace.discovery, { ...entry, candidates: found.size, identifierLength: found.size === 1 ? [...found][0].length : null });
       if (found.size !== 1) throw fail('download-action-unavailable', 'Could not identify the Library download action.');
       return [...found][0];
     }
-    async function post(purchaseId, itemId) {
+    async function post(purchaseId, itemId, id) {
       try {
-        return await E().read(paced, '/home/library/' + encodeURIComponent(purchaseId), { method: 'POST', headers: { 'Next-Action': action, 'Content-Type': 'text/plain;charset=UTF-8' }, body: JSON.stringify([[itemId]]) });
+        return await E().read(paced, '/home/library/' + encodeURIComponent(purchaseId), { method: 'POST', headers: { 'Next-Action': id, 'Content-Type': 'text/plain;charset=UTF-8' }, body: JSON.stringify([[itemId]]) });
       } catch (error) {
-        remember(trace.signing, { outcome: error.status === 404 || error.unexpected ? 'stale-action' : errorCode(error), status: Number.isInteger(error?.status) ? error.status : null, unexpectedType: error?.unexpected === true });
+        const stale = error.status === 404 || error.status === 409 || error.unexpected;
+        remember(trace.signing, { outcome: stale ? 'stale-action' : errorCode(error), status: Number.isInteger(error?.status) ? error.status : null, unexpectedType: error?.unexpected === true });
+        if (error.status === 409) throw fail('action-conflict');
         if (error.status === 404 || error.unexpected) throw fail('stale');
         throw error;
       }
@@ -488,23 +490,35 @@
         if (action === null && typeof hint === 'string' && ACTION_ID.test(hint)) { action = hint; actionFrom = 'remembered'; }
         progress('reading');
         let d = await detail(ref.purchaseId, scope, scope.confirmed ? -1 : 120000);
+        let conflicted = null;
         for (let round = 0; round < 2; round++) {
           const item = d.parsed.items.filter(i => i.itemId === ref.itemId);
           if (item.length !== 1 || item[0].status !== 'downloadable') throw fail('not-entitled', 'Humble no longer lists this item as a download.');
           const file = item[0].files.filter(x => x.link === ref.link && (x.downloadKey ?? null) === (ref.downloadKey ?? null));
           if (file.length !== 1) throw fail('file-missing', 'Humble no longer lists this file.');
+          let attempted = null;
           try {
             // One discovery at a time: concurrent requests wait for the same one.
             if (action === null) { discovering ??= discover(d.f, ref.purchaseId).finally(() => { discovering = null; }); action = await discovering; actionFrom = 'discovered'; }
+            attempted = action;
+            if (conflicted) {
+              remember(trace.discovery, {outcome: 'action-rechecked', changed: attempted !== conflicted});
+              if (attempted === conflicted) throw fail('action-conflict');
+            }
             progress('signing');
-            const reply = await post(ref.purchaseId, ref.itemId), shape = signShape(reply, file[0]);
+            const reply = await post(ref.purchaseId, ref.itemId, attempted), shape = signShape(reply, file[0]);
             try { const url = signedLink(reply, file[0]); remember(trace.signing, { outcome: 'signed', shape }); return url; }
             catch (error) { remember(trace.signing, { outcome: errorCode(error), shape }); throw error; }
           } catch (error) {
             // A changed page build retires the action: look again once from a fresh page.
-            if (error.code !== 'stale' || round) throw error.code === 'stale' ? fail('download-action-unavailable', 'Humble’s signing response changed.') : error;
-            remember(trace.discovery, { outcome: 'action-retired', from: actionFrom });
-            action = null; actionFrom = null; d = await detail(ref.purchaseId, scope, -1);
+            if (error.code !== 'stale' && error.code !== 'action-conflict') throw error;
+            if (action === attempted) {
+              remember(trace.discovery, { outcome: 'action-retired', from: actionFrom });
+              action = null; actionFrom = null;
+            }
+            if (round) throw fail('download-action-unavailable', 'Humble’s signing response changed.');
+            if (error.code === 'action-conflict') conflicted = attempted;
+            d = await detail(ref.purchaseId, scope, -1);
           }
         }
         throw fail('incompatible');
@@ -641,7 +655,7 @@
   }
   // The engine's provider: re-checks that the item still belongs to the active saved account's
   // Library before a Humble tab is asked to sign it.
-  // actions: { get(), set(id) } remembers the last signing action identifier a tab reported, so a
+  // actions remembers the last signing action identifier a tab reported, so a
   // reloaded or new tab can skip the minute-long discovery. It is the provider's public build
   // identifier, not a credential; a stale one is replaced by discovery in the tab.
   function backgroundProvider({ area, remote, actions = null }) {
@@ -655,6 +669,7 @@
         const hint = await actions?.get().catch(() => null) ?? null;
         const reply = await remote.send({ type: MESSAGE, op: 'sign', scope: await providerScope(area, inv.accountId, inv.scope), hint, ref: { purchaseId: ref.purchaseId, itemId: ref.itemId, link: ref.link, downloadKey: ref.downloadKey } });
         if (reply?.ok && typeof reply.action === 'string' && ACTION_ID.test(reply.action) && reply.action !== hint) await actions?.set(reply.action).catch(() => {});
+        if (hint && reply?.code === 'download-action-unavailable') await actions?.remove?.(hint).catch(() => {});
         return reply?.ok ? { ok: true, url: reply.url } : reply;
       }
     };

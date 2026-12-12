@@ -78,10 +78,13 @@ async function serveHumble({request}) {
   humbleRequests.push({method: request.method, path: url.pathname, action: headers['next-action'] ?? null, body: request.postData ?? null});
   const reply = (body, type, code = 200) => ({responseCode: code, responseHeaders: [{name: 'Content-Type', value: type}], body: Buffer.from(body).toString('base64')});
   if (url.pathname === '/_next/static/chunks/product-downloads.js') return reply('self.a=1;(0,r.createServerReference)("' + 'e'.repeat(40) + '",r.callServer,void 0,r.findSourceMapURL,"revealKey");(0,r.createServerReference)("' + HUMBLE_ACTION + '",r.callServer,void 0,r.findSourceMapURL,"getSignedUrlsForEntitlements")', 'text/javascript');
-  if (url.pathname === '/_next/static/chunks/app-shell.js') return reply('self.b=2;', 'text/javascript');
+  if (url.pathname === '/_next/static/chunks/app-shell.js') {
+    if (ordinary) await pause(3500); // Leave enough time for the normal Activity status poll.
+    return reply('self.b=2;', 'text/javascript');
+  }
   if (['/home/library', '/home/library/purchase-1'].includes(url.pathname) && request.method === 'GET') return reply(humblePage(), 'text/html; charset=utf-8');
   if (url.pathname === '/home/library/purchase-1' && request.method === 'POST') {
-    if (refuseSigning || headers['next-action'] !== HUMBLE_ACTION) return reply('Server action not found.', 'text/plain', 404);
+    if (refuseSigning || headers['next-action'] !== HUMBLE_ACTION) return reply('Server action not found.', 'text/plain', refuseSigning ? 409 : 404);
     const [[id]] = JSON.parse(request.postData), item = HUMBLE_ITEMS.find(i => i[0] === id);
     const map = {['synthetic_' + id]: {ebook: Object.fromEntries(item[2].map(([, web]) => [encodeLink(web), 'http://127.0.0.1:' + port + '/files/' + encodeURIComponent(web) + '?token=SYNTHETIC_SECRET']))}};
     return reply('0:{"a":"$@1","f":"","b":"synthetic"}\n1:' + JSON.stringify({ok: true, data: {signedUrls: map}}) + '\n', 'text/x-component');
@@ -174,7 +177,7 @@ try {
     refuseSigning = true;
     for (const c of (await phaseRunner('ordinary-blocked')).checks) log(c);
     assert.deepEqual(requests.map(r => r.name), ['prose.epub']);
-    assert.equal(humbleRequests.filter(r => r.method === 'POST').length, 3, 'one initial signing plus the bounded retry for an unavailable signing action');
+    assert.equal(humbleRequests.filter(r => r.method === 'POST').length, 2, 'a remembered signing conflict was not repeated with the same ID');
   }
   async function workflowChecks(openOptions, findLaunch) {
     for (const c of (await phaseRunner('workflow-ui')).checks) log(c);

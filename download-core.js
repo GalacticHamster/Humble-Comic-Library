@@ -1001,19 +1001,19 @@
   function clock(ms) { const s = Math.max(0, Math.round(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
   function activitySummary(status, now = Date.now()) {
     const syncWait = Boolean(status?.syncBusy || status?.blocked?.reason === 'library-sync');
-    if (!status || status.safetyStop || status.blocked && !syncWait || status.paused) return null;
+    if (!status || status.safetyStop || status.blocked && !syncWait) return null;
     const c = status.counts ?? {}, items = status.items ?? [];
     const p = status.providerProgress && now - status.providerProgress.at < 20000 ? status.providerProgress : null;
     if (c.signing) {
       const since = Math.min(...items.filter(i => i.state === 'signing').map(i => Date.parse(i.updatedAt)).filter(Number.isFinite));
       const so = Number.isFinite(since) ? ' ' + clock(now - since) + ' so far.' : '';
-      const what = p?.stage === 'finding' ? 'Getting your first download link. Humble’s download method is being located (first time only): ' + p.done + ' of ' + p.total + ' pages checked. Requests to Humble are paced, so this can take about a minute.'
+      const what = p?.stage === 'finding' ? 'Humble’s download method is being located: ' + p.done + ' of ' + p.total + ' scripts checked. This can take about a minute.'
         : p?.stage === 'reading' ? 'Checking the purchase with Humble before requesting its download link.'
         : p?.stage === 'signing' ? 'Requesting the download link from Humble.' : 'Getting download links from Humble.';
       return { kind: 'working', text: what + so + ' Nothing needs to be done.' };
     }
     if (c.starting) return { kind: 'working', text: 'Starting the browser download.' };
-    if (c.downloading) return null;
+    if (c.downloading || status.paused) return null;
     if (c['retry-wait']) {
       const next = Math.min(...items.filter(i => i.state === 'retry-wait').map(i => i.nextAttemptAt).filter(Number.isFinite));
       return { kind: 'waiting', text: Number.isFinite(next) && next > now ? 'Waiting to retry. Next attempt in ' + clock(next - now) + '.' : 'Retrying now.' };

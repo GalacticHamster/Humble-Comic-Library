@@ -68,7 +68,7 @@
     signin: 'Sign in to Humble in your existing Library tab, then check again.', account: 'Switch the Humble tab to the account associated with this saved library, then check again.',
     'account-unavailable': 'Humble did not identify the account. Confirm the signed-in account if it matches this saved library.',
     incompatible: 'Humble’s file information could not be read. Reload the Humble Library tab, then check again. If it persists, save a compatibility report in Preferences.',
-    'download-action-unavailable': 'Humble did not provide a usable download action. Reload the Humble Library tab, then check again. If it persists, save a compatibility report in Preferences.',
+    'download-action-unavailable': 'Humble did not provide a usable download action. File information may already be saved. Retry getting links, or save a compatibility report in Preferences if it keeps happening.',
     'validation-disarmed': 'This guarded preview allows review of cached plans. Live Humble requests and transfers are disabled.',
     'rate-limited': 'Humble asked for fewer requests. Work will continue after a pause.',
     'paused-by-request': 'Paused by you.', 'disk-full': 'The browser reported insufficient space. Free some space before resuming.',
@@ -373,7 +373,8 @@
     if (code === 'disk-full') return ['Continue after freeing space', () => {
       if (confirm('Have you freed enough space in the browser download folder?')) return retryDownloadBlock(code);
     }];
-    if (['provider-unavailable', 'signin', 'account', 'incompatible', 'download-action-unavailable'].includes(code)) {
+    if (code === 'download-action-unavailable') return ['Retry getting download links', () => retryDownloadBlock(code)];
+    if (['provider-unavailable', 'signin', 'account', 'incompatible'].includes(code)) {
       if (code === 'provider-unavailable' && connectionFailed && !status?.providerTabs) return newTabAction;
       return ['Check Humble connection and retry', () => retryDownloadBlock(code, preparation)];
     }
@@ -414,7 +415,16 @@
       message = 'Enable the Download Manager beta to prepare and start downloads.';
       action = ['Enable Download Manager', enableManager];
     } else if (!plan) message = 'Prepare a plan to review the files and download destination.';
-    else if (!rows) message = 'No files selected to download. Check the plan for completed or unavailable files.';
+    else if (!rows) {
+      const queued = plan.response.entries.filter(r => r.status === 'already-queued' || r.status === 'queued').length;
+      const completed = plan.response.entries.filter(r => r.status === 'completed-before').length;
+      if (queued || completed) {
+        message = [queued ? plural(queued, 'file') + (queued === 1 ? ' is' : ' are') + ' already queued.' : '',
+          completed ? plural(completed, 'file') + (completed === 1 ? ' was' : ' were') + ' downloaded before.' : '',
+          queued && status?.blocked ? 'The download queue is blocked. ' + (reason[status.blocked.reason] ?? 'Review it in Activity.') : ''].filter(Boolean).join(' ');
+        action = queued ? ['Manage queued downloads', () => showView('activity')] : ['View download history', () => showView('completed')];
+      } else message = 'No files selected to download. Check the plan for unavailable files or select a file.';
+    }
     else if (status?.migration?.state !== 'done') message = 'Wait for saved download records to finish updating.';
     else if (status?.syncBusy) message = reason['library-sync'];
     else if (status?.validationDisarmed) message = reason['validation-disarmed'];
@@ -663,7 +673,8 @@
   let startAck = null;
   function showStartup() {
     const s = status && D.activitySummary(status, Date.now()), fresh = startAck && Date.now() - startAck.at < 20000;
-    const line = s ? s.text : fresh && !status?.counts?.downloading ? 'Plan accepted: ' + plural(startAck.added, 'file') + ' queued. Starting…' : '';
+    const line = s ? s.text : fresh && !status?.blocked && !status?.safetyStop && !status?.counts?.downloading ?
+      'Plan accepted: ' + plural(startAck.added, 'file') + ' queued. Starting…' : '';
     text('dl-startup', line);
     $('dl-startup').hidden = !line;
     for (const [id, row] of queueRows) { const item = status?.items?.find(i => i.id === id); if (item) row.wait.textContent = D.waitDetail(item, Date.now()); }

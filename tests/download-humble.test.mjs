@@ -51,7 +51,7 @@ function provider(o = {}) {
     }
     if (init.method === 'POST') {
       if (o.post) return o.post(init, state);
-      if (init.headers['Next-Action'] !== state.action) return response('Server action not found.', {status: 404, type: 'text/plain'});
+      if (init.headers['Next-Action'] !== state.action) return response('Server action not found.', {status: o.staleStatus ?? 404, type: 'text/plain'});
       const [[id]] = JSON.parse(init.body), it = state.items.find(i => i.id === id);
       const map = {[`synthetic_${id}`]: {[`dk-${id}`]: Object.fromEntries(it.downloads[0].downloadStruct.map(s => [H.encodeLink(s.url.web), `https://dl.humble.com/${encodeURIComponent(s.url.web)}?gamekey=SYNTHETIC_SECRET&ttl=1`]))}};
       return response(signed(map));
@@ -63,6 +63,17 @@ function provider(o = {}) {
   return {requests, state, fetcher, source, sleeps, clock};
 }
 const refOf = (itemId, link) => ({purchaseId: 'purchase-1', itemId, link, downloadKey: null});
+test('a signing conflict retires the old action and retries only with a different discovered action', async () => {
+  const ref = refOf('item-1', 'synthetic prose.epub');
+  const updated = provider({action: NEXT_ACTION, staleStatus: 409});
+  await updated.source.sign({ref, scope: SCOPE, hint: ACTION});
+  assert.deepEqual(updated.requests.filter(r => r.method === 'POST').map(r => r.headers['Next-Action']), [ACTION, NEXT_ACTION]);
+  const same = provider({post: () => response('Conflict', {status: 409})});
+  await assert.rejects(same.source.sign({ref, scope: SCOPE, hint: ACTION}), {code: 'download-action-unavailable'});
+  assert.equal(same.requests.filter(r => r.method === 'POST').length, 1);
+  assert.equal(same.source.action, null);
+  assert.equal(same.source.report().signing[0].status, 409);
+});
 test('confirmed downloads still require current exact file evidence and a successful provider signing response', async () => {
   const accountDetail = {authUser: {}, parent: {userId: null}};
   const ref = refOf('item-1', 'synthetic prose.epub');
@@ -375,7 +386,8 @@ test('activity summary: acknowledges, names the stage, and shows elapsed time or
   const summary = (counts, items, extra = {}) => D.activitySummary({counts, items, ...extra}, now);
   assert.equal(summary({signing: 1}, [item('signing')]).text, 'Getting download links from Humble. 0:23 so far. Nothing needs to be done.');
   const finding = summary({signing: 1}, [item('signing')], {providerProgress: {stage: 'finding', done: 12, total: 34, at: now - 500}}).text;
-  assert.match(finding, /first time only\): 12 of 34 pages checked/u); assert.match(finding, /0:23 so far/u);
+  assert.match(finding, /12 of 34 scripts checked/u); assert.match(finding, /0:23 so far/u);
+  assert.equal(summary({signing: 1}, [item('signing')], {paused: true, providerProgress: {stage: 'finding', done: 12, total: 34, at: now - 500}}).text, finding);
   assert.match(summary({signing: 1}, [item('signing')], {providerProgress: {stage: 'signing', done: 0, total: 0, at: now - 500}}).text, /Requesting the download link/u);
   assert.match(summary({signing: 1}, [item('signing')], {providerProgress: {stage: 'finding', done: 1, total: 3, at: now - 60000}}).text, /^Getting download links from Humble\./u, 'a stale report is not shown');
   assert.equal(summary({'retry-wait': 1}, [item('retry-wait', {nextAttemptAt: now + 12000})]).text, 'Waiting to retry. Next attempt in 0:12.');
