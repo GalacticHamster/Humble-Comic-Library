@@ -232,14 +232,8 @@ function parseRedesignedBundle(texts) {
   // Parse the serialized Flight string without executing provider scripts or
   // interpreting references. Only a concrete bundlePage object for this route
   // is usable. Missing/stale streamed props deliberately provide no context.
-  let flight = '';
-  for (const text of texts) {
-    if (text.length > 2_000_000) continue;
-    const match = /^self\.__next_f\.push\((\[.*\])\)\s*;?$/su.exec(text.trim());
-    if (!match) continue;
-    try { const chunk = JSON.parse(match[1]); if (chunk[0] === 1 && typeof chunk[1] === 'string') flight += chunk[1]; } catch {}
-    if (flight.length > 4_000_000) return null;
-  }
+  const flight = inlineHumbleFlight(texts);
+  if (!flight) return null;
   const marker = '"bundlePage":';
   let offset = 0;
   while ((offset = flight.indexOf(marker, offset)) !== -1) {
@@ -265,6 +259,18 @@ function parseRedesignedBundle(texts) {
   return null;
 }
 
+function inlineHumbleFlight(texts) {
+  let flight = '';
+  for (const text of texts) {
+    if (text.length > 2_000_000) continue;
+    const match = /^self\.__next_f\.push\((\[.*\])\)\s*;?$/su.exec(text.trim());
+    if (!match) continue;
+    try { const chunk = JSON.parse(match[1]); if (chunk[0] === 1 && typeof chunk[1] === 'string') flight += chunk[1]; } catch {}
+    if (flight.length > 4_000_000) return null;
+  }
+  return flight;
+}
+
 function redesignedItemTier(title) {
   const bundle=readRedesignedBundle(), key=HumbleComicLibrary.titleKey(title);
   const prices=(bundle?.tiers ?? []).filter(tier=>tier.bundleItems.some(item=>typeof item?.title==='string' && HumbleComicLibrary.titleKey(item.title)===key))
@@ -277,9 +283,17 @@ function redesignedItemTier(title) {
 function sortRedesignedBundleItems(items) {
   // React owns the keyed li/button tree. Never move or replace those nodes.
   const groups=new Map();
-  for (const item of items) {const card=item.element.closest('[data-testid="bundle-item-card"]')?.closest('li');if(!card)continue;const group=groups.get(card.parentElement)??[];group.push({card,title:item.title});groups.set(card.parentElement,group);}
+  // Ownership collection can exclude an item without a resolved price tier. The native card
+  // still belongs in its grid's alphabetical order.
+  for (const item of document.querySelectorAll('[data-testid="bundle-item-card"]')) {
+    const card = item.closest('li'), title = item.querySelector(HCL_COVER_SELECTOR)?.alt?.trim();
+    if (!card || !title) continue;
+    const group = groups.get(card.parentElement) ?? [];
+    group.push({card, title});
+    groups.set(card.parentElement, group);
+  }
   for (const group of groups.values()) group.sort((a,b)=>naturalTitleCompare(a.title,b.title)).forEach(({card},i)=>card.style.order=String(i));
-  return {directGroups:groups.size,directCardsMoved:0,rowSections:0,rowCardsMoved:0,tierGroups:groups.size,sourceItems:items.length,distinctCards:items.length,directParents:groups.size};
+  return {directGroups:groups.size,directCardsMoved:0,rowSections:0,rowCardsMoved:0,tierGroups:groups.size,sourceItems:items.length,distinctCards:[...groups.values()].reduce((n, group) => n + group.length, 0),directParents:groups.size};
 }
 
 function initialiseRedesignedHumble() {
@@ -382,6 +396,8 @@ function recordHasCatalogueTimingChange(record) {
   const target = record.target.nodeType === Node.ELEMENT_NODE ? record.target : record.target.parentElement;
   const link = target?.closest('a[href]');
   if (!link || !isBundleOfferLink(link)) return false;
+  // Hydrating a countdown cannot change the expiry already provided by the feed.
+  if (catalogueFeedCache?.route === location.pathname && catalogueFeedCache.expiries.has(link.pathname)) return false;
   const card = catalogueCardContainer(link);
   const cached = catalogueExpiryByOffer.get(catalogueOfferKey(link));
   const days = catalogueDisplayedDays(card);
@@ -509,6 +525,7 @@ function normaliseCatalogueFilters(filters) {
 
 function renderCataloguePurchaseMarkers(purchaseSummaries, showDiagnostics = false, filters = {}, onFiltersChanged = () => {}) {
   const activeFilters = normaliseCatalogueFilters(filters);
+  const expiries = isRedesignedHumble() ? catalogueFeedExpiries() : null, now = Date.now();
   document.querySelectorAll('.hcl-catalog-purchased').forEach((card) => {
     card.classList.remove('hcl-catalog-purchased');
     delete card.dataset.hclCatalogueBadge;
@@ -532,7 +549,7 @@ function renderCataloguePurchaseMarkers(purchaseSummaries, showDiagnostics = fal
     const card = catalogueCardContainer(link);
     if (!card) continue;
     const purchases = purchasesByTitle.get(catalogueTitleKey(title)) ?? [];
-    const timing = catalogueTimingForOffer(link, card);
+    const timing = catalogueTimingForOffer(link, card, expiries, now);
     const entry = { purchases, endsInMinutes: timing.minutes, displayedDays: timing.displayedDays };
     if (!cards.has(card) || purchases.length) cards.set(card, entry);
     if (!purchases.length) continue;
@@ -543,7 +560,7 @@ function renderCataloguePurchaseMarkers(purchaseSummaries, showDiagnostics = fal
   }
   const filteredCards = catalogueFilterStates(cards, activeFilters);
   for (const [card, filtered] of filteredCards) card.dataset.hclCatalogFilter = filtered ? 'true' : 'false';
-  const sorting = sortCatalogueCards();
+  const sorting = sortCatalogueCards(expiries, now);
   applyCatalogueFilters(filteredCards);
   for (const card of filteredCards.keys()) delete card.dataset.hclCatalogFilter;
   renderCatalogueFilterControls(activeFilters, onFiltersChanged);
@@ -652,8 +669,38 @@ function catalogueOfferKey(link) {
   }
 }
 
-function catalogueTimingForOffer(link, card) {
+let catalogueFeedCache;
+function catalogueFeedExpiries() {
+  const texts = [...document.querySelectorAll('script:not([src])')].map(script => script.textContent ?? '');
+  if (catalogueFeedCache?.route === location.pathname && texts.length === catalogueFeedCache.texts.length &&
+      texts.every((value, i) => value === catalogueFeedCache.texts[i])) return catalogueFeedCache.expiries;
+  const expiries = new Map(), conflicts = new Set();
+  try {
+    const body = inlineHumbleFlight(texts);
+    const page = body && globalThis.HumbleLibraryEntitlements?.flight(body);
+    for (const {name, props} of page?.components ?? []) {
+      if (name !== 'ProductsFeedWithTracking') continue;
+      const items = page.resolve(props?.feedItems);
+      if (!Array.isArray(items) || items.length > 500) continue;
+      for (const row of items) {
+        const item = row?.relationTo === 'algolia-hit' ? page.resolve(row.value) : null;
+        if (typeof item?.url !== 'string' || !/^\/(?:books|games|software)\/[^/?#]+$/u.test(item.url) ||
+            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/u.test(item.endDate ?? '')) continue;
+        const expiry = Date.parse(item.endDate);
+        if (!Number.isFinite(expiry) || conflicts.has(item.url)) continue;
+        if (expiries.has(item.url) && expiries.get(item.url) !== expiry) { expiries.delete(item.url); conflicts.add(item.url); }
+        else expiries.set(item.url, expiry);
+      }
+    }
+  } catch { expiries.clear(); }
+  catalogueFeedCache = {route: location.pathname, texts, expiries};
+  return expiries;
+}
+
+function catalogueTimingForOffer(link, card, expiries = null, now = Date.now()) {
   const key = catalogueOfferKey(link);
+  const expiry = expiries?.get(link.pathname);
+  if (expiry !== undefined) return { minutes: Math.max(0, (expiry - now) / 60000), displayedDays: null, expiry };
   const cached = key ? catalogueExpiryByOffer.get(key) : null;
   const minutes = catalogueEndsInMinutes(card);
   const displayedDays = catalogueDisplayedDays(card);
@@ -671,13 +718,16 @@ function catalogueTimingForOffer(link, card) {
 }
 
 function catalogueCountdownText(card, exact = false) {
-  const redesignedClock=card.querySelector('[data-testid="product-clock"]')?.textContent;
+  const redesigned = card.querySelector('[data-testid="product-clock"]');
+  const redesignedClock = redesigned?.textContent;
+  const clock = redesigned?.getAttribute('aria-label')?.match(/^\d+:\d{2}:\d{2}(?::\d{2})?\b/u)?.[0];
+  const clockLabel = clock && /[1-9]/u.test(clock) ? clock : null;
   const simple = card.querySelector('.js-simple-countdown-timer');
   const full = card.querySelector('.js-countdown-timer');
   const label = card.querySelector('[data-countdown]')?.getAttribute('data-countdown');
   const sources = exact
-    ? [redesignedClock, full?.getAttribute('aria-label'), full?.textContent, simple?.textContent, label]
-    : [redesignedClock, simple?.textContent, label, full?.getAttribute('aria-label'), full?.textContent];
+    ? [clockLabel, redesignedClock, full?.getAttribute('aria-label'), full?.textContent, simple?.textContent, label]
+    : [redesignedClock, clockLabel, simple?.textContent, label, full?.getAttribute('aria-label'), full?.textContent];
   // Humble renders both the simple badge and a hidden detailed countdown.
   // Read one countdown source, excluding marketing text and duplicate timers.
   return String(sources.find(text => typeof text === 'string' && text.trim()) ?? card.textContent ?? '').replace(/\s+/gu, ' ').toLowerCase();
@@ -920,34 +970,37 @@ function catalogueCardContainer(link) {
   return link.closest('article, li, [class*="tile" i], [class*="card" i], [class*="product" i], [class*="entity" i]') ?? link;
 }
 
-function sortCatalogueCards() {
+function sortCatalogueCards(expiries, now) {
+  const redesigned = isRedesignedHumble();
   const cards = new Map();
   for (const link of document.querySelectorAll('a[href]')) {
     if (!isBundleOfferLink(link)) continue;
     const card = catalogueCardContainer(link);
     if (!card || cards.has(card)) continue;
-    const timing = catalogueTimingForOffer(link, card);
+    const timing = catalogueTimingForOffer(link, card, expiries, now);
     cards.set(card, {
       title: catalogueSortTitle(link, card),
       offerKey: catalogueOfferKey(link).split('?')[0] || link.pathname,
       endsInMinutes: timing.minutes,
+      exactExpiry: timing.expiry,
       displayedDays: timing.displayedDays,
       filtered: card.dataset.hclCatalogFilter === 'true',
     });
   }
   const sections = new Map();
   for (const [element, data] of cards) {
-    const heading = precedingCatalogueSectionHeading(element) ?? document.body;
+    const heading = redesigned ? element.parentElement : precedingCatalogueSectionHeading(element) ?? document.body;
     const section = sections.get(heading) ?? [];
     section.push({ element, ...data });
     sections.set(heading, section);
   }
   const result = { sections: sections.size, distinctCards: cards.size, cardSlots: 0, singletonRows: 0, directGroups: 0, directCardsMoved: 0, rowSections: 0, rowCardsMoved: 0, timedCards: [...cards.values()].filter((card) => card.endsInMinutes !== null).length, plannedCrossRowCards: 0, inaccessibleCrossRowCards: 0 };
+  const expiryKey = card => redesigned ? card.exactExpiry ?? (card.endsInMinutes === null ? null : now + card.endsInMinutes * 60000) : catalogueSortWindow(card);
   for (const section of sections.values()) {
     const sectionResult = sortVisibleCardGroups(section, (left, right) => {
     if (left.filtered !== right.filtered) return left.filtered ? 1 : -1;
-    const leftEnds = catalogueSortWindow(left);
-    const rightEnds = catalogueSortWindow(right);
+    const leftEnds = expiryKey(left);
+    const rightEnds = expiryKey(right);
     if (leftEnds !== null && rightEnds !== null && leftEnds !== rightEnds) return leftEnds - rightEnds;
     if (leftEnds !== null && rightEnds === null) return -1;
     if (leftEnds === null && rightEnds !== null) return 1;
@@ -1014,6 +1067,7 @@ function catalogueEndsInMinutes(card) {
   const clock = text.match(/\b(\d+):(\d{2}):(\d{2})(?::(\d{2}))?\b/u);
   if (!clock) return null;
   const [, first, second, third, fourth] = clock;
+  if (card.matches('[data-testid="product-card"]') && ![first, second, third, fourth].some(part => Number(part) > 0)) return null;
   // Humble uses either H:MM:SS or D:HH:MM:SS countdowns.
   return fourth === undefined
     ? Number(first) * 60 + Number(second) + Number(third) / 60

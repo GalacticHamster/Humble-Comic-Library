@@ -18,6 +18,13 @@
   clearBundleAnnotations();window.dispatchEvent(new PopStateEvent('popstate'));
   await wait(()=>document.querySelectorAll('.hcl-status-button').length===4);check(framed(),'provider rerender recovers computed full-card borders');
   check(!list.querySelector('.hcl-related-titles'),'provider rerender leaves no persistent card captions');
+  const unrated=list.lastElementChild.cloneNode(true);
+  unrated.querySelector('img').alt='Aardvark without a resolved tier';
+  list.append(unrated);
+  window.dispatchEvent(new PopStateEvent('popstate'));
+  await wait(()=>unrated.style.order==='0'&&list.querySelector('li:nth-child(4)').style.order==='1');
+  check(collectBundleItems().length===4&&list.lastElementChild===unrated,'the native grid sorts a card outside the resolved ownership tiers without moving it');
+  unrated.remove();
   history.pushState({},'', '/store/unsupported');document.querySelector('h1').textContent='Store';
   await wait(()=>!document.querySelector('#hcl-summary')&&!document.querySelector('.hcl-status-button'));check(true,'client navigation clears old-route evidence');
   check(!list.querySelector('.hcl-related-titles'),'SPA navigation leaves no stale card captions');
@@ -59,6 +66,20 @@
   await wait(()=>catalogueNodes[1].classList.contains('hcl-catalog-filtered'));
   clock.firstChild.nodeValue='9 days left';
   await wait(()=>catalogueNodes[0].classList.contains('hcl-catalog-filtered'));check(true,'hydrated countdown text updates ending-soon filter');
+  for (const category of ['books', 'games', 'software']) {
+    const base = '/' + category;
+    history.pushState({}, '', base);
+    const grid = document.querySelector('#catalogue-grid');
+    grid.innerHTML = ['A later bundle', 'Z earlier bundle'].map((title,i)=>`<div data-testid="product-card"><a href="${base}/offer-${i}"><div class="product-title">${title}</div></a><a href="${base}/offer-${i}" data-testid="product-clock" aria-label="00:00:00:00 for ${title}">5 days left</a></div>`).join('');
+    const feed = document.createElement('script');
+    feed.type = 'application/json';
+    const feedItems = [5, 4.5].map((days,i)=>({relationTo:'algolia-hit',value:{url:`${base}/offer-${i}`,endDate:new Date(Date.now()+days*86400000).toISOString()}}));
+    feed.textContent = 'self.__next_f.push(' + JSON.stringify([1,'1:I[1,[],"ProductsFeedWithTracking"]\n0:'+JSON.stringify(['$','$L1',null,{feedItems}])+'\n']) + ')';
+    grid.after(feed);
+    await wait(()=>grid.lastElementChild.style.order==='0');
+    check(grid.firstElementChild.style.order==='1'&&[...grid.children].every(n=>!n.classList.contains('hcl-catalog-filtered')), `${category} use advertised expiry below day granularity and preserve native grid slots and filters`);
+    feed.remove();
+  }
   window.redesignResult={checks};
  }catch(error){window.redesignResult={checks,error:error.stack??String(error)};}
  await fetch('/test-result',{method:'POST',body:JSON.stringify(window.redesignResult)});
