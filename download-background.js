@@ -771,9 +771,14 @@
           const previous = prior?.acceptedCopy;
           let acceptedCopy = previous?.providerVersion === providerVersion && previous.relativePath === path && previous.localSize === localSize &&
             (!observedChecksum || D.sameLocalChecksum(observedChecksum, previous.checksum)) && checksum?.result !== 'match' ? previous : null;
-          if (r.keepInspected === true && r.state === 'mismatch' && path && localSize > 0 && observedChecksum && checksum?.result !== 'match' &&
-            f.checksums?.[observedChecksum.algorithm]?.toLowerCase() !== observedChecksum.value) {
-            acceptedCopy = {providerVersion, relativePath: path, localSize, checksum: observedChecksum, acceptedAt: at};
+          if (r.keepInspected === true && r.state === 'mismatch' && path && localSize > 0 && observedChecksum) {
+            const expected = f.checksums?.[observedChecksum.algorithm]?.toLowerCase() ?? null;
+            const sizeDiffers = Number.isSafeInteger(f.expectedSize) && localSize !== f.expectedSize;
+            const mismatch = expected && expected !== observedChecksum.value ? {algorithm: observedChecksum.algorithm, expected, result: 'mismatch'} : null;
+            if (checksum?.result !== 'match' && expected !== observedChecksum.value && (sizeDiffers || mismatch)) {
+              acceptedCopy = {providerVersion, relativePath: path, localSize, checksum: observedChecksum, acceptedAt: at,
+                verification: {state: 'mismatch', size: sizeDiffers ? 'mismatch' : f.expectedSize == null ? 'unknown' : 'match', checksum: checksum ?? mismatch}};
+            }
           }
           await t.put('verifications', { accountId, locationId, fileKey: r.fileKey, state: r.state, reason: typeof r.reason === 'string' ? r.reason.slice(0, 40) : null, match: typeof r.match === 'string' ? r.match.slice(0, 40) : null,
             relativePath: path, localSize, localModified,

@@ -1048,6 +1048,8 @@ async function installedDownloadChecks(phase, config) {
     const quick = await complete(41, 'quick');
     check(quick.accepted === 'unchecked' && !quick.observedChecksum, 'Quick does not claim that the local checksum was read');
     await save();
+    const unchecked = (await expected()).previous;
+    check(!unchecked.checksum && unchecked.acceptedCopy?.verification?.checksum?.result === 'mismatch', 'Quick keeps the original mismatch evidence alongside an unchecked current result');
     const same = await complete(41, 'full');
     check(same.accepted === 'confirmed' && same.checksum?.result === 'mismatch', 'Full reaffirms the retained digest');
     await save();

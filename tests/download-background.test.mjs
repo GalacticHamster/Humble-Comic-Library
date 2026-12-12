@@ -220,6 +220,9 @@ test('explicit backup acceptance remains scoped to the checked bytes and adverti
   assert(!exportText.includes(digest.value), 'portable history carries the decision, without local acceptance authority');
   await apply(a, evidence(f, {checksum: null, observedChecksum: null}));
   assert.equal((await plan(a)).status, 'uncertain');
+  const unchecked = (await b.request('backup-expected', {locationId: a, page: 0, expectedAccount: ACCOUNT})).files.find(x => x.fileKey === f.fileKey).previous;
+  assert.equal(unchecked.checksum, null, 'Quick cannot claim a current checksum comparison');
+  assert.deepEqual(JSON.parse(JSON.stringify(unchecked.acceptedCopy.verification)), {state: 'mismatch', size: 'match', checksum: evidence().checksum});
   await apply(a, evidence());
   assert.equal((await plan(a)).status, 'accepted-copy');
   await apply(a, evidence(f, {observedChecksum: {algorithm: 'md5', value: 'd'.repeat(32)}}));
