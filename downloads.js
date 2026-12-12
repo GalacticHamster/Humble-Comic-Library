@@ -241,6 +241,7 @@
       selected.clear(); overrides.clear(); open.clear(); nestedPages.clear(); pending.clear(); queueRows.clear();
       $('dl-queue').replaceChildren(); $('dl-sessions').replaceChildren(); $('dl-history').replaceChildren();
       libraryPage = queuePage = 0;
+      queueGroup = null;
       invalidate();
       activityPurchases = $('dl-download-filter').value ? new Set() : null;
       activitySignature = '';
@@ -661,8 +662,17 @@
     'retry-wait': 'Waiting to retry', review: 'Needs review', completed: 'Completed', failed: 'Failed', cancelled: 'Cancelled', 'needs-signin': 'Sign-in needed', unresolved: 'Unavailable' };
   const groups = { open: ['queued', 'signing', 'starting', 'downloading', 'paused', 'retry-wait'], problems: ['review', 'failed', 'needs-signin', 'unresolved'], finished: ['completed', 'cancelled'] };
   const queueRows = new Map(), pending = new Set(), sampled = new Map();
-  let queuePage = 0, historyIndex = 0, historyCursor = [null], historyTimer, historyRequest = 0;
+  let queuePage = 0, queueGroup = null, historyIndex = 0, historyCursor = [null], historyTimer, historyRequest = 0;
   const queueStates = () => groups[$('dl-queue-filter').value];
+  function reviewGroup(s) {
+    queueGroup = {id: s.id, name: s.purchaseTitle ?? s.label ?? 'Download group'};
+    queuePage = 0;
+    $('dl-queue-filter').value = 'problems';
+    text('dl-queue-group-name', 'Showing transfers for ' + queueGroup.name);
+    $('dl-queue-group').hidden = false;
+    $('dl-queue-group').focus();
+    return refresh();
+  }
   async function command(action, ids) {
     await request('command', { action, ids, expectedAccount: account() });
     await refresh(true);
@@ -690,14 +700,19 @@
     const delayed = !blocked && !held && !paused && (block === 'library-sync' || status.cooldownUntil > Date.now())
       ? pending : !blocked && !held && !paused ? value('retry-wait') : 0;
     const waiting = pending - blocked - delayed;
-    return { active, pending, held, paused, block, blocked, delayed, waiting: held || paused ? 0 : waiting,
-      filePaused: value('paused'), attention: value('failed') + value('unresolved') + value('review') + value('needs-signin') + blocked };
+    return { active, pending, held, paused, block, blocked, delayed, waiting: held || paused ? 0 : waiting, filePaused: value('paused'),
+      downloaded: s.downloadedForReview, unconfirmed: value('review') - s.downloadedForReview,
+      failed: value('failed') + value('unresolved'), signIn: value('needs-signin'), reviewable: value('review') + value('failed') + value('unresolved') + value('needs-signin') };
   }
+  const attentionCounts = a => [a.downloaded ? n(a.downloaded) + ' downloaded, awaiting review' : '',
+    a.unconfirmed ? n(a.unconfirmed) + ' with unconfirmed download status' : '', a.failed ? n(a.failed) + ' could not be downloaded' : '',
+    a.blocked + a.signIn ? n(a.blocked + a.signIn) + ' blocked' : ''].filter(Boolean);
   async function renderSessions() {
     const scope = account(), rows = await request('sessions');
     if (scope !== account() || view !== 'activity') return;
-    const list = rows.filter(s => s.open || s.counts.failed || s.counts.unresolved)
-      .sort((a, b) => Number(b.status === 'held') - Number(a.status === 'held') || b.createdAt.localeCompare(a.createdAt));
+    const hasWork = s => Boolean(s.open || s.counts.failed || s.counts.unresolved);
+    const list = rows.filter(s => hasWork(s) || s.counts.completed)
+      .sort((a, b) => Number(hasWork(b)) - Number(hasWork(a)) || Number(b.status === 'held') - Number(a.status === 'held') || b.createdAt.localeCompare(a.createdAt));
     activityGroups = new Map(list.map(s => [s.id, groupActivity(s)]));
     pageList($('dl-sessions'), 'sessions', list, 15, s => {
       const run = async action => {
@@ -708,22 +723,25 @@
       };
       const a = activityGroups.get(s.id), recovery = a.blocked || s.counts['needs-signin'] || a.block === 'disk-full' && s.counts.failed ? recoveryAction(a.block) : null;
       const groupStatus = a.held ? 'Held group. ' + (reason[s.held?.reason] ?? 'Review before releasing.') :
-        !s.open ? 'Finished' : a.blocked || a.block && s.counts['needs-signin'] ? 'Blocked. ' + (reason[a.block] ?? 'Review the download safety stop.') :
+        !s.open ? a.failed ? 'Finished with unsuccessful transfers' : 'Finished' : a.blocked || a.block && s.counts['needs-signin'] ? 'Blocked. ' + (reason[a.block] ?? 'Review the download safety stop.') :
           a.paused && a.pending ? 'Scheduling paused for this group.' : a.delayed ?
             (a.block === 'library-sync' ? reason['library-sync'] : status.cooldownUntil > Date.now() ? reason['rate-limited'] : 'Will retry automatically.') :
             a.active ? 'In progress' : a.waiting ? 'Ready to start' : a.filePaused ? 'Files paused individually' : 'Needs review';
       const counts = [n(s.counts.completed) + ' completed of ' + n(s.planned), n(a.active) + ' active',
         a.waiting ? n(a.waiting) + ' ready' : '', a.delayed ? n(a.delayed) + ' waiting for retry' : '',
         a.held && a.pending ? n(a.pending) + ' held' : a.paused && a.pending && !a.blocked ? n(a.pending) + ' waiting while scheduling is paused' : '',
-        a.filePaused ? n(a.filePaused) + ' files paused' : '', n(a.attention) + ' need attention'].filter(Boolean);
-      return make('article', { className: 'dl-row' }, make('strong', { textContent: (s.label ?? 'Download group') + ' · ' + locale(s.createdAt) }),
+        a.filePaused ? n(a.filePaused) + ' files paused' : '', s.counts.cancelled ? n(s.counts.cancelled) + ' cancelled' : ''].filter(Boolean);
+      const attention = attentionCounts(a);
+      return make('article', { className: 'dl-row' }, make('strong', { textContent: (s.purchaseTitle ?? s.label ?? 'Download group') + ' · ' + locale(s.createdAt) }),
         make('p', { textContent: groupStatus }),
         make('p', { textContent: counts.join(' · ') + '. ' + bytes(s.bytesComplete) +
           ' completed, ' + bytes(s.bytesRemaining) + ' known for unfinished files' + (s.unknownRemaining ? ' plus ' + plural(s.unknownRemaining, 'file') + ' of unknown size' : '') + '.' }),
-        make('div', { className: 'dl-item-actions' }, recovery ? button(...recovery) : '', s.open ? button(s.status === 'held' ? 'Review and release group' : 'Hold new transfers',
+        attention.length ? make('p', {className: 'dl-warning', textContent: attention.join(' · ') + '.'}) : '',
+        make('div', { className: 'dl-item-actions' }, a.reviewable ? button('View files needing attention', () => reviewGroup(s), 'review/' + s.id) : '',
+          recovery ? button(...recovery) : '', s.open ? button(s.status === 'held' ? 'Review and release group' : 'Hold new transfers',
           () => run(s.status === 'held' ? 'release' : 'hold'), 'group/' + s.id) : '', s.open ? button('Cancel unfinished files', () => run('cancel'), 'cancel/' + s.id) : ''));
     });
-    if (!list.length) $('dl-sessions').textContent = 'No unfinished or problem download groups.';
+    if (!list.length) $('dl-sessions').textContent = 'No download groups to show.';
     const pendingPaused = [...activityGroups.values()].some(a => a.paused && a.pending);
     $('dl-resume-all').hidden = !pendingPaused;
     $('dl-pause-all').hidden = ![...activityGroups.values()].some(a => a.active || a.waiting || a.delayed);
@@ -769,7 +787,7 @@
       groupTotal('waiting') ? n(groupTotal('waiting')) + ' ready' : '', groupTotal('delayed') ? n(groupTotal('delayed')) + ' waiting for retry' : '',
       c.paused ? plural(c.paused, 'file') + ' paused' : '',
       status.heldSessions ? plural(status.heldSessions, 'group') + ' held' : '',
-      n(c.completed) + ' completed', n(groupTotal('attention')) + ' need attention'
+      n(c.completed) + ' completed', ...attentionCounts(Object.fromEntries(['downloaded', 'unconfirmed', 'failed', 'blocked', 'signIn'].map(k => [k, groupTotal(k)])))
     ].filter(Boolean).join(' · ') + '.' +
       (totals.some(a => a.paused && a.pending) ? ' Previously authorized groups are paused. You can still start a newly reviewed plan.' : '') +
       (groupTotal('blocked') && status.blocked ? ' ' + (reason[status.blocked.reason] ?? '') : ''));
@@ -780,7 +798,8 @@
     for (const item of items) {
       const group = activityGroups.get(item.sessionId);
       const displayedState = item.state === 'queued' || item.state === 'retry-wait' ? group?.held ? 'Held in group' :
-        group?.paused ? 'Scheduling paused' : group?.blocked ? 'Blocked' : stateNames[item.state] : stateNames[item.state];
+        group?.paused ? 'Scheduling paused' : group?.blocked ? 'Blocked' : stateNames[item.state] :
+        item.state === 'review' && item.review?.reason === 'size-mismatch' ? 'Downloaded · Needs review' : stateNames[item.state];
       const signature = JSON.stringify([item.state, displayedState, item.target, item.review, item.error]);
       let row = queueRows.get(item.id);
       if (!row || row.signature !== signature) {
@@ -798,11 +817,12 @@
       } else row.progress.textContent = '';
       nodes.push(row.node);
     }
+    const total = status.visibleCount ?? queueStates().reduce((sum, state) => sum + c[state], 0);
+    if (!total && queueGroup) nodes.push(make('p', {className: 'dl-muted', textContent: 'No transfers in this group match the current filter.'}));
     const visible = new Set(items.map(i => i.id));
     for (const id of queueRows.keys()) if (!visible.has(id)) { queueRows.delete(id); sampled.delete(id); }
     if (nodes.length !== host.childElementCount || nodes.some((node, index) => node !== host.children[index])) retain(host, () => host.replaceChildren(...nodes));
-    const total = queueStates().reduce((sum, state) => sum + c[state], 0);
-    if (queuePage > 0 && queuePage * 40 >= total) queuePage = Math.max(0, Math.ceil(total / 40) - 1);
+    if (queuePage > 0 && queuePage * 40 >= total) { queuePage = Math.max(0, Math.ceil(total / 40) - 1); refreshRequested = true; }
     const pageKey = queuePage + ':' + (total > (queuePage + 1) * 40);
     if ($('dl-queue-pages').dataset.key !== pageKey) {
       $('dl-queue-pages').dataset.key = pageKey;
@@ -856,7 +876,10 @@
     if (polling) { refreshRequested ||= sessions; return; }
     polling = true;
     try {
-      status = await request('state', { summaryOnly: view !== 'activity', page: queuePage, queueStates: queueStates() });
+      const group = queueGroup?.id;
+      status = await request('state', { summaryOnly: view !== 'activity', page: queuePage, queueStates: queueStates(), sessionId: group });
+      if (group !== queueGroup?.id) { refreshRequested = true; return; }
+      $('dl-queue-group').hidden = !queueGroup;
       $('dl-setup').hidden = optedIn(); $('dl-disable').hidden = !optedIn();
       const providerNotice = optedIn() ? (status.syncBusy ? reason['library-sync'] : status.providerTabs ? '' : reason['provider-unavailable']) : '';
       text('dl-provider', providerNotice);
@@ -1033,6 +1056,7 @@
   click('dl-resume-all', () => command('resume-all'));
   click('dl-safety-reset', checkSafety);
   $('dl-queue-filter').addEventListener('change', () => { queuePage = 0; refresh().catch(error); });
+  click('dl-clear-queue-group', () => { queueGroup = null; queuePage = 0; $('dl-queue-filter').focus(); return refresh(); });
   click('dl-cancel-selected', async () => {
     if (!confirm('Cancel the selected unfinished transfers?')) return;
     const ids = [...pending];

@@ -396,8 +396,8 @@
         if (session && added.length) await t.put('sessions', session);
         if (added.length) for (const f of folders) {
           const saved = await t.get('folders', [f.accountId, f.policyKey, f.purchaseId]);
-          if (saved && saved.folder !== f.folder) throw Error('The download folders changed. Review the plan again.');
-          if (!saved) await t.put('folders', { accountId: f.accountId, policyKey: f.policyKey, purchaseId: f.purchaseId, folder: f.folder, folderKey: P.pathKey(f.folder), ...(typeof f.year === 'string' && /^(?:\d{4}|Undated)$/u.test(f.year) ? { year: f.year } : {}), assignedAt: stamp() });
+          if (saved && (saved.folder !== f.folder || saved.category && f.category && saved.category.join('/') !== f.category.join('/'))) throw Error('The download folders changed. Review the plan again.');
+          if (!saved || !saved.category && f.category) await t.put('folders', { accountId: f.accountId, policyKey: f.policyKey, purchaseId: f.purchaseId, folder: f.folder, folderKey: P.pathKey(f.folder), ...(typeof f.year === 'string' && /^(?:\d{4}|Undated)$/u.test(f.year) ? { year: f.year } : {}), ...(f.category ? { category: f.category } : {}), assignedAt: saved?.assignedAt ?? stamp() });
         }
         if (added.length) await t.put('control', m);
         return { added: added.length, skipped, sessionId: added.length ? session.id : null };
@@ -667,6 +667,7 @@
       return resumable ? null : id;
     }
     function review(it, reason) { move(it, 'review', { error: reason, review: { reason, at: stamp() } }); }
+    const downloadedForReview = it => it.state === 'review' && it.review?.reason === 'size-mismatch';
 
     // Browser download events. Only downloads this engine tracks are considered.
     async function changed(delta) {
@@ -867,8 +868,11 @@
           for (const it of items) counts[it.state] = (counts[it.state] ?? 0) + 1;
           const open = items.filter(it => !TERMINAL.has(it.state)).length;
           const sum = (rows, field) => rows.reduce((total, row) => total + (field(row) ?? 0), 0);
-          const completed = items.filter(it => it.state === 'completed'), pending = items.filter(it => !TERMINAL.has(it.state));
+          const completed = items.filter(it => it.state === 'completed'), downloaded = items.filter(downloadedForReview);
+          const pending = items.filter(it => !TERMINAL.has(it.state) && !downloadedForReview(it));
+          const purchases = new Set(items.map(it => it.file.purchaseId));
           out.push({ id: s.id, createdAt: s.createdAt, status: s.status, held: s.held, startWhilePaused: s.startWhilePaused === true, label: s.label, planned: s.planned, initiations: s.initiations, open, counts,
+            purchaseTitle: purchases.size === 1 ? items[0].file.purchaseTitle : null, downloadedForReview: downloaded.length,
             bytesComplete: sum(completed, it => it.bytes), bytesRemaining: sum(pending, it => it.file.expectedSize), unknownRemaining: pending.filter(it => it.file.expectedSize === null).length });
         }
         return out;
@@ -923,21 +927,29 @@
       return cleared;
     }
     // The queue view: counts per state and a page of entries; never URLs, browser paths or provider references.
-    async function status({ accountId = null, states = OPEN, limit = 200, offset = 0 } = {}) {
+    async function status({ accountId = null, states = OPEN, sessionId = null, limit = 200, offset = 0 } = {}) {
       const active = accountId ?? await account().catch(() => null);
       const view = await db.tx(['queue', 'control', 'sessions'], 'readonly', async t => {
         const m = await control(t, 'queue', QUEUE_DEFAULT), b = await control(t, 'breaker', { tripped: null, events: [] }), counts = Object.fromEntries(STATES.map(s => [s, 0])), items = [];
         let skip = offset;
         if (active) for (const s of STATES) {
           counts[s] = await t.count('queue', { index: 'state', prefix: [active, s] });
-          if (!states.includes(s) || items.length >= limit) continue;
+          if (sessionId || !states.includes(s) || items.length >= limit) continue;
           if (skip >= counts[s]) { skip -= counts[s]; continue; }
           const rows = await inState(t, active, s, skip + limit - items.length);
           items.push(...rows.slice(skip));
           skip = 0;
         }
+        let visibleCount = states.reduce((sum, s) => sum + counts[s], 0);
+        if (active && sessionId) {
+          const session = await t.get('sessions', sessionId);
+          const rows = session?.accountId === active ? (await t.query('queue', { index: 'session', prefix: [sessionId] }))
+            .filter(it => it.accountId === active && states.includes(it.state)) : [];
+          visibleCount = rows.length;
+          items.push(...rows.slice(offset, offset + limit));
+        }
         const held = active ? (await t.query('sessions', { index: 'account', prefix: [active] })).filter(s => s.status === 'held').length : 0;
-        return { m, b, counts, items, held };
+        return { m, b, counts, items, held, visibleCount };
       });
       const progress = new Map();
       if (api) for (const it of view.items.filter(it => ['downloading', 'paused'].includes(it.state) && it.downloadId !== null).slice(0, 20)) {
@@ -946,6 +958,7 @@
       }
       return {
         enabled: Boolean(api), paused: view.m.paused, blocked: view.m.blocked, cooldownUntil: view.m.cooldownUntil, safetyStop: view.b.tripped, heldSessions: view.held, activeAccount: active, counts: view.counts,
+        visibleCount: view.visibleCount,
         items: view.items.sort((a, b) => a.seq - b.seq).map(it => ({ id: it.id, sessionId: it.sessionId, state: it.state, error: it.error, review: it.review ?? null, accountId: it.accountId, target: it.target,
           fileKey: it.fileKey, purchaseId: it.file.purchaseId, purchaseTitle: it.file.purchaseTitle, itemTitle: it.file.itemTitle, format: it.file.format, label: it.file.label,
           expectedSize: it.file.expectedSize, signings: it.signings, initiations: it.initiations, resumes: it.resumes, nextAttemptAt: it.nextAttemptAt, updatedAt: it.updatedAt,

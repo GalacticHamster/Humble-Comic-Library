@@ -13,13 +13,15 @@ import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
 import {setTimeout as pause} from 'node:timers/promises';
 import {chromePipe, firefoxMarionette, freePort} from './native-protocol.mjs';
+import {spotlight} from './download-purchase-fixture.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), firefox = process.argv.includes('--firefox'), humble = process.argv.includes('--humble');
 const manager = process.argv.includes('--manager'), evidence = process.argv.includes('--evidence');
 const planOnly = process.argv.includes('--plan-only');
 const ordinary = process.argv.includes('--ordinary');
 const backupAcceptance = process.argv.includes('--backup-acceptance');
-const workflows = ordinary || backupAcceptance || process.argv.includes('--workflows');
+const purchaseActivity = process.argv.includes('--purchase-activity');
+const workflows = ordinary || backupAcceptance || purchaseActivity || process.argv.includes('--workflows');
 const phase6g = process.argv.includes('--phase6g');
 // --backup: the Backup view against a synthetic existing backup in a disposable folder.
 const backup = process.argv.includes('--backup'), scale = process.argv.includes('--scale');
@@ -97,6 +99,7 @@ await mkdir(profile); await mkdir(stage); await mkdir(downloads); await mkdir(ex
 let child, driver;
 const checksSource = await readFile(join(root, 'tests/downloads-runtime-checks.js'), 'utf8');
 const scaleArg = process.argv.indexOf('--scale-files'), config = {port, slowSize: SLOW, firefox, workflows, phase6g, scaleFiles: scaleArg > 0 ? Number(process.argv[scaleArg + 1]) : 16500};
+if (purchaseActivity) config.spotlight = spotlight;
 // A synthetic backup in the reference backup tool's layout, inside this run's disposable folder.
 const backupDir = join(temporary, 'HumbleBundles_New');
 if (backupAcceptance) {
@@ -298,6 +301,10 @@ try {
         }
         throw Error('The installed Firefox content script did not load at the synthetic library.');
       }, () => driver.send('WebDriver:SwitchToWindow', {handle: managerTab}));
+    } else if (purchaseActivity) {
+      await phaseRunner('purchase-activity-seed');
+      await reload(); await open();
+      for (const c of (await phaseRunner('purchase-activity')).checks) log(c);
     } else if (backupAcceptance) {
       for (const c of (await phaseRunner('backup-kept-first')).checks) log(c);
       await reload(); await open();
@@ -388,6 +395,14 @@ try {
         }
         throw Error('The synthetic provider tab did not load.');
       }, () => driver.send('Target.activateTarget', {targetId: target.targetId}));
+    } else if (purchaseActivity) {
+      await phaseRunner('purchase-activity-seed');
+      await driver.send('ServiceWorker.enable', {}, session);
+      await driver.send('ServiceWorker.stopAllWorkers', {}, session);
+      await driver.send('Page.enable', {}, session);
+      await driver.send('Page.reload', {}, session);
+      await ready();
+      for (const c of (await phaseRunner('purchase-activity')).checks) log(c);
     } else if (backupAcceptance) {
       for (const c of (await phaseRunner('backup-kept-first')).checks) log(c);
       await driver.send('ServiceWorker.enable', {}, session);
@@ -515,7 +530,7 @@ try {
     await driver.send('Page.enable', {}, session); await driver.send('Page.reload', {}, session); await ready();
     }
   }
-  if (planOnly || backupAcceptance) assert.equal(requests.length, 0, 'plan-only checks make no native transfer requests');
+  if (planOnly || backupAcceptance || purchaseActivity) assert.equal(requests.length, 0, 'plan-only checks make no native transfer requests');
   if (!humble && !manager && !backup && !planOnly && !workflows) {
   const final = await phaseRunner('restart');
   for (const c of final.checks) log(c);
@@ -524,7 +539,7 @@ try {
     const name = target.split('/').at(-1), path = join(downloads, ...target.split('/'));
     assert.equal((await stat(path)).size, SIZES[name], `${target} has the served size`);
   }
-  const shelf = await readdir(join(downloads, 'Humble Library', 'Books', 'Humble Book Bundle_ Synthetic Shelf'));
+  const shelf = await readdir(join(downloads, 'Humble Library', 'Mixed media', 'Humble Book Bundle_ Synthetic Shelf'));
   assert(shelf.includes('prose.epub') && shelf.some(n => /^prose ?\(1\)\.epub$/u.test(n)), 'the redownload kept the first copy: ' + shelf.join(', '));
   assert(!shelf.includes('prose.pdf'), 'the unselected format was not downloaded');
   assert(requests.every(r => r.token === 'SYNTHETIC_SECRET'), 'every transfer used a provider-issued link');

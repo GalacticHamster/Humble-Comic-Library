@@ -14,6 +14,7 @@ async function installedDownloadChecks(phase, config) {
     'purchase-1': { title: 'Humble Book Bundle: Synthetic Shelf', items: [['item-1', 'Synthetic Prose', [['EPUB', 'prose.epub', 1000], ['PDF', 'prose.pdf', 2000]]], ['item-2', 'Synthetic Comic', [['CBZ', 'comic vol 1.cbz', 3000], ['CBZ', 'comic vol 2.cbz', 3000]]]] },
     'purchase-2': { title: 'Humble Book Bundle: Synthetic Network', items: [['item-3', 'Slow Title', [['EPUB', 'slow.epub', config.slowSize]]], ['item-4', 'Expiring Title', [['EPUB', 'expiring.epub', 1000]]], ['item-5', 'Cancelled Title', [['EPUB', 'cancel.epub', config.slowSize]]], ['item-6', 'Restart Title', [['EPUB', 'restart.epub', config.slowSize]]]] }
   };
+  if (config.spotlight) PURCHASES['purchase-2000ad'] = config.spotlight;
   const signs = {}, metadataReads = [];
   let mode = 'ok', signDelay = 0;
   if (globalThis.hclTestDownloadListener) chrome.runtime.onMessage.removeListener(globalThis.hclTestDownloadListener);
@@ -162,7 +163,7 @@ async function installedDownloadChecks(phase, config) {
     await until('reviewed PDF plan', () => !el('dl-start').disabled, 10000);
     start();
     await until('blocked group explains action and counts as attention', () => /Blocked\. Humble did not provide a usable download action/.test(el('dl-sessions').textContent) &&
-      /1 need attention/.test(el('dl-queue-status').textContent) && /Retry getting download links/.test(el('dl-sessions').textContent), 35000);
+      /1 blocked/.test(el('dl-queue-status').textContent) && /Retry getting download links/.test(el('dl-sessions').textContent), 35000);
     check((await request('state')).counts.completed === 1, 'the signing failure did not start another file');
     const db = await LibraryDownloadStore.indexedDB(indexedDB, 'hcl-downloads-humble');
     try { check(!await db.tx(['control'], 'readonly', t => t.get('control', 'provider-action')), 'the rejected remembered action does not survive in the worker cache'); }
@@ -1000,6 +1001,92 @@ async function installedDownloadChecks(phase, config) {
   }
   // ---------------------------------------------------------------- existing-backup checks
   const backupView = () => globalThis.HumbleBackupView;
+  if (phase === 'purchase-activity-seed') {
+    const {title, items} = config.spotlight, purchaseId = 'purchase-2000ad';
+    await seed();
+    const {libraryEntitlements} = await chrome.storage.local.get('libraryEntitlements');
+    libraryEntitlements.scopes[0].observations.push(...items.map(([id, name, files]) => obs(id, name, purchaseId, title, files.map(f => f[0].toLowerCase()))));
+    await chrome.storage.local.set({libraryEntitlements});
+    check((await request('metadata', {purchaseId})).files === 52, 'real worker saves the 45-title inventory');
+    return {checks: []};
+  }
+  if (phase === 'purchase-activity') {
+    const el = id => document.getElementById(id), text = id => el(id).textContent;
+    const manager = globalThis.HumbleDownloadManager, purchaseId = 'purchase-2000ad';
+    const search = value => { el('dl-search').value = value; el('dl-search').dispatchEvent(new Event('input', {bubbles: true})); };
+    const {title, items} = config.spotlight;
+    await until('the manager loaded the opted-in account after restart', () => manager.account() === ACCOUNT && el('dl-setup').hidden, 12000);
+    await manager.showView('library');
+    search(title);
+    await until('the Spotlight inventory', () => /1 matching purchase/.test(text('dl-inventory-status')));
+    el('dl-select-filtered').click();
+    await until('all Spotlight titles selected', () => /45 titles/.test(text('dl-selection')));
+    el('dl-plan').click();
+    const folder = `Humble Library/Comics/${title}/`;
+    await until('one reviewed purchase destination', () => /45 files from 45 titles/.test(text('dl-plan-summary')) && text('dl-plan-list').includes(folder.slice(0,-1)), 12000)
+      .catch(e => { throw Error(`${e.message}. ${text('dl-message')} ${text('dl-start-status')} ${text('dl-plan-summary')}`); });
+    check(!text('dl-plan-list').includes('and other folders'), 'the UI shows one folder for the purchase');
+    const plan = (args = {}) => request('plan', {purchaseIds: [purchaseId], expectedAccount: ACCOUNT, ...args});
+    const preferred = (await plan()).entries.filter(f => f.include);
+    check(preferred.filter(f => f.format === 'pdf').length === 38 && preferred.filter(f => f.format === 'cbz').length === 7 && preferred.every(f => f.target.startsWith(folder)),
+      'CBZ-preferred plan keeps 38 PDFs and 7 CBZs together');
+    const changed = (await plan({itemIds: [items[0][0]], policy: {preferences: {comic: ['pdf', 'cbz']}}})).entries;
+    check(changed.length === 2 && changed.find(f => f.include)?.format === 'pdf' && changed.every(f => f.target.startsWith(folder) && f.selectable),
+      'a partial selection, changed preference and explicit alternate format keep their destination');
+    const location = await request('backup-location-save', {label: 'Split fixture'});
+    const expected = (await request('backup-expected', {purchaseIds: [purchaseId], locationId: location.id, expectedAccount: ACCOUNT})).files;
+    const listing = preferred.map(f => {
+      const meta = expected.find(r => r.fileKey === f.fileKey);
+      const path = f.format === 'pdf' ? meta.paths.find(p => p.path.startsWith(`Humble Library/Books/${title}/`))?.path : f.target;
+      check(path, 'legacy exact destination is a backup candidate');
+      return {path, size: f.expectedSize, lastModified: 1700000000000};
+    });
+    await manager.showView('backup');
+    document.querySelector('[data-backup-mode="update"]').click();
+    await backupView().loadLocations(location.id);
+    await backupView().runWith({kind: 'input', root: 'Humble Library', entries: listing, complete: true, errors: 0,
+      file: async () => { throw Error('Quick should not read file contents'); }}, location.id);
+    check(backupView().review.rows.filter(r => r.state === 'located').length === 45, 'Quick recognizes both old folders');
+    el('dl-backup-apply').click();
+    await until('split check saved', () => /Saved \d/.test(text('dl-backup-progress')));
+    const backupPlan = await plan({incremental: {locationId: location.id, include: ['new', 'repair', 'replace']}});
+    check(backupPlan.entries.filter(f => f.status === 'satisfied').length === 45 && !backupPlan.entries.some(f => f.include), 'checked split files do not re-enter the ordinary backup plan');
+
+    // Populate the same durable outcomes as the 19-file case and a separate failed group.
+    const db = await LibraryDownloadStore.indexedDB(indexedDB, 'hcl-downloads-humble');
+    const at = '2026-11-10T00:00:00.000Z';
+    const fixtures = [{id: 'group-one', name: 'Travel books fixture', completed: 16, review: 3, failed: 0},
+      {id: 'group-other', name: 'Other purchase fixture', completed: 0, review: 0, failed: 1}];
+    try {
+      await db.tx(['sessions', 'queue', 'history'], 'readwrite', async t => {
+        let seq = 0;
+        for (const g of fixtures) {
+          const states = [...Array(g.completed).fill('completed'), ...Array(g.review).fill('review'), ...Array(g.failed).fill('failed')];
+          await t.put('sessions', {id: g.id, accountId: ACCOUNT, createdAt: at, status: g.review ? 'active' : 'closed', planned: states.length, initiations: states.length});
+          for (const state of states) {
+            const id = 'fixture-' + (++seq), file = {purchaseId: g.id, purchaseTitle: g.name, itemTitle: 'Test volume ' + seq, expectedSize: 2000, format: 'pdf'};
+            const target = 'Test/' + id + '.pdf';
+            await t.put('queue', {id, accountId: ACCOUNT, sessionId: g.id, fileKey: id, state, seq, file, target, updatedAt: at,
+              ...(state === 'review' ? {review: {reason: 'size-mismatch', at}, bytes: 1999} : state === 'completed' ? {bytes: 2000} : {error: 'SERVER_FAILED'})});
+            if (state === 'completed') await t.put('history', {accountId: ACCOUNT, fileKey: id, purchaseId: g.id, purchaseTitle: g.name, itemTitle: file.itemTitle, intendedPath: target, completedAt: at});
+          }
+        }
+      });
+    } finally { await db.close(); }
+    await manager.showView('activity');
+    const group = await until('purchase group summary', () => [...el('dl-sessions').querySelectorAll('article')].find(n => n.textContent.includes('Travel books fixture')));
+    check(/16 completed of 19/.test(group.textContent) && /3 downloaded, awaiting review/.test(group.querySelector('.dl-warning')?.textContent), 'group reconciles all 19 files with attention counts prominently marked');
+    check(/1 could not be downloaded/.test(text('dl-sessions')), 'failed work is listed separately');
+    group.querySelector('[data-control="review/group-one"]').click();
+    await until('the three group review entries', () => el('dl-queue').querySelectorAll('article').length === 3 && /Downloaded · Needs review/.test(text('dl-queue')));
+    check(!text('dl-queue').includes('Other purchase fixture') && /Travel books fixture/.test(text('dl-queue-group-name')), 'group link isolates its own review entries');
+    el('dl-clear-queue-group').click();
+    await until('the other group is included again', () => /Other purchase fixture/.test(text('dl-queue')));
+    await manager.showView('completed');
+    await until('History lists only the accepted completions', () => el('dl-history').querySelectorAll('article').length === 16);
+    return {checks: ['actual UI plans the 45-title PDF/CBZ purchase together and recognizes both old folders for backup',
+      'Activity distinguishes 16 completed, 3 downloaded for review, and failed transfers; direct group review and History reconcile']};
+  }
   if (phase === 'backup-kept-first' || phase === 'backup-kept-reloaded') {
     const el = id => document.getElementById(id), manager = globalThis.HumbleDownloadManager;
     const first = phase === 'backup-kept-first';

@@ -18,7 +18,12 @@ active account's verified Humble Library entitlements can authorize downloads.
    a folder layout, root, date style, filename style and optional supplements. The path
    preview uses your selected purchase when files are available. Otherwise it shows an
    example. The root is relative to the browser's download directory, which the browser
-   controls. Saved purchase folders retain their names for the same organization policy.
+   controls. Purchase layouts keep the bundle together, including PDF and CBZ editions of comics.
+   The purchase category uses all available title and file information. A purchase with distinct
+   media types uses **Mixed media** in the standard purchase layouts. The reference-compatible
+   preset keeps its category conventions. With standard categories, choose **Content type / Files**
+   for separate media folders, or choose **Bundle / Files** for purchase folders without a category. Saved assignments keep
+   their category and folder name for the same organization policy.
 3. Choose **Prepare download plan** to see the exact files, intended destinations, known
    bytes, unknown sizes, duplicates to skip and items needing a check. Review the updated
    plan if file information or account selection changes. Plans with more than 25 files or
@@ -37,7 +42,9 @@ gathered: reading the purchase, locating Humble's download method, or requesting
 The search may take about a minute because requests are paced to roughly one per second.
 The manager remembers a method that worked and checks again when Humble rejects it as stale.
 Activity also shows the next retry time, ready files, individually paused files, held groups and files
-that need attention. **Pause all** stops scheduling and pauses active transfers. Use
+that need attention. A group separates completed files, files the browser saved that still need
+review, and transfers that failed or are blocked. **View files needing attention** opens the
+transfer list for that group. **Pause all** stops scheduling and pauses active transfers. Use
 **Resume previously authorized work** to resume that scheduling. To continue a held group,
 review and release it individually. A temporary interruption can show an automatic retry.
 If Humble's file information cannot be read, the affected group offers a connection check.
@@ -87,6 +94,12 @@ to you.
    folder, files Humble changed since your copy (saved beside the old one), or files that did
    not finish before. Downloads go to the browser's download directory, which may differ from
    the folder you checked.
+
+If a purchase was previously split across category folders, select their common parent in
+**Backup** to check both. The manager recognizes earlier paths and leaves the files in place.
+To consolidate manually, preview the new purchase folder first. Copy the files into it without
+overwriting any existing copies. Run a Full check on the destination and resolve any conflicting
+names or mismatches before removing old copies. History retains the original download paths.
 
 **Export download history** saves your downloads and checks as a file, without download links,
 sign-in details or browser paths. **Import download history** on another browser or computer
@@ -270,8 +283,9 @@ determines which plans and records can be used.
   - separators;
   - leading or trailing dots.
 
-  Text is NFC-normalized. Limits: segment 100, file 150, path 200; long paths shorten folders,
-  never the file name.
+  Text is NFC-normalized. Limits are 100 characters per segment, 150 per filename and 200 per
+  path. If needed, the planner shortens the common purchase path once, then shortens individual
+  title folders or filenames. Extensions and collision suffixes are preserved.
 - Name clashes are resolved over all of a purchase's files: a clash moves the file into a title
   folder, and a remaining clash gets a ` [hash6]` suffix.
 - Changing the naming policy leaves files already on disk alone. History is keyed by account

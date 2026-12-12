@@ -449,9 +449,9 @@ async function yearSetup(sources) {
 }
 test('an existing folder assignment keeps its folder and year; a new one takes the campaign date and records its year', async () => {
   const {b, key, first} = await yearSetup();
-  assert.deepEqual(copy(targetsOf(first)), {'purchase-1': '2019/Books/190501_Shelf', 'purchase-2': '2020/Books/200203_Later'}, 'new folders use campaign dates');
+  assert.deepEqual(copy(targetsOf(first)), {'purchase-1': '2019/Mixed media/190501_Shelf', 'purchase-2': '2020/Books/200203_Later'}, 'new folders use campaign dates');
   const plan = await b.request('plan', {purchaseIds: ['purchase-1', 'purchase-2'], policy: {mode: 'all'}, organization: YEARS, expectedAccount: ACCOUNT});
-  assert.deepEqual(copy(targetsOf(plan)), {'purchase-1': 'Undated/Books/Shelf', 'purchase-2': '2020/Books/200203_Later'}, 'the assigned purchase does not move');
+  assert.deepEqual(copy(targetsOf(plan)), {'purchase-1': 'Undated/Mixed media/Shelf', 'purchase-2': '2020/Books/200203_Later'}, 'the assigned purchase keeps its folder name and year');
   const later = plan.entries.find(e => e.purchaseId === 'purchase-2');
   await b.request('enqueue', {purchaseIds: ['purchase-1', 'purchase-2'], policy: {mode: 'all'}, organization: YEARS, fileKeys: [later.fileKey], stamp: plan.stamp, expectedAccount: ACCOUNT});
   const saved = await b.db.tx(['folders'], 'readonly', t => t.get('folders', [ACCOUNT, key, 'purchase-2']));
@@ -466,7 +466,26 @@ test('negative control: deriving the year from the current folder date would mov
   assert.equal(s.split(from).length, 2);
   const {b} = await yearSetup({'download-background.js': s.replace(from, 'const year = P.yearFolder(p);')});
   const plan = await b.request('plan', {purchaseIds: ['purchase-1'], policy: {mode: 'all'}, organization: YEARS, expectedAccount: ACCOUNT});
-  assert.equal(targetsOf(plan)['purchase-1'], '2019/Books/Shelf');
+  assert.equal(targetsOf(plan)['purchase-1'], '2019/Mixed media/Shelf');
+});
+test('a legacy purchase folder gains one stable category when the first new file is queued', async () => {
+  const {b, key} = await yearSetup();
+  const params = {purchaseIds: ['purchase-1'], itemIds: ['item-1'], organization: YEARS, expectedAccount: ACCOUNT};
+  const first = await b.request('plan', params);
+  await b.request('enqueue', {...params, stamp: first.stamp, fileKeys: [first.entries[0].fileKey]});
+  const saved = await b.db.tx(['folders'], 'readonly', t => t.get('folders', [ACCOUNT, key, 'purchase-1']));
+  assert.deepEqual(copy([saved.category, saved.folder, saved.year]), [['Mixed media'], 'Shelf', 'Undated']);
+  assert.equal(saved.assignedAt, '2026-11-01T00:00:00.000Z');
+  // Later evidence can change the title's media type without moving an assigned purchase.
+  await b.context.chrome.storage.local.set({mediaTypeOverrides: {'native:download_drm_free:item-2': 'book'}});
+  await b.db.tx(['files'], 'readwrite', async t => {
+    const file = await t.get('files', [ACCOUNT, b.files[1].fileKey]);
+    await t.put('files', {...file, format: 'epub', fileName: 'comic.epub'});
+  });
+  const next = await b.request('plan', {...params, itemIds: ['item-2'], policy: {mode: 'all'}});
+  assert.match(next.entries[0].target, /\/Undated\/Mixed media\/Shelf\//u);
+  const newPolicy = await b.request('plan', {...params, organization: {...YEARS, root: 'Other root'}, itemIds: ['item-2']});
+  assert.match(newPolicy.entries[0].target, /\/2019\/Books\//u);
 });
 test('identical content downloaded for a different bundle does not suppress that file', async () => {
   const b = await background(), [a, , c] = b.files, D = b.context.LibraryDownloads;

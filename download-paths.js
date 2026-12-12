@@ -105,7 +105,7 @@
   const ZEROS = { YYMMDD: '000000', YYYYMMDD: '00000000', 'YYYY-MM-DD': '0000-00-00' };
 
   // ---------------------------------------------------------------- categories
-  const TYPE_FOLDERS = { book: 'Books', comic: 'Comics', audiobook: 'Audiobooks', video: 'Video', software: 'Software', game: 'Games' };
+  const TYPE_FOLDERS = { book: 'Books', comic: 'Comics', audiobook: 'Audiobooks', video: 'Video', software: 'Software', game: 'Games', mixed: 'Mixed media' };
   // The reference backup tool's per-bundle rule: mostly audiobooks -> "Audio Books"; comics at least
   // as many as books, or a listed graphic-novel publisher or series -> "Books/Comics"; else "Books/Books".
   const GRAPHIC_NOVEL_BUNDLES = ['hellboy', 'b.p.r.d.', 'witcher', 'elfquest', 'neil gaiman', '2000 ad', 'jinxworld', 'vault comics', 'boom! sci-fi', 'lone wolf', 'dynamic forces', 'vampire hunter d', 'winter horror', 'image comics'];
@@ -117,6 +117,39 @@
     if (comic >= book) return ['Books', 'Comics'];
     if (GRAPHIC_NOVEL_BUNDLES.some(k => String(purchase.title ?? '').toLowerCase().includes(k))) return ['Books', 'Comics'];
     return ['Books', 'Books'];
+  }
+  function purchaseKind(purchase, files) {
+    const formats = new Map();
+    for (const file of files) {
+      if (file.supplemental || file.expectedSize === 0) continue;
+      if (!formats.has(file.itemId)) formats.set(file.itemId, new Set());
+      formats.get(file.itemId).add(file.format);
+    }
+    const kinds = new Set(), name = String(purchase.title ?? '').toLowerCase();
+    const items = purchase.items ?? [...new Map(files.map(f => [f.itemId, {itemId: f.itemId, contentType: f.contentType, admitted: true}])).values()];
+    const comics = /\b(?:comics?|manga|graphic novels?)\b/u.test(name) && /\bbundle\b/u.test(name) ||
+      GRAPHIC_NOVEL_BUNDLES.some(k => name.includes(k)) && items.some(i => i.admitted && (i.contentType === 'comic' || formats.get(i.itemId)?.has('cbz') || formats.get(i.itemId)?.has('cbr')));
+    for (const item of items) {
+      if (!item.admitted) continue;
+      const available = formats.get(item.itemId) ?? new Set();
+      let kind = item.contentType;
+      if (kind === 'book' || kind === 'unknown') {
+        if (available.has('cbz') || available.has('cbr')) kind = 'comic';
+        else if (comics && (kind === 'book' || available.has('pdf')) && !['epub', 'mobi', 'azw3', 'prc'].some(format => available.has(format))) kind = 'comic';
+      }
+      if (Object.hasOwn(TYPE_FOLDERS, kind)) kinds.add(kind);
+    }
+    if (!purchase.items && !kinds.size) for (const [kind, count] of Object.entries(purchase.itemKinds ?? {})) if (count && Object.hasOwn(TYPE_FOLDERS, kind)) kinds.add(kind);
+    return kinds.size > 1 ? 'mixed' : [...kinds][0] ?? 'unknown';
+  }
+  function purchaseCategory(purchase, files, scheme) {
+    const kind = purchaseKind(purchase, files);
+    if (scheme === 'reference' && !Object.keys(purchase.itemKinds ?? {}).some(k => ['game', 'software', 'video'].includes(k))) {
+      if (kind === 'comic') return ['Books', 'Comics'];
+      const reference = bundleCategory(purchase);
+      if (reference) return reference;
+    }
+    return [TYPE_FOLDERS[kind] ?? 'Other'];
   }
   function categoryOf(file, purchase, scheme) {
     if (scheme === 'reference') { const c = bundleCategory(purchase); if (c) return c; }
@@ -180,9 +213,9 @@
   // The folders above the bundle folder for one file.
   // purchase.year, when given, is the year folder recorded with the purchase's folder assignment.
   const yearFolder = purchase => calendarDate(purchase?.purchasedAt)?.y ?? 'Undated';
-  function prefixFolders(file, purchase, policy) {
+  function prefixFolders(file, purchase, policy, category) {
     const year = typeof purchase.year === 'string' && /^(?:\d{4}|Undated)$/u.test(purchase.year) ? purchase.year : yearFolder(purchase);
-    const cat = categoryOf(file, purchase, policy.categories);
+    const cat = category ?? categoryOf(file, purchase, policy.categories);
     switch (policy.layout) {
       case 'bundle': return [];
       case 'year-type-bundle': return [year, ...cat];
@@ -193,14 +226,20 @@
   // over all of the purchase's files (not only the ones being downloaded), so a file's path does not
   // depend on which other files were chosen with it. Distinct files that would share a name move
   // into their title's folder; any remaining clash gets a stable suffix from the file's identity.
-  function purchasePaths({ files, purchase, policy, folder }) {
+  function purchasePaths({ files, purchase, policy, folder, category, legacy = false }) {
     const ordered = [...files].sort((a, b) => a.fileKey < b.fileKey ? -1 : a.fileKey > b.fileKey ? 1 : 0);
     const nameOf = f => {
       if (policy.fileName === 'provider') return fileName(f.fileName);
       const { stem, ext } = splitName(f.fileName);
       return fileName(nameStyle(stem, 'compact', { max: LIMITS.file }) + (ext ? '.' + ext : ''));
     };
-    const dirOf = f => [policy.root, ...prefixFolders(f, purchase, policy), ...(policy.layout === 'type' ? [] : [folder]), ...(policy.layout === 'type-bundle-title' ? [segment(f.itemTitle)] : [])];
+    const prefix = legacy || policy.layout === 'type' || policy.layout === 'bundle' ? null : category ?? purchaseCategory(purchase, files, policy.categories);
+    // Give every file the same purchase directory even if longer filenames need shortening.
+    // Leave room for an optional title folder, the filename extension and a collision suffix.
+    const parent = legacy || policy.layout === 'type' ? null :
+      fit([policy.root, ...prefixFolders(null, purchase, policy, prefix ?? []), folder, 'x'.repeat(64)]).split('/').slice(0, -1);
+    const dirOf = f => [...(parent ?? [policy.root, ...prefixFolders(f, purchase, policy, prefix), ...(policy.layout === 'type' ? [] : [folder])]),
+      ...(policy.layout === 'type-bundle-title' ? [segment(f.itemTitle)] : [])];
     const keyOf = parts => pathKey(parts.join('/'));
     const counts = new Map();
     for (const f of ordered) { const k = keyOf([...dirOf(f), nameOf(f)]); counts.set(k, (counts.get(k) ?? 0) + 1); }
@@ -210,9 +249,9 @@
       if (counts.get(keyOf(parts)) > 1 && policy.layout !== 'type-bundle-title' && policy.layout !== 'type') { parts = [...dirOf(f), segment(f.itemTitle), nameOf(f)]; renamed.push(f.fileKey); }
       try {
         const flat = policy.layout === 'type';
-        const fitted = flat ? null : fit(parts);
+        const fitted = flat ? null : fit(parts, '', parent?.length);
         const collision = flat || used.has(pathKey(fitted));
-        const target = collision ? fit(parts, ' [' + hash(JSON.stringify([purchase.purchaseId, f.fileKey])).slice(0, 14) + ']') : fitted;
+        const target = collision ? fit(parts, ' [' + hash(JSON.stringify([purchase.purchaseId, f.fileKey])).slice(0, 14) + ']', parent?.length) : fitted;
         if (used.has(pathKey(target))) continue;
         used.add(pathKey(target));
         if (collision && !renamed.includes(f.fileKey)) renamed.push(f.fileKey);
@@ -222,7 +261,7 @@
     return { paths, renamed };
   }
   // Preserve the extension and disambiguators even when the complete path needs shortening.
-  function fit(parts, suffix = '') {
+  function fit(parts, suffix = '', keepPrefix = 0) {
     const out = [...parts];
     const shortFile = (name, max, tail) => {
       const { stem, ext } = splitName(name), extension = ext ? '.' + ext : '';
@@ -233,7 +272,7 @@
     const last = out.length - 1;
     if (suffix) out[last] = shortFile(out[last], LIMITS.file, suffix);
     const excess = () => [...out.join('/')].length - LIMITS.path;
-    for (let i = last - 1; i >= 0 && excess() > 0; i--) {
+    for (let i = last - 1; i >= keepPrefix && excess() > 0; i--) {
       const length = [...out[i]].length, keep = Math.max(i ? 26 : 20, length - excess());
       if (keep < length) out[i] = segment(out[i], { max: keep - 11 }) + '_' + hash(out[i]).slice(0, 10);
     }
@@ -244,7 +283,7 @@
   global.LibraryDownloadPaths = Object.freeze({ yearFolder,
     hash, LIMITS, segment, splitName, fileName, joinPath, validRelativePath, pathKey,
     asciiWords, stripPrefix, nameStyle, calendarDate, formatDate, DATE_FORMATS, ZEROS,
-    TYPE_FOLDERS, bundleCategory, categoryOf, LAYOUTS, NAME_STYLES, PRESETS, DEFAULT_ORGANIZATION,
+    TYPE_FOLDERS, bundleCategory, categoryOf, purchaseCategory, LAYOUTS, NAME_STYLES, PRESETS, DEFAULT_ORGANIZATION,
     normalizeOrganization, policyKey, bundleFolder, withSuffix, purchasePaths, fit
   });
 })(globalThis);

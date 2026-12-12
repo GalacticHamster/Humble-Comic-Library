@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {load} from './download-fixture.mjs';
+import {spotlight} from './download-purchase-fixture.mjs';
 
 // The reference backup tool, when present beside this repository (or at HB_REFERENCE_DIR).
 const REFERENCE = process.env.HB_REFERENCE_DIR ?? fileURLToPath(new URL('../../HB-sync', import.meta.url));
@@ -108,12 +109,40 @@ test('policies are validated; folder-affecting settings decide the policy key, f
   const a = P.normalizeOrganization({preset: 'compact-dated'}), b = P.normalizeOrganization({preset: 'compact-dated', fileName: 'compact'}), c = P.normalizeOrganization({preset: 'compact-dated', layout: 'bundle'});
   assert.equal(P.policyKey(a), P.policyKey(b)); assert.notEqual(P.policyKey(a), P.policyKey(c));
 });
-test('reference categories follow the bundle; content-type categories follow the file', () => {
+test('reference categories follow the reference conventions; the flat type layout can follow the file', () => {
   const ref = P.normalizeOrganization({preset: 'reference-compatible'}), cat = (kinds, title = 'Bundle') => P.categoryOf({contentType: 'book'}, {title, itemKinds: kinds}, 'reference').join('/');
   assert.equal(cat({audiobook: 3, book: 3}), 'Audio Books'); assert.equal(cat({comic: 2, book: 2}), 'Books/Comics'); assert.equal(cat({book: 5, comic: 1}), 'Books/Books');
   assert.equal(cat({book: 5}, 'Humble Book Bundle: Hellboy Library'), 'Books/Comics'); assert.equal(ref.categories, 'reference');
   assert.equal(P.categoryOf({contentType: 'game'}, {itemKinds: {game: 2}}, 'reference').join('/'), 'Games', 'no reference category: the file type is used');
   assert.equal(P.categoryOf({contentType: 'audiobook'}, {itemKinds: {book: 9, audiobook: 1}}, 'type').join('/'), 'Audiobooks');
+});
+test('purchase layout uses one Comics folder for all 45 Spotlight titles, including PDF-only titles', () => {
+  const files = spotlight.items.flatMap(([itemId, itemTitle, formats]) => formats.map(([format, fileName, expectedSize]) => ({
+    fileKey: fileName, itemId, itemTitle, fileName, expectedSize, format: format.toLowerCase(), contentType: formats.length === 2 ? 'comic' : 'book'
+  })));
+  const purchase = {purchaseId: 'spotlight', title: spotlight.title, items: spotlight.items.map(([itemId, , formats]) => ({itemId, admitted: true, contentType: formats.length === 2 ? 'comic' : 'book'})), itemKinds: {book: 38, comic: 7}};
+  const paths = (layout, legacy = false) => P.purchasePaths({files, purchase, policy: P.normalizeOrganization({layout}), folder: spotlight.title, legacy}).paths;
+  assert.equal(files.length, 52);
+  assert.ok([...paths('type-bundle').values()].every(p => p.startsWith(`Humble Library/Comics/${spotlight.title}/`)));
+  assert.equal([...paths('type-bundle', true).values()].filter(p => p.includes('/Books/')).length, 38);
+  assert.equal([...paths('type').values()].filter(p => p.includes('/Books/')).length, 38);
+  assert.ok([...paths('bundle').values()].every(p => p.startsWith(`Humble Library/${spotlight.title}/`)));
+});
+test('conventional books, audiobooks and mixed-media purchases have distinct purchase folders', () => {
+  const item = contentType => ({admitted: true, itemId: contentType, contentType});
+  const cat = (title, ...kinds) => [...P.purchaseCategory({title, items: kinds.map(item)}, [], 'type')];
+  assert.deepEqual(cat('Humble Book Bundle: PDF editions', 'book', 'unknown'), ['Books']);
+  assert.deepEqual(cat('Humble Audiobook Bundle: Fiction', 'audiobook'), ['Audiobooks']);
+  assert.deepEqual(cat('Humble Bundle: Multiple media', 'book', 'comic', 'audiobook'), ['Mixed media']);
+});
+test('long individual filenames cannot split a purchase across shortened folders', () => {
+  const policy = P.normalizeOrganization({root: 'r'.repeat(60), layout: 'year-type-bundle'});
+  const purchase = {...ASTRO, title: 'a'.repeat(100)}, folder = P.bundleFolder(purchase, policy);
+  const files = [file(1), file(2, {fileName: 'f'.repeat(145) + '.pdf'})];
+  const paths = [...P.purchasePaths({files, purchase, policy, folder}).paths.values()];
+  assert.equal(paths.length, 2);
+  assert.equal(paths[0].slice(0, paths[0].lastIndexOf('/')), paths[1].slice(0, paths[1].lastIndexOf('/')));
+  assert.ok(paths.every(P.validRelativePath));
 });
 test('distinct purchases with one folder name get stable, distinct identity-derived suffixes', () => {
   const policy = P.normalizeOrganization({preset: 'reference-compatible'}), a = {purchaseId: 'purchase-a', title: 'Humble Book Bundle: Encore', purchasedAt: '2026-01-02'}, b = {...a, purchaseId: 'purchase-b'};

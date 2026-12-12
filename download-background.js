@@ -163,30 +163,35 @@
   // (year layouts) is recorded with a new assignment; an assignment recorded without one keeps the
   // year of the purchase's evidence dates, so an approximate campaign date added later never moves
   // its files.
-  async function pathsFor(db, accountId, organization, purchases, filesByPurchase) {
-    const key = P.policyKey(organization), paths = new Map(), assign = [], taken = new Map(), view = [];
+  async function pathsFor(db, accountId, organization, purchases, filesByPurchase, { includeLegacy = false } = {}) {
+    const key = P.policyKey(organization), paths = new Map(), legacy = new Map(), assign = [], taken = new Map(), view = [];
     await db.tx(['folders'], 'readonly', async t => {
       for (const p of purchases) {
         const existing = await t.get('folders', [accountId, key, p.purchaseId]);
         let folder = existing?.folder ?? null, state = existing ? 'existing' : 'new';
+        const files = filesByPurchase.get(p.purchaseId) ?? [];
+        const classified = !['type', 'bundle'].includes(organization.layout);
+        const category = classified ? existing?.category ?? P.purchaseCategory(p, files, organization.categories) : null;
         const year = existing ? existing.year ?? P.yearFolder({ purchasedAt: p.evidenceDate }) : P.yearFolder(p);
         if (!folder) {
           folder = P.bundleFolder(p, organization);
           const clash = async f => { const k = P.pathKey(f), other = (await t.query('folders', { index: 'folder', prefix: [accountId, key, k] }))[0]; return (other && other.purchaseId !== p.purchaseId) || (taken.has(k) && taken.get(k) !== p.purchaseId); };
           if (await clash(folder)) { folder = P.withSuffix(folder, p.purchaseId, organization.bundleMax); state = 'new-with-suffix'; }
           taken.set(P.pathKey(folder), p.purchaseId);
-          assign.push({ accountId, policyKey: key, purchaseId: p.purchaseId, folder, year });
         }
-        for (const [k, v] of P.purchasePaths({ files: filesByPurchase.get(p.purchaseId) ?? [], purchase: { ...p, year }, policy: organization, folder }).paths) paths.set(k, v);
+        if (!existing || classified && !existing.category) assign.push({ accountId, policyKey: key, purchaseId: p.purchaseId, folder, year, category });
+        const options = { files, purchase: { ...p, year }, policy: organization, folder, category };
+        for (const [k, v] of P.purchasePaths(options).paths) paths.set(k, v);
+        if (includeLegacy && classified) for (const [k, v] of P.purchasePaths({ ...options, legacy: true }).paths) if (v !== paths.get(k)) legacy.set(k, v);
         view.push({ purchaseId: p.purchaseId, folder, state });
       }
     });
-    return { paths, assign, folders: view, policyKey: key };
+    return { paths, legacy, assign, folders: view, policyKey: key };
   }
   // Folder names use the purchase's verified date, the date of an identical repeat purchase, or
   // else the start of its bundle's campaign (see HumbleDownloads.purchaseDates); never a first-seen
   // or sync time. evidenceDate leaves out the campaign date.
-  const purchaseContext = p => ({ purchaseId: p.purchaseId, title: p.title, purchasedAt: p.folderDate ?? p.purchasedAt, evidenceDate: p.dateSource === 'campaign-date' ? p.purchasedAt : p.folderDate ?? p.purchasedAt, itemKinds: p.items.reduce((o, i) => { o[i.contentType] = (o[i.contentType] ?? 0) + 1; return o; }, {}) });
+  const purchaseContext = p => ({ purchaseId: p.purchaseId, title: p.title, items: p.items, purchasedAt: p.folderDate ?? p.purchasedAt, evidenceDate: p.dateSource === 'campaign-date' ? p.purchasedAt : p.folderDate ?? p.purchasedAt, itemKinds: p.items.reduce((o, i) => { o[i.contentType] = (o[i.contentType] ?? 0) + 1; return o; }, {}) });
 
   // ---------------------------------------------------------------- backup evidence
   const BROWSER_LOCATION = 'browser-downloads';
@@ -475,9 +480,10 @@
       else await area.remove(key);
       return {confirmed};
     },
-    async state({ engine, discovery }, { page, queueStates, summaryOnly } = {}) {
+    async state({ engine, discovery }, { page, queueStates, summaryOnly, sessionId } = {}) {
       const size = Number.isInteger(page) ? 40 : 1000;
-      const s = await engine.status({ states: Array.isArray(queueStates) ? queueStates.filter(v => D.STATES.includes(v)) : D.STATES, limit: summaryOnly ? 0 : size, offset: Number.isInteger(page) ? Math.max(0, Math.min(page, 2500)) * size : 0 });
+      const s = await engine.status({ states: Array.isArray(queueStates) ? queueStates.filter(v => D.STATES.includes(v)) : D.STATES, sessionId: keyList([sessionId], 1) ? sessionId : null,
+        limit: summaryOnly ? 0 : size, offset: Number.isInteger(page) ? Math.max(0, Math.min(page, 2500)) * size : 0 });
       const flag = (await area.get({ hclDownloadsExperimental: false })).hclDownloadsExperimental === true, accountId = s.activeAccount;
       return { ...s, permission: Boolean(chrome.downloads), experimental: flag, providerTabs: flag ? await remote.count() : 0, providerProgress: flag ? providerProgress : null, migration: { state: migration.state, counts: migration.counts ?? null },
         discovery: accountId ? await discovery.status(accountId) : null, syncBusy: await syncBusy() };
@@ -706,8 +712,9 @@
         }
       };
       for (const [key, org] of layouts) {
-        addPaths(key, org, await pathsFor(db, inv.accountId, org, contexts, byPurchase));
-        if (historical.length) addPaths(key, org, await pathsFor(db, inv.accountId, org, historical, byPurchase));
+        const add = r => { addPaths(key, org, r); addPaths(key, org, { ...r, paths: r.legacy }); };
+        add(await pathsFor(db, inv.accountId, org, contexts, byPurchase, {includeLegacy: true}));
+        if (historical.length) add(await pathsFor(db, inv.accountId, org, historical, byPurchase, {includeLegacy: true}));
       }
       const keys = files.map(f => f.fileKey), history = await engine.historyFor(inv.accountId, keys);
       const plan = D.plan({ files: files.map(f => D.normalizeFile(f)), policy: saved.formats, paths: new Map(files.map(f => [f.fileKey, paths.get(f.fileKey)?.[0]?.path])) });
