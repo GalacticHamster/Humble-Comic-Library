@@ -17,6 +17,7 @@
     ? { register: async () => {}, count: async () => 1, focus: async () => false, send: async message => (await chrome.runtime.sendMessage({ type: 'HCL_DL_TEST_PROVIDER', message }).catch(() => null)) ?? { ok: false, code: 'provider-unavailable' } }
     : H.createRemote({ tabs: chrome.tabs, windows: chrome.windows, session: chrome.storage.session ?? { get: async v => v, set: async () => {} } });
   let scheduling = false, scheduleAgain = false, clearing = false, requests = 0, providerProgress = null;
+  const hasDownloadPermission = async () => Boolean(chrome.downloads && await chrome.permissions.contains({ permissions: ['downloads'] }));
   const optedIn = async () => (await area.get({ hclDownloadsExperimental: false })).hclDownloadsExperimental === true;
   function schedule() {
     if (!chrome.alarms) return;
@@ -77,7 +78,7 @@
   async function migrate({ db, engine }) {
     try { migration = await M.migrate({ area, db, provider: H.PROVIDER }); }
     catch (error) { migration = { state: 'error', error: D.redact(error?.message ?? error) }; }
-    engine.setDownloads(migration.state === 'done' && await optedIn() ? chrome.downloads ?? null : null);
+    engine.setDownloads(migration.state === 'done' && await optedIn() && await hasDownloadPermission() ? chrome.downloads : null);
     if (migration.state === 'done') engine.pump();
   }
 
@@ -105,8 +106,9 @@
   const updateAccess = () => withService(async s => {
     if (clearing) return;
     const enabled = await optedIn();
-    s.engine.setDownloads(migration.state === 'done' && enabled ? chrome.downloads ?? null : null);
-    if (enabled && migration.state === 'done' && chrome.downloads) await s.engine.pump();
+    const allowed = enabled && migration.state === 'done' && await hasDownloadPermission();
+    s.engine.setDownloads(allowed ? chrome.downloads : null);
+    if (allowed) await s.engine.pump();
     if (enabled) await s.discovery.unpause(['manager-disabled']);
     schedule();
   });
@@ -453,7 +455,7 @@
       const active = new Set(['signing', 'starting', 'downloading', 'paused']);
       const tracked = await db.tx(['queue'], 'readonly', async t =>
         (await t.query('queue')).some(row => active.has(row.state)));
-      const native = chrome.downloads ? await chrome.downloads.search({ state: 'in_progress' }) : [];
+      const native = await hasDownloadPermission() ? await chrome.downloads.search({ state: 'in_progress' }) : [];
       if (tracked || native.some(row => row.byExtensionId === chrome.runtime.id)) throw Error('Finish or cancel active downloads before clearing Download Manager data.');
       engine.setDownloads(null);
       const all = await area.get(null);
@@ -485,7 +487,7 @@
       const s = await engine.status({ states: Array.isArray(queueStates) ? queueStates.filter(v => D.STATES.includes(v)) : D.STATES, sessionId: keyList([sessionId], 1) ? sessionId : null,
         limit: summaryOnly ? 0 : size, offset: Number.isInteger(page) ? Math.max(0, Math.min(page, 2500)) * size : 0 });
       const flag = (await area.get({ hclDownloadsExperimental: false })).hclDownloadsExperimental === true, accountId = s.activeAccount;
-      return { ...s, permission: Boolean(chrome.downloads), experimental: flag, providerTabs: flag ? await remote.count() : 0, providerProgress: flag ? providerProgress : null, migration: { state: migration.state, counts: migration.counts ?? null },
+      return { ...s, permission: await hasDownloadPermission(), experimental: flag, providerTabs: flag ? await remote.count() : 0, providerProgress: flag ? providerProgress : null, migration: { state: migration.state, counts: migration.counts ?? null },
         discovery: accountId ? await discovery.status(accountId) : null, syncBusy: await syncBusy() };
     },
     async inventory({ db }) {
@@ -579,7 +581,7 @@
       const { fileKeys, label, stamp: confirmed, confirmedLarge, startNewPlan } = message;
       if (!keyList(fileKeys, 50000) || !fileKeys.length) throw Error('Choose files to download.');
       const { hclDownloadsExperimental } = await area.get({ hclDownloadsExperimental: false });
-      if (!hclDownloadsExperimental || !chrome.downloads || migration.state !== 'done') throw Error('Enable downloads before starting the plan.');
+      if (!hclDownloadsExperimental || !await hasDownloadPermission() || migration.state !== 'done') throw Error('Enable downloads before starting the plan.');
       const { plan, assign, rows, stamp, accountId } = await planFor(db, engine, message), wanted = new Set(fileKeys);
       if (stamp !== confirmed) throw Error('File information or selection preferences changed. Review a new plan before downloading.');
       const chosen = rows.filter(e => wanted.has(e.file.fileKey) && e.selectable);
@@ -833,7 +835,7 @@
     // Whether a selected folder appears to contain files this browser downloaded at the same
     // relative places (so repairs would land there). Counts only; no browser path leaves the worker.
     async 'destination-hint'(_, { samples }) {
-      if (!chrome.downloads || !Array.isArray(samples)) return { relation: 'unknown', compared: 0 };
+      if (!Array.isArray(samples) || !await hasDownloadPermission()) return { relation: 'unknown', compared: 0 };
       const done = (await chrome.downloads.search({ state: 'complete', limit: 2000, orderBy: ['-startTime'] }).catch(() => [])).filter(d => d.byExtensionId === chrome.runtime.id);
       const tails = new Set(done.map(d => String(d.filename ?? '').replace(/\\/gu, '/').toLowerCase()));
       let compared = 0, inside = 0;
@@ -950,7 +952,7 @@
       return {
         report: {
           kind: 'humble-download-compatibility-report', version: 2, createdAt: new Date().toISOString(), browser: navigator.userAgent.match(/(Firefox|Chrome)\/[\d.]+/u)?.[0] ?? 'unknown',
-          build: chrome.runtime.getManifest().version_name ?? chrome.runtime.getManifest().version, permission: Boolean(chrome.downloads), providerTabs: await remote.count(), accountBound: Boolean(inv.scope), savedPurchases: inv.purchases.length,
+          build: chrome.runtime.getManifest().version_name ?? chrome.runtime.getManifest().version, permission: await hasDownloadPermission(), providerTabs: await remote.count(), accountBound: Boolean(inv.scope), savedPurchases: inv.purchases.length,
           migration: { state: migration.state, counts: migration.counts ?? null }, discovery: accountId ? await discovery.status(accountId) : null,
           provider, details: records,
           queue: { paused: status.paused, blocked: status.blocked?.reason ?? null, safetyStop: status.safetyStop?.reason ?? null, heldSessions: status.heldSessions, counts: status.counts,

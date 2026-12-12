@@ -1,6 +1,6 @@
 # Humble Library
 
-Humble Library 1.1.0 is an unofficial Chrome and Firefox extension that helps you check Humble Bundle offers against your saved purchases. Sync your purchases from your Humble Library, browse them by title or by bundle and order, and see purchase and ownership evidence, possible matches, and bundle value while browsing.
+Humble Library is an unofficial Chrome and Firefox extension that helps you check Humble Bundle offers against your saved purchases. Sync your purchases from your Humble Library, browse them by title or by bundle and order, and see purchase and ownership evidence, possible matches, and bundle value while browsing.
 
 Your library and purchase history stay in browser-local extension storage. The Library sync reads your signed-in Humble account; optional Galactic Library integration checks other libraries and shares supported saved purchases locally by default when both extensions are installed; you can turn sharing off in Extension options. Humble Library is not affiliated with or endorsed by Humble Bundle.
 
@@ -16,8 +16,10 @@ Prices and tier summaries require concrete metadata belonging to the current off
 
 ## Installation and availability
 
-- **Chrome:** Humble Library has an existing Chrome Web Store listing. The owner confirms **1.0.1 is published**; **1.0.2 is a local release candidate** and has not been submitted by this preparation. A verified listing URL is not yet included in this README.
-- **Firefox desktop 140+:** The 1.0.2 Firefox candidate is supported; its store submission and signing remain pending. Normal Firefox distribution requires signing.
+- **Chrome:** Install the published Humble Library from its Chrome Web Store listing.
+- **Firefox desktop 140+:** Install the signed published Humble Library through Firefox Add-ons.
+
+Version 1.2.0 is prepared locally for both stores. The Download Manager beta is new in that version.
 
 For source installation or temporary Firefox testing, see [Development and testing](#development-and-testing). Those instructions are separate from store installation.
 
@@ -37,12 +39,14 @@ For source installation or temporary Firefox testing, see [Development and testi
 - The bundle summary recommends the lowest priced tier that contains every confirmed-new item. Possible and partially owned matches are deliberately excluded from that recommendation.
 - On a bundle page, use **Show new items only** to hide confirmed-owned cards. Partially owned and possible matches stay visible for review, and the setting stays local to this browser.
 - See a small non-blocking `Checking your library…` indicator while Humble finishes rendering a bundle. Enable **Show bundle and catalogue diagnostics** in Extension Options when troubleshooting: the summary panel then reports local-library read time, detected item count, comparison time, and refresh count, while catalogue pages show sorting details.
+- Open the **Download Manager** from the toolbar or Library to plan downloads of eligible DRM-free purchases, manage download groups, and check files in an existing backup. The beta is off by default. Enable it explicitly, then grant the optional `downloads` permission when you first start a reviewed plan. [Download Manager guide](docs/download-management.md)
+- A returning Encore offer can show a bundle-level **Possible** badge with the name of the earlier purchase. Hover or focus the badge to see available purchase details. The original and returning offers can have different contents and tiers.
 - On Humble catalogue pages, sort each category by soonest-ending offer and optionally hide previously purchased bundles, limit the view to bundles ending within seven days, or combine those filters. Filter choices stay local to this browser.
 - Click an ownership badge, or **Explain** beside a summary title, to inspect the offered and owned titles, validated identifiers, author/edition/language differences, providers, source/review dates, and covered/missing units. Hover still gives a text explanation. **Review in Galactic Library** opens the configured GL options page. Firefox sends the allow-listed `OPEN_REVIEW` request to GL, which opens its own options without exposing a private URL. Older GL builds fall back to toolbar instructions. The inspector does not create review decisions automatically.
 - Download a plain-text tier title list from the summary panel when you want a quick, portable record of the current offer. It reads Humble's embedded tier data; if that data has not been hydrated into the page DOM, it retrieves the current Humble page only. It does not change your selected tier or click any page controls.
 - Export, restore, or clear browser-local library items, purchase summaries, provenance, key reminders, import/scan history, and custom collection mappings.
 
-Network requests go only to Humble; the optional Galactic Library link communicates between locally installed extensions. The extension has no remote network destination beyond Humble and never reads, stores, or asks you to paste a session cookie. It does store titles, bundle names, purchase dates, purchase identifiers, prices when supplied by Humble, and provenance in browser-local extension storage until you clear or export them. See [the privacy policy](PRIVACY.md) for the complete disclosure. Before a store release, publish that policy at a public HTTPS URL and enter the URL in the store's Privacy field.
+Provider requests go to Humble and, when you start a download, its file delivery service. Galactic Library integration communicates between locally installed extensions. Humble Library stores titles, bundle names, purchase dates, purchase identifiers, available prices, and provenance in browser-local extension storage. See [the privacy policy](PRIVACY.md).
 
 When the compatible Galactic Library extension is also installed (or you configure an Advanced override), requests contain current bundle titles/media types, available authors and catalog identifiers, edition/run/language evidence, and explicit requested contents. Purchase keys and download URLs are never sent, and matching does not transfer a whole library. Humble records in GL are excluded; HB combines its current local evidence with GL's reviewed contents from other providers. Neither extension sends this data to a remote server.
 
@@ -50,7 +54,7 @@ Matching preserves Unicode, articles, and meaningful edition wording. Locally re
 
 Contents coverage is deduplicated across local collections and GL providers. Missing run/language scope remains uncertain, and excerpts or temporary access never prove full-unit coverage. Full contents alone prove an offered collection owned only when a reviewed mapping explicitly declares `contentsComplete: true`; a title-derived range only supplies comparison targets. Older GL responses still support exact/Possible identity matching, but supply no central contents coverage. Requests are batched within GL's item/contents limits; incomplete responses report an error and are not cached as empty results.
 
-The extension's features run on Humble bundle catalogue, Books, Games, Software, Library and Purchases pages. Its named browser permissions are `storage` for local data, `unlimitedStorage` for large libraries and purchase histories, and `alarms` for purchase-sync retries. It does not request access to every website. `unlimitedStorage` removes the normal extension-local quota, but does not guarantee disk space or prevent all storage failures. Failed saves keep the previous library and manual corrections.
+The extension's features run on Humble bundle catalogue, Books, Games, Software, Library and Purchases pages. Its required browser permissions are `storage` for local data, `unlimitedStorage` for large libraries and purchase histories, and `alarms` for purchase-sync retries. The Download Manager uses the separate optional `downloads` permission. It does not request access to every website. `unlimitedStorage` removes the normal extension-local quota, but does not guarantee disk space or prevent all storage failures. Failed saves keep the previous library and manual corrections.
 
 ## Sync your Humble Library
 
@@ -219,7 +223,7 @@ Run one of the following from PowerShell at the repository root:
 .\scripts\package-release.ps1 -Target Firefox
 ```
 
-The Chrome target creates `dist/Humble-Comic-Library-<version>.zip`; the Firefox target creates `dist/Humble-Comic-Library-<version>-firefox.zip`. Both use a fixed file order and timestamps, so identical source produces an identical ZIP and SHA-256 hash. The Firefox archive adds only its Gecko ID and AMO data-collection declaration to the generated `manifest.json`; shared runtime files are identical. Archives contain only extension runtime files and icons; they exclude Git history, backups, exports, reports, notes, and documentation. Upload the Chrome ZIP—not the project folder—to the Chrome Web Store. Complete signed-release and live-account smoke testing before submitting the Firefox ZIP to AMO for signing.
+The Chrome target creates `dist/Humble-Comic-Library-<version>.zip`. The Firefox target creates `dist/Humble-Comic-Library-<version>-firefox.zip`. Fixed timestamps, file order and line endings make the builds reproducible. Firefox's generated manifest defines its event-page scripts, Gecko ID and data collection declaration. Both packages contain the same runtime files, icons, license and notices. Use the verified ZIP for each store. Firefox submission packages are unsigned and receive Mozilla signing through AMO.
 
 Store screenshots are checked into [store-assets/](store-assets/) for review and versioning, but are intentionally excluded from the extension ZIP. Upload those images separately in the Chrome Web Store dashboard.
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0
+
+- **Download Manager beta.** Open it from the toolbar or Library and choose **Enable Download Manager**. Review downloads for a file, title, purchase, or selection. Choose format preferences and folder layouts, track queued work, and check an existing backup. The browser asks for download permission when you start transfers. Existing ownership and purchase data do not require the beta or this permission.
+- Purchase-based layouts keep the files of a bundle together, including PDF and CBZ editions of comics. Activity separates completed downloads, saved files awaiting review, and transfers that failed or are blocked. Backup checks can remember an inspected copy you explicitly keep despite a mismatch.
+- Returning Encore offers can show a bundle-level **Possible** badge on Books, Games, and Software pages. Hover or focus the badge to see the original purchase and a reminder that the current offer can have different contents and tiers.
+
+The Download Manager starts disabled on fresh installations and upgrades from 1.1.3. Existing explicit beta choices are retained.
+
 ## 1.1.3
 
 - A purchase change saved while Galactic Library is sending purchases to Humble Library is now always sent to Galactic Library in the same sync, including with Galactic Library 1.0.4. Previously both extensions could show Synced until the next change.

@@ -83,7 +83,8 @@ Licensing review:
 - Bundle names may contain trademarks of Humble Bundle, Inc. and publishers; they are used only to
   identify the bundles (see `NOTICE`).
 - The Internet Archive's terms of use (<https://archive.org/about/terms.php>) govern access to its
-  collections. Common Crawl's terms of use (<https://commoncrawl.org/terms-of-use>, last updated
+  collections. Its [rights guidance](https://help.archive.org/help/rights/) explains that archive
+  access carries no assurance about underlying content rights. Common Crawl's terms of use (<https://commoncrawl.org/terms-of-use>, last updated
   2024-03-07) grant a limited licence to use its service, state that crawled content remains
   subject to its owners' terms and rights, and ask users to respect those rights; they do not
   address redistribution of facts derived from it. The builder accesses only public capture lists

@@ -5,6 +5,11 @@ sync panel. The **Titles** and **Bundles & Orders** views can also open the mana
 verified native title or purchase selected. Historical orders provide context. Only the
 active account's verified Humble Library entitlements can authorize downloads.
 
+Choose **Enable Download Manager** to opt in. The beta is off on fresh installations and on
+upgrade from 1.1.3. Upgrades retain an existing choice. Turning it off stops new scheduling,
+removes the optional download permission and keeps the manager's records. The browser may
+continue transfers it already started. Regranting permission leaves held work for review.
+
 1. In **Select content**, search or filter by content type and file availability. Select the
    current page, all filtered titles, the entire eligible library, or individual purchases,
    titles and files. Expanding a title shows files Humble has already listed. Preparing a plan
@@ -432,7 +437,7 @@ at once each apply their own concurrency limit.
 | Web Crypto MD5 / SHA-1 | No / one-shot only | No / one-shot only |
 | Saved extension when the server names another one (`Content-Disposition`, final URL) | The server's extension replaces the requested one, even with an `onDeterminingFilename` suggestion; content type alone does not rename | The requested name is kept |
 | Duplicate name from `uniquify` | `name (1).ext` | `name(1).ext` |
-| Live provider validation | Ebook, comic and audiobook samples | Not done |
+| Live provider validation | Ebook, comic and audiobook samples, including an EPUB saved with a ZIP filename | Comic PDF transfers, duplicate-copy handling, and read-only EPUB, audio and DRM-free software metadata samples |
 
 
 ## 5. Backup maintenance
@@ -597,13 +602,14 @@ Each preferred file is in one category:
 
 | Category | Meaning | Selected by |
 |---|---|---|
-| `satisfied` | In the checked location, or recorded here when no location is used. A copy whose size differs from Humble's listing but equals the size Humble served when this browser downloaded it is the served version | — |
+| `satisfied` | Found by a folder check, or recorded here when no location is used. Size evidence and checksum verification are reported separately | — |
+| `accepted-copy` | A copy you chose to keep despite a mismatch. The decision belongs to this file, provider version, path, location and inspected local checksum | Individually, for an additional copy |
 | `satisfied-imported` | Recorded in imported history, when the person trusts it | — |
 | `missing` | Downloaded before (here or elsewhere) and absent from the checked folder within its confirmed coverage | Repair |
 | `differs` | Present in the checked folder, but its size or checksum differs from Humble's listing (an older copy, or a listing that is out of date) | Replace |
 | `changed` | Humble's contents differ from the recorded version | Updates |
 | `needs-verification` | Recorded as downloaded (here, or in imported history that is not trusted), but not confirmed in the location | — |
-| `uncertain` | Ambiguous or unconfirmed match in the checked folder | — |
+| `uncertain` | Ambiguous or unconfirmed match, including a previously kept copy whose checksum the current check did not read | — |
 | `new-purchase` | Purchased after the last backup activity (verified purchase date) | New |
 | `newly-listed` | First listed after the last backup activity | New |
 | `not-recorded` | No completion recorded; no date makes it new | New |
@@ -751,17 +757,9 @@ Residual risks:
   links, no signed links).
 - On Windows, Chrome can save a file with the server's extension even when the plan requests
   another one. The extension cannot rename the saved file through the browser download API.
-  The live smoke test verified two Firefox copies of the same comic PDF, including the
-  original file's integrity, the browser's unique name for the second copy, and exclusion
-  from ordinary plans after add-on reload. The first Chrome EPUB attempt exposed a
-  validation-guard filename comparison error. The corrected guard keeps the
-  browser's exact filename. The subsequent authorized Chrome run saved a
-  558,249-byte EPUB under a ZIP filename. The provider MD5, EPUB container and
-  package document, and archive CRCs all matched. The app recorded one completion
-  with the intended and actual names. Ordinary plans excluded the file before
-  and after a worker restart, with one total native start and no automatic retries.
-  A separate read-only Firefox sample matched Chrome's recorded file identities, sizes,
-  formats, and available provider checksums for EPUB, audio, and DRM-free software.
+  History displays the intended and browser-assigned names. Completed files are excluded
+  from ordinary plans by their provider file identity even when the filename changes.
+  Choosing an additional copy uses the browser's unique-name behavior.
 - Firefox can report a request after it starts. Budget enforcement overshot by one request
   in an earlier classification run. Live validation requires limits before the HTTP signing
   and native download calls in addition to the browser observer. Keep the observer active

@@ -18,7 +18,7 @@ const obs = (nativeId, title, parentId, parentTitle, formats) => ({scope: SCOPE,
 // sources: file -> replacement text (negative controls run an altered copy of one module).
 // state: extra saved library state (historical orders, titles) merged into the default.
 // campaigns: rows of a synthetic campaign index in place of the packaged one (default: none).
-export async function background({sources = {}, state = {}, campaigns = []} = {}) {
+export async function background({sources = {}, state = {}, campaigns = [], downloadPermission = true} = {}) {
   sources = {'campaign-index.js': `globalThis.HumbleCampaignIndex = Object.freeze({format: 1, builtAt: '2026-12-01', observed: {all: [], live: []}, campaigns: ${JSON.stringify(campaigns)}});`, ...sources};
   let stored = {humbleAccountId: ACCOUNT, humbleProfileLabel: '', hclDownloadsExperimental: true,
     libraryEntitlements: {version: 1, scopes: [{...SCOPE, localAccountId: ACCOUNT, profileLabel: '', lastScan: null, sync: null,
@@ -33,7 +33,7 @@ export async function background({sources = {}, state = {}, campaigns = []} = {}
       get: async () => alarm, create: (name, options) => { alarm = {name, scheduledTime: options.when, ...options}; },
       clear: async () => { alarm = null; }, onAlarm: {addListener: fn => alarmListeners.push(fn)}
     },
-    permissions: {onAdded: event(), onRemoved: event()}, tabs: {sendMessage: async () => { throw Error('no tab'); }}, downloads: {...downloads, onChanged: event(), show: () => {}}};
+    permissions: {contains: async ({permissions}) => permissions.length === 1 && permissions[0] === 'downloads' && downloadPermission, onAdded: event(), onRemoved: event()}, tabs: {sendMessage: async () => { throw Error('no tab'); }}, downloads: {...downloads, onChanged: event(), show: () => {}}};
   const context = vm.createContext({console, URL, TextEncoder, TextDecoder, FormData, AbortSignal, Date, crypto: webcrypto, setTimeout, clearTimeout, structuredClone, chrome, navigator: {userAgent: 'Node'}});
   context.globalThis = context;
   for (const f of FILES) {
@@ -695,4 +695,12 @@ test('startup progress: only the Humble tab can report a stage, and the manager 
   const p = (await b.request('state')).providerProgress;
   assert.deepEqual({stage: p.stage, done: p.done, total: p.total}, {stage: 'finding', done: 3, total: 6});
   assert(!JSON.stringify(p).includes('SECRET'), 'only the stage and counts are kept');
+});
+
+test('a cached downloads namespace does not grant or restore permission after revocation', async () => {
+  const b = await background({downloadPermission: false});
+  assert.ok(b.context.chrome.downloads);
+  assert.equal((await b.request('state')).permission, false);
+  await assert.rejects(b.request('enqueue', {fileKeys: [b.files[0].fileKey]}), /Enable downloads/);
+  assert.equal((await b.request('state')).counts.queued, 0);
 });

@@ -16,7 +16,7 @@ async function installedDownloadChecks(phase, config) {
   };
   if (config.spotlight) PURCHASES['purchase-2000ad'] = config.spotlight;
   const signs = {}, metadataReads = [];
-  let mode = 'ok', signDelay = 0;
+  let mode = 'ok', signGate = null;
   if (globalThis.hclTestDownloadListener) chrome.runtime.onMessage.removeListener(globalThis.hclTestDownloadListener);
   globalThis.hclTestDownloadListener = (m, sender, respond) => {
     if (m?.type !== 'HCL_DL_TEST_PROVIDER' || sender.id !== chrome.runtime.id) return false;
@@ -32,7 +32,7 @@ async function installedDownloadChecks(phase, config) {
       // The first link for expiring.epub has already expired (HTTP 403).
       const reply = { ok: true, url: `${base}/files/${q.ref.link === 'expiring.epub' && n === 1 ? 'expired' : encodeURIComponent(q.ref.link)}?token=SYNTHETIC_SECRET` };
       // A delayed provider (first-time action discovery, paced requests): the answer arrives later.
-      if (signDelay) { setTimeout(() => respond(reply), signDelay); return true; }
+      if (signGate) { signGate.then(() => respond(reply)); return true; }
       respond(reply);
     } else respond({ ok: false, code: 'invalid' });
     return false;
@@ -470,17 +470,23 @@ async function installedDownloadChecks(phase, config) {
       checks.push('manager rejects a mismatched review, queues the exact plan, and displays held-group recovery');
     }
     if (phase === 'manager-completed') {
-      for (const session of await request('sessions')) if (session.open) await request('session-command', { action: 'release', sessionId: session.id, expectedAccount: ACCOUNT });
-      // A slow first link: the Activity view must acknowledge and show elapsed waiting, not stay silent.
-      signDelay = 5000;
-      nav('activity');
-      await request('command', { action: 'resume-all', expectedAccount: ACCOUNT });
-      await until('visible waiting status with elapsed time', () => !el('dl-startup').hidden && /^Getting download links from Humble\. \d:\d\d so far\./.test(label('dl-startup')), 8000)
-        .catch(async e => { throw Error(e.message + ' ' + JSON.stringify({ startup: label('dl-startup'), counts: (await request('state')).counts })); });
-      await until('the row shows its own waiting time', () => /Getting download link: \d:\d\d so far/.test(label('dl-queue')), 4000);
-      const first = label('dl-startup'); await sleep(1500);
-      check(label('dl-startup') !== first || /0:0[0-9]/.test(first), 'elapsed time advances while waiting');
-      signDelay = 0;
+      // Releasing a group can start signing immediately. Install the fixture gate before
+      // releasing any work and keep the provider pending until the UI has shown progress.
+      let finishSigning;
+      signGate = new Promise(resolve => { finishSigning = resolve; });
+      try {
+        for (const session of await request('sessions')) if (session.open) await request('session-command', { action: 'release', sessionId: session.id, expectedAccount: ACCOUNT });
+        nav('activity');
+        await request('command', { action: 'resume-all', expectedAccount: ACCOUNT });
+        await until('visible waiting status with elapsed time', () => !el('dl-startup').hidden && /^Getting download links from Humble\. \d:\d\d so far\./.test(label('dl-startup')), 8000)
+          .catch(async e => { throw Error(e.message + ' ' + JSON.stringify({ startup: label('dl-startup'), counts: (await request('state')).counts })); });
+        await until('the row shows its own waiting time', () => /Getting download link: \d:\d\d so far/.test(label('dl-queue')), 4000);
+        const first = label('dl-startup');
+        await until('the waiting time advances', () => /^Getting download links from Humble\. \d:\d\d so far\./.test(label('dl-startup')) && label('dl-startup') !== first, 4000);
+      } finally {
+        signGate = null;
+        finishSigning();
+      }
       await until('two native completions', async () => (await request('state')).counts.completed === 2, 30000);
       await planAndQueue('purchase-1', ['comic vol 1.cbz'], { redownload: true });
       await until('native conflict completion', async () => (await request('state')).counts.completed === 3, 20000);

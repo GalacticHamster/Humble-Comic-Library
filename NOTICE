@@ -93,11 +93,11 @@ or later (GPL-3.0-or-later).
 ========================================================================
 
 campaign-index.js lists Humble Bundle campaign names, Humble's bundle
-identifiers and campaign start and end dates, compiled from Common Crawl
-(commoncrawl.org) and Internet Archive (web.archive.org) captures of Humble
-Bundle's public pages. It
-contains factual metadata only; no archived page text, descriptions or
-images are included. Bundle names may contain trademarks of Humble Bundle,
+identifiers and campaign start and end dates, independently compiled from
+Common Crawl (https://commoncrawl.org/) and Internet Archive Wayback Machine
+(https://web.archive.org/) captures of Humble Bundle's public pages. The index
+contains factual metadata. Archived pages, descriptions and images are excluded.
+The archive services' terms apply to accessing their collections. Bundle names may contain trademarks of Humble Bundle,
 Inc. and of publishers, used solely to identify the bundles. Humble Library
 uses these dates only as approximate download folder dates. See
 docs/campaign-index.md.
