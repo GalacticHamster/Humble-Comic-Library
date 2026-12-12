@@ -458,7 +458,7 @@ test('restart holds a size mismatch for review and reconciles a failed transfer'
   const restarted = s.make(); await restarted.pump(); await settle();
   const st = await states(restarted);
   assert.equal(st['item-1'], 'review');
-  const key = file(1).fileKey;
+  const selected = L.normalizeFile(file(1)), key = selected.fileKey;
   assert.equal((await restarted.historyFor(ACCOUNT, [key])).has(key), false);
   const held = (await items(restarted)).find(i => i.fileKey === key);
   assert.equal(held.review.reason, 'size-mismatch');
@@ -474,6 +474,12 @@ test('restart holds a size mismatch for review and reconciles a failed transfer'
   assert.equal(confirmed.sizeCheck, 'differs-from-expected');
   assert.equal(confirmed.bytes, 90);
   assert.equal(confirmed.checksumVerified, false);
+  const reopened = s.make();
+  await reopened.pump();
+  const plan = L.plan({files: [selected], paths: new Map([[key, entry(selected).target]]), history: await reopened.historyFor(ACCOUNT, [key])});
+  assert.equal(plan.entries[0].status, 'completed-before');
+  assert.equal(plan.summary.files, 0, 'ordinary planning does not offer a new transfer after explicit acceptance');
+  assert.equal(downloadsStarted(s.api), starts);
   assert.equal(st['item-2'], 'failed');
 });
 

@@ -46,6 +46,11 @@ Use the browser's Downloads UI to review an
 uncertain transfer before confirming it or authorizing another copy. The manager can be
 closed while the background and browser continue already authorized work.
 
+For a saved-size discrepancy, inspect the file before choosing **Confirm this is the
+intended file** in **Activity**. **History** then shows **Confirmed by you** and retains
+the size discrepancy. An ordinary plan skips that completed file. Confirmation does not
+verify the file against Humble's checksum or change a folder check in **Backup**.
+
 **History** shows previously completed download records for the active account. Search by
 purchase, title or filename, or filter by media, format, completion date, confirmation
 source and filename differences. The browser may change a suggested filename, including
