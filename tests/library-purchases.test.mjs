@@ -90,6 +90,21 @@ test('a Library-only install counts each Library purchase of a title', async () 
   assert.deepEqual(results['Synthetic Other'], {state: 'owned', status: 'Owned', count: 1, exact: true});
 });
 
+test('Encore uses an active account’s native bundle, without treating a store purchase or another account as a bundle', () => {
+  const title = 'Independent Strategies', offer = `Holiday Encore 2026: ${title}`;
+  const observations = purchase(80, title, ['Synthetic strategy game'], 'steam');
+  const check = input => {
+    const {context, model} = page();
+    Object.assign(context, {offer, index: model(input).encore});
+    return vm.runInContext('encorePurchase(offer, "games", index)', context);
+  };
+  const base = {libraryItems: [], purchaseSummaries: []};
+  assert.match(check(state(base, observations)), /Independent Strategies/);
+  assert.doesNotMatch(check(state(base, observations)), /\nPurchased /u);
+  assert.equal(check(state(base, observations, '22222222-2222-4222-8222-222222222222')), null);
+  assert.equal(check(state(base, observations.map(obs => ({...obs, eligibility: {...obs.eligibility, parentType: 'store'}})))), null);
+});
+
 test('Humble key purchases count as Humble purchases; other stores never add to the count', async () => {
   const games = order('order-g1', 'Synthetic Cyber Bundle', ['Synthetic Runner', 'Synthetic Blade', 'Synthetic Neon'], 'game');
   const relief = order('order-g2', 'Synthetic Relief Bundle', ['Synthetic Runner', 'Synthetic Aid', 'Synthetic Help'], 'game');

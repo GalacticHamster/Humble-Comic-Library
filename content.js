@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Galactic Hamster
 const catalogueExpiryByOffer = new Map();
+const catalogueEncore = new Map();
+let encoreTooltipSequence = 0;
 const REDACTED_REDEMPTION_KEY_VALUE = '__HCL_REDACTED_REDEMPTION_KEY_VALUE__';
 const GALACTIC_LIBRARY_API_VERSION = 1;
 // Bump only when saved purchases need new extraction, not for every release.
@@ -13,9 +15,9 @@ const GALACTIC_LIBRARY_REQUEST_TIMEOUT_MS = 30000;
 const GALACTIC_LIBRARY_MEDIA_TYPES = new Set(['book', 'game', 'audiobook', 'software']);
 const PURCHASE_FOCUS_MAX_AGE_MS = 15 * 60 * 1000;
 // What the catalogue's purchase markers read: imported orders and the active account's Library purchases.
-const CATALOGUE_LIBRARY_DEFAULTS = { purchaseSummaries: [], libraryItems: [], libraryEntitlements: { version: 1, scopes: [] }, humbleAccountId: null, mediaTypeOverrides: {} };
+const CATALOGUE_LIBRARY_DEFAULTS = { purchaseSummaries: [], historicalPurchaseSummaries: [], libraryItems: [], libraryEntitlements: { version: 1, scopes: [] }, humbleAccountId: null, mediaTypeOverrides: {} };
 // Storage that changes bundle-page ownership results.
-const LIBRARY_REBUILD_KEYS = ['libraryEntitlements', 'humbleAccountId', 'libraryItems', 'historicalLibraryItems', 'humbleProfileLabel', 'purchaseSummaries', 'customCollectionMappings', 'galacticLibraryExtensionId', 'mediaTypeOverrides'];
+const LIBRARY_REBUILD_KEYS = ['libraryEntitlements', 'humbleAccountId', 'libraryItems', 'historicalLibraryItems', 'humbleProfileLabel', 'purchaseSummaries', 'historicalPurchaseSummaries', 'customCollectionMappings', 'galacticLibraryExtensionId', 'mediaTypeOverrides'];
 let purchaseFocusTimer;
 let bundleSummaryPreferences = {minimized:false,position:'bottom-right'};
 let galacticDiagnosticSequence=0;
@@ -68,21 +70,32 @@ function finishGalacticRendering(diagnostic){
   if (isBundleCataloguePage()) {
     const storage = await chrome.storage.local.get({ ...CATALOGUE_LIBRARY_DEFAULTS, showDiagnostics: false, catalogueFilters: {} });
     const { showDiagnostics = false } = storage;
-    const purchaseSummaries = libraryPurchaseModel(storage).purchases;
+    let { purchases, encore } = libraryPurchaseModel(storage), revision = 0;
     let filters = normaliseCatalogueFilters(storage.catalogueFilters);
     let refreshTimer;
     const refresh = () => {
       clearTimeout(refreshTimer);
-      refreshTimer = setTimeout(() => renderCataloguePurchaseMarkers(purchaseSummaries, showDiagnostics, filters, (nextFilters) => {
+      refreshTimer = setTimeout(() => renderCataloguePurchaseMarkers(purchases, showDiagnostics, filters, (nextFilters) => {
         filters = normaliseCatalogueFilters(nextFilters);
         HumbleComicLibrary.storageSet({ catalogueFilters: filters }).catch(() => {});
         refresh();
-      }), 150);
+      }, encore), 150);
     };
+    chrome.storage.onChanged?.addListener(async (changes, area) => {
+      if (area !== 'local' || !Object.keys(CATALOGUE_LIBRARY_DEFAULTS).some(key => Object.hasOwn(changes, key))) return;
+      const job = ++revision;
+      clearTimeout(refreshTimer);
+      clearCatalogueEncore();
+      const saved = await chrome.storage.local.get(CATALOGUE_LIBRARY_DEFAULTS).catch(() => null);
+      if (!saved) return;
+      if (job !== revision) return;
+      ({ purchases, encore } = libraryPurchaseModel(saved));
+      refresh();
+    });
     refresh();
     new MutationObserver((records) => {
-      if (records.some(record => recordHasExternalAddition(record) || recordHasCatalogueTimingChange(record))) refresh();
-    }).observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-label', 'data-countdown'] });
+      if (records.some(record => recordHasExternalAddition(record) || recordHasCatalogueTimingChange(record) || recordHasCatalogueTitleChange(record))) refresh();
+    }).observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['alt', 'href', 'aria-label', 'data-countdown'] });
     return;
   }
 
@@ -93,7 +106,7 @@ function finishGalacticRendering(diagnostic){
 
   const comparison = { startedAt: performance.now(), refreshes: 0, storageMs: null, lastMatchMs: null, itemCount: 0, libraryCount: 0, completedItems: 0, emptyChecks: 0, job: 0, showDiagnostics: false, showNewItemsOnly: false, galactic: null };
   showComparisonProgress('Loading your local library…');
-  const storageDefaults = { libraryEntitlements: {version:1,scopes:[]}, humbleAccountId:null, humbleProfileLabel:'', mediaTypeOverrides: {}, libraryItems: [], historicalLibraryItems: [], purchaseSummaries: [], customCollectionMappings: [], showDiagnostics: false, showNewItemsOnly: false, galacticLibraryExtensionId: '', wishlistItems: [], bundleSummaryPreferences: {} };
+  const storageDefaults = { ...CATALOGUE_LIBRARY_DEFAULTS, humbleProfileLabel:'', historicalLibraryItems: [], customCollectionMappings: [], showDiagnostics: false, showNewItemsOnly: false, galacticLibraryExtensionId: '', wishlistItems: [], bundleSummaryPreferences: {} };
   // Subscribe before the first await. An import/profile restore can finish
   // while a cold storage read is still returning its older snapshot.
   let storageRevision = 0;
@@ -118,6 +131,7 @@ function finishGalacticRendering(diagnostic){
   comparison.showNewItemsOnly = storage.showNewItemsOnly;
   comparison.wishlistItems = storage.wishlistItems;
   let purchaseModel = libraryPurchaseModel(storage);
+  comparison.encore = purchaseModel.encore;
   let libraryItems = entitlementMatchingRecords(storage, purchaseModel).filter((item) => item.kind === itemKind || (itemKind === 'book' && (!item.kind || item.kind === 'audiobook' || item.kind === 'comic')));
   comparison.storageMs = Math.round(performance.now() - comparison.startedAt);
   comparison.libraryCount = libraryItems.length;
@@ -161,12 +175,14 @@ function finishGalacticRendering(diagnostic){
       : captureSummaryState(document.querySelector('#hcl-summary')) ?? comparison.summaryView;
     comparison.renderSummary = null; // A UI-only update must not revive old ownership during hydration.
     clearBundleAnnotations();
+    document.querySelector('#hcl-encore-bundle')?.remove();
     document.querySelector('#hcl-summary')?.remove(); // Do not display the previous account's ownership.
     (async () => {
       const latest = await readCurrentStorage();
       if (revision !== libraryRevision) return;
       libraryAccountId = latest.humbleAccountId;
       purchaseModel = libraryPurchaseModel(latest);
+      comparison.encore = purchaseModel.encore;
       libraryItems = entitlementMatchingRecords(latest, purchaseModel).filter(item => item.kind === itemKind || itemKind === 'book' && (!item.kind || item.kind === 'audiobook' || item.kind === 'comic'));
       libraryMatcher = createBundleLibraryMatcher(libraryItems, itemKind, latest.historicalLibraryItems);
       currentBundlePurchases = findCurrentBundlePurchases(purchaseModel.purchases);
@@ -308,7 +324,7 @@ function initialiseRedesignedHumble() {
     if(comparison) comparison.job++;
     // Clear old-route annotations immediately; asynchronous GL results cannot
     // repopulate a new route because their comparison job is invalidated.
-    if(route!==previousRoute){document.querySelector('#hcl-library-sync')?.remove();clearBundleAnnotations();document.querySelector('#hcl-summary')?.remove();document.querySelector('#hcl-importer')?.remove();document.querySelector('#hcl-catalog-filters')?.remove();document.querySelector('#hcl-catalog-sort-diagnostics')?.remove();removeComparisonProgress();purchaseModelCache=null;matcherCache.clear();previousRoute=route;}
+    if(route!==previousRoute){document.querySelector('#hcl-library-sync')?.remove();clearBundleAnnotations();clearCatalogueEncore();document.querySelector('#hcl-encore-bundle')?.remove();document.querySelector('#hcl-summary')?.remove();document.querySelector('#hcl-importer')?.remove();document.querySelector('#hcl-catalog-filters')?.remove();document.querySelector('#hcl-catalog-sort-diagnostics')?.remove();removeComparisonProgress();purchaseModelCache=null;matcherCache.clear();previousRoute=route;}
     timer=setTimeout(async()=>{
       if(globalThis.HumbleLibraryEntitlements?.ENABLED&&route.startsWith('/home/library')){HumbleLibraryEntitlements.installPanel();return;}
       if(/^\/home\/(?:purchases|library)(?:\/|$)/u.test(route)){ensurePurchaseImporter();return;}
@@ -317,7 +333,7 @@ function initialiseRedesignedHumble() {
         if(job!==revision||route!==location.pathname)return;
         if(!purchaseModelCache){libraryAccountId=stored.humbleAccountId;purchaseModelCache=libraryPurchaseModel(stored);}
         catalogueFilters=normaliseCatalogueFilters(stored.catalogueFilters);
-        renderCataloguePurchaseMarkers(purchaseModelCache.purchases,stored.showDiagnostics,catalogueFilters,next=>{HumbleComicLibrary.storageSet({catalogueFilters:normaliseCatalogueFilters(next)}).then(refresh).catch(showComparisonFailure);});return;
+        renderCataloguePurchaseMarkers(purchaseModelCache.purchases,stored.showDiagnostics,catalogueFilters,next=>{HumbleComicLibrary.storageSet({catalogueFilters:normaliseCatalogueFilters(next)}).then(refresh).catch(showComparisonFailure);},purchaseModelCache.encore);return;
       }
       const kind=/^\/books\/[^/]+\/?$/u.test(route)?'book':/^\/games\/[^/]+\/?$/u.test(route)?'game':/^\/software\/[^/]+\/?$/u.test(route)?'software':null;
       if(!kind)return;
@@ -336,12 +352,13 @@ function initialiseRedesignedHumble() {
           const records=entitlementMatchingRecords(stored,purchaseModel).filter(item=>item.kind===kind||kind==='book'&&(!item.kind||['comic','audiobook'].includes(item.kind)));
           matcherCache.set(kind,createBundleLibraryMatcher(records,kind,stored.historicalLibraryItems));
         }
+        comparison.encore = purchaseModelCache.encore;
         await renderBundleComparison(matcherCache.get(kind),kind,findCurrentBundlePurchases(purchaseModelCache.purchases),[...HumbleCollectionMappings.builtIn,...stored.customCollectionMappings],comparison,1);
       }catch(error){if(job===revision)showComparisonFailure(error);}
     },120);
   };
-  new MutationObserver(records=>{if(location.pathname!==previousRoute||isBundleCataloguePage()&&records.some(record=>recordHasExternalAddition(record)||recordHasCatalogueTimingChange(record))||records.some(record=>recordHasUnannotatedCover(record)||recordHasBundleMetadataChange(record))||/^\/home\/(?:purchases|library)/u.test(location.pathname)&&!document.querySelector('#hcl-importer, #hcl-library-sync'))refresh();})
-    .observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['alt','aria-checked','aria-label','data-countdown']});
+  new MutationObserver(records=>{if(location.pathname!==previousRoute||isBundleCataloguePage()&&records.some(record=>recordHasExternalAddition(record)||recordHasCatalogueTimingChange(record)||recordHasCatalogueTitleChange(record))||records.some(record=>recordHasUnannotatedCover(record)||recordHasBundleMetadataChange(record))||/^\/home\/(?:purchases|library)/u.test(location.pathname)&&!document.querySelector('#hcl-importer, #hcl-library-sync'))refresh();})
+    .observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['alt','href','aria-checked','aria-label','data-countdown']});
   window.addEventListener('popstate',refresh);
   window.addEventListener('hcl-refresh-central',refresh);
   chrome.storage.onChanged?.addListener((changes,area)=>{
@@ -356,7 +373,7 @@ function initialiseRedesignedHumble() {
     // Sync progress alone, and catalogue filters on a bundle page, leave the page's results as they are.
     const changed=[...LIBRARY_REBUILD_KEYS,'showNewItemsOnly',...(isBundleCataloguePage()?['catalogueFilters']:[])]
       .filter(key=>Object.hasOwn(changes,key)&&!(key==='libraryEntitlements'&&onlySyncProgressChanged(changes,libraryAccountId)));
-    if(changed.some(key=>Object.hasOwn(LIBRARY_KEYS,key))){purchaseModelCache=null;matcherCache.clear();}
+    if(changed.some(key=>Object.hasOwn(LIBRARY_KEYS,key))){purchaseModelCache=null;matcherCache.clear();clearCatalogueEncore();document.querySelector('#hcl-encore-bundle')?.remove();}
     if(changed.length)refresh();
   });
   refresh();
@@ -386,9 +403,10 @@ function recordHasBundleMetadataChange(record) {
 }
 
 function recordHasExternalAddition(record) {
+  if (record.target.closest?.('.hcl-encore-marker')) return false;
   return [...record.addedNodes].some((node) => {
     if (node.nodeType !== Node.ELEMENT_NODE) return false;
-    return !node.id?.startsWith('hcl-') && !node.classList?.contains('hcl-summary') && !node.classList?.contains('hcl-progress');
+    return !node.id?.startsWith('hcl-') && !node.matches('.hcl-summary, .hcl-progress, .hcl-encore-marker');
   });
 }
 
@@ -407,6 +425,15 @@ function recordHasCatalogueTimingChange(record) {
   // Countdown seconds change constantly. Refresh only when an expiry becomes
   // readable or the displayed day bucket changes, rather than on every tick.
   return nextWindow !== null && nextWindow !== previousWindow;
+}
+
+function recordHasCatalogueTitleChange(record) {
+  const target = record.target.nodeType === Node.ELEMENT_NODE ? record.target : record.target.parentElement;
+  if (!target) return false;
+  if (record.attributeName === 'href') return target.matches('a') && (isBundleOfferLink(target) || Boolean(target.closest('.hcl-encore-host')));
+  const link = target.closest('a[href]');
+  return Boolean(link && isBundleOfferLink(link) && (record.attributeName === 'alt' && target.matches('img') ||
+    record.attributeName === 'aria-label' && target === link || target.closest('h1,h2,h3,h4,[class*="title" i]')));
 }
 
 function runWhenIdle(callback, timeout) {
@@ -523,7 +550,7 @@ function normaliseCatalogueFilters(filters) {
   };
 }
 
-function renderCataloguePurchaseMarkers(purchaseSummaries, showDiagnostics = false, filters = {}, onFiltersChanged = () => {}) {
+function renderCataloguePurchaseMarkers(purchaseSummaries, showDiagnostics = false, filters = {}, onFiltersChanged = () => {}, encore = encorePurchaseIndex(purchaseSummaries)) {
   const activeFilters = normaliseCatalogueFilters(filters);
   const expiries = isRedesignedHumble() ? catalogueFeedExpiries() : null, now = Date.now();
   document.querySelectorAll('.hcl-catalog-purchased').forEach((card) => {
@@ -550,7 +577,7 @@ function renderCataloguePurchaseMarkers(purchaseSummaries, showDiagnostics = fal
     if (!card) continue;
     const purchases = purchasesByTitle.get(catalogueTitleKey(title)) ?? [];
     const timing = catalogueTimingForOffer(link, card, expiries, now);
-    const entry = { purchases, endsInMinutes: timing.minutes, displayedDays: timing.displayedDays };
+    const entry = { purchases, link, title, endsInMinutes: timing.minutes, displayedDays: timing.displayedDays };
     if (!cards.has(card) || purchases.length) cards.set(card, entry);
     if (!purchases.length) continue;
     const latest = [...purchases].sort((left, right) => String(right.purchasedAt ?? '').localeCompare(String(left.purchasedAt ?? '')))[0];
@@ -562,6 +589,7 @@ function renderCataloguePurchaseMarkers(purchaseSummaries, showDiagnostics = fal
   for (const [card, filtered] of filteredCards) card.dataset.hclCatalogFilter = filtered ? 'true' : 'false';
   const sorting = sortCatalogueCards(expiries, now);
   applyCatalogueFilters(filteredCards);
+  renderCatalogueEncore(cards, filteredCards, encore);
   for (const card of filteredCards.keys()) delete card.dataset.hclCatalogFilter;
   renderCatalogueFilterControls(activeFilters, onFiltersChanged);
   if (showDiagnostics) renderCatalogueSortDiagnostics(sorting);
@@ -953,6 +981,7 @@ function catalogueSortTitle(link, card) {
   const heading = card.querySelector('h1, h2, h3, h4, h5, h6, [data-testid*="title" i]');
   const headingTitle = heading?.textContent?.replace(/\s+/gu, ' ').trim();
   if (headingTitle) return headingTitle;
+  if (catalogueEncore.has(card)) return catalogueCardTitle(link);
   const cardText = String(card.textContent ?? '')
     .replace(/\b(?:offer\s+)?ends?(?:\s+in)?\s*\d+\s+(?:weeks?|days?|hours?|hrs?|minutes?|mins?)(?:\s+\d+\s+(?:weeks?|days?|hours?|hrs?|minutes?|mins?))*\b/giu, '')
     .replace(/\b\d+\s+days?\s+left\b/giu, '')
@@ -1079,6 +1108,131 @@ function catalogueTitleKey(title) {
     .replace(/^humble\s+(?:(?:books|comics|games|software)\s+)?bundle\s+/u, '')
     .replace(/\s+/gu, ' ')
     .trim();
+}
+
+// This is a bundle presentation hint only. Item matching and exact purchase checks have their own keys.
+function encoreBundleName(value) {
+  const title = typeof value === 'string' ? value.normalize('NFKC').replace(/\s*[|–—-]\s*Humble Bundle\s*$/iu, '').trim() : '';
+  const wrapper = /^humble\s+(?:(tech books?|books?|comics?|manga|audiobooks?|games?|software)\s+)?bundle\s*:\s*/iu.exec(title);
+  const kind = /^(?:games?)$/iu.test(wrapper?.[1] ?? '') ? 'games' : /^software$/iu.test(wrapper?.[1] ?? '') ? 'software' : wrapper?.[1] ? 'books' : null;
+  const name = title.slice(wrapper?.[0].length ?? 0);
+  const promo = /^(?:holiday\s+)?encore(?:\s+(?:19|20)\d{2})?\s*:\s*/iu.exec(name);
+  // Keep all other words and punctuation, including subtitles, editions and additional colons.
+  const key = text => text.toLowerCase().replace(/[’‘]/gu, "'").replace(/[–—]/gu, '-').replace(/\s*([,:])\s*/gu, '$1').replace(/\s+/gu, ' ').trim();
+  return { key: key(name.slice(promo?.[0].length ?? 0)), full: key(name), promo: Boolean(promo), kind };
+}
+
+function encorePurchaseIndex(purchases) {
+  const exact = new Set(), byTitle = new Map(), namesByOrder = new Map();
+  for (const purchase of purchases) {
+    const name = encoreBundleName(purchase?.sourceBundle);
+    const id = purchase?.purchaseKey ? `order:${purchase.purchaseKey}` : purchase?.libraryPurchase ? `library:${purchase.libraryPurchase}` : null;
+    if (!id || !name.key) continue;
+    exact.add(name.full);
+    if (!namesByOrder.has(id)) namesByOrder.set(id, new Set());
+    namesByOrder.get(id).add(name.full);
+    if (name.promo || purchase.libraryPurchase && !purchase.libraryBundle) continue;
+    if (!byTitle.has(name.key)) byTitle.set(name.key, []);
+    const day = /^\d{4}-\d{2}-\d{2}(?=T|$)/u.exec(purchase.purchasedAt ?? '')?.[0], midnight = Date.parse(day);
+    const date = Number.isFinite(midnight) && new Date(midnight).toISOString().startsWith(day) ? Date.parse(purchase.purchasedAt) : NaN;
+    byTitle.get(name.key).push({ id, title: purchase.sourceBundle.trim(), kind: name.kind, date });
+  }
+  return { exact, byTitle, namesByOrder };
+}
+
+function encorePurchase(title, kind, index) {
+  const name = encoreBundleName(title);
+  if (!name.promo || !name.key || !index || index.exact.has(name.full) || name.kind && name.kind !== kind) return null;
+  const candidates = index.byTitle.get(name.key) ?? [];
+  // A category-labelled purchase from another catalogue and conflicting names for one order do not
+  // establish a prior purchase of this offer. Unlabelled purchases are usable with an exact title.
+  if (new Set(candidates.map(row => row.kind).filter(Boolean)).size > 1) return null;
+  const orders = new Map();
+  for (const row of candidates) {
+    if (row.kind && row.kind !== kind) continue;
+    if (index.namesByOrder.get(row.id).size > 1) return null;
+    if (!orders.has(row.id)) orders.set(row.id, { ...row, dates: new Set() });
+    if (Number.isFinite(row.date)) orders.get(row.id).dates.add(row.date);
+  }
+  const originals = [...orders.values()];
+  if (!originals.length) return null;
+  const dated = originals.every(row => row.dates.size === 1);
+  if (dated) originals.sort((a, b) => [...b.dates][0] - [...a.dates][0] || a.title.localeCompare(b.title));
+  else originals.sort((a, b) => a.title.localeCompare(b.title));
+  const date = dated ? new Date([...originals[0].dates][0]).toLocaleDateString(undefined, { timeZone: 'UTC' }) : null;
+  return [`Possible previous purchase: ${originals[0].title}`,
+    date ? `${originals.length > 1 ? 'Most recent purchase' : 'Purchased'} ${date}.` : '',
+    'The contents and tiers of this Encore offer may differ from the original purchase.'].filter(Boolean).join('\n');
+}
+
+function encoreMarker(explanation) {
+  const marker = document.createElement('span'), badge = document.createElement('button'), tip = document.createElement('span');
+  marker.className = 'hcl-encore-marker';
+  badge.className = 'hcl-encore-badge';
+  badge.type = 'button';
+  badge.textContent = 'Possible';
+  badge.setAttribute('aria-label', 'Possible previous bundle purchase');
+  tip.id = `hcl-encore-tooltip-${++encoreTooltipSequence}`;
+  tip.setAttribute('role', 'tooltip');
+  tip.textContent = explanation;
+  badge.setAttribute('aria-describedby', tip.id);
+  badge.addEventListener('focus', () => { delete marker.dataset.dismissed; });
+  badge.addEventListener('click', event => { event.stopPropagation(); delete marker.dataset.dismissed; badge.focus(); });
+  marker.addEventListener('pointerenter', () => { delete marker.dataset.dismissed; });
+  badge.addEventListener('keydown', event => { if (event.key === 'Escape') marker.dataset.dismissed = 'true'; });
+  marker.append(badge, tip);
+  return marker;
+}
+
+function clearCatalogueEncore() {
+  for (const { marker, host } of catalogueEncore.values()) {
+    marker.remove();
+    host.classList.remove('hcl-encore-host');
+  }
+  catalogueEncore.clear();
+}
+
+function renderCatalogueEncore(cards, filtered, index) {
+  for (const [card, record] of catalogueEncore) if (!cards.has(card) || !record.marker.isConnected) {
+    record.marker.remove();
+    record.host.classList.remove('hcl-encore-host');
+    catalogueEncore.delete(card);
+  }
+  for (const [card, entry] of cards) {
+    const explanation = entry.purchases.length || filtered.get(card) ? null : encorePurchase(entry.title, entry.link.pathname.split('/')[1], index);
+    const prior = catalogueEncore.get(card);
+    if (prior?.explanation === explanation) continue;
+    if (prior) {
+      prior.marker.remove();
+      prior.host.classList.remove('hcl-encore-host');
+      catalogueEncore.delete(card);
+    }
+    if (!explanation) continue;
+    const slot = catalogueLayoutSlot(card);
+    const host = slot.closest('a[href]')?.parentElement ?? slot;
+    if (catalogueOfferLinkCount(host) !== 1) continue;
+    const marker = encoreMarker(explanation);
+    host.classList.add('hcl-encore-host');
+    host.append(marker);
+    catalogueEncore.set(card, { marker, host, explanation });
+  }
+}
+
+function renderBundleEncore(index, purchased) {
+  const existing = document.querySelector('#hcl-encore-bundle');
+  const heading = document.querySelector('main h1, h1');
+  if (purchased || !index?.byTitle.size || !heading) { existing?.remove(); return; }
+  // On SPA routes, the public bundle props must match the current slug. The browser title can be stale.
+  const headingTitle = heading.textContent;
+  const title = !encoreBundleName(headingTitle).promo && isRedesignedHumble()
+    ? readRedesignedBundle()?.title ?? headingTitle : headingTitle;
+  const explanation = encorePurchase(title, location.pathname.split('/')[1], index);
+  if (explanation && existing?.previousElementSibling === heading && existing.querySelector('[role="tooltip"]').textContent === explanation) return;
+  existing?.remove();
+  if (!explanation) return;
+  const marker = encoreMarker(explanation);
+  marker.id = 'hcl-encore-bundle';
+  heading.after(marker);
 }
 
 function sortBundleItems(items) {
@@ -1407,15 +1561,17 @@ function onlySyncProgressChanged(changes, accountId) {
 function libraryDate(time) { return Number.isFinite(time) ? new Date(time).toISOString() : null; }
 function libraryPurchaseModel(state) {
   const browser = globalThis.HumbleLibraryBrowser, summaries = Array.isArray(state.purchaseSummaries) ? state.purchaseSummaries : [];
-  if (!browser || !globalThis.HumbleLibraryEntitlements?.ENABLED) return { copies: null, purchases: summaries };
+  const history = Array.isArray(state.historicalPurchaseSummaries) ? state.historicalPurchaseSummaries : [];
+  const result = (copies, purchases) => ({ copies, purchases, encore: encorePurchaseIndex([...purchases, ...history]) });
+  if (!browser || !globalThis.HumbleLibraryEntitlements?.ENABLED) return result(null, summaries);
   const model = browser.buildGroups({ items: state.libraryItems, purchaseSummaries: summaries, libraryEntitlements: state.libraryEntitlements, humbleAccountId: state.humbleAccountId, mediaTypeOverrides: state.mediaTypeOverrides });
-  if (!model.native.present) return { copies: null, purchases: summaries };
+  if (!model.native.present) return result(null, summaries);
   const copies = browser.titleLinks(model.groups, browser.reconcile(model.groups));
   // A Library purchase combined with an imported order is that order. One that might be an imported
   // order (ambiguous, or the same name with other contents) is left out rather than counted twice.
   const library = model.groups.filter(group => group.source === 'native' && group.name && group.matchState === 'unmatched' && group.items.some(entry => !entry.excluded))
-    .map(group => ({ sourceBundle: group.name, purchasedAt: libraryDate(group.purchasedAt), libraryPurchase: group.parentId }));
-  return { copies, purchases: [...summaries, ...library] };
+    .map(group => ({ sourceBundle: group.name, purchasedAt: libraryDate(group.purchasedAt), libraryPurchase: group.parentId, libraryBundle: group.type === 'bundle' }));
+  return result(copies, [...summaries, ...library]);
 }
 
 // Imported records and Library-only records, each carrying its own Humble Library copies (same title
@@ -1500,6 +1656,7 @@ async function renderBundleComparison(libraryMatcher, itemKind, currentBundlePur
   const diagnostic={started:galacticDiagnosticNow(),ready:0,storageMs:comparison?.storageMs,requests:[]};
   try {
   if (comparison && comparison.job !== job) return;
+  renderBundleEncore(comparison?.encore, currentBundlePurchases.length > 0);
   // Humble's FLIP transition owns the departing/returning card positions.
   // Reparenting during it interrupts native cleanup. Resume on its class
   // removal/mount events instead of racing a guessed animation duration.

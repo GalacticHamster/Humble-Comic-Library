@@ -31,7 +31,7 @@
 }
 
 
-.hcl-possible-badge {
+.hcl-possible-badge, .hcl-encore-badge {
   position: absolute;
   z-index: 2;
   top: 0.4rem;
@@ -45,6 +45,20 @@
   letter-spacing: 0.03em;
   text-transform: uppercase;
 }
+
+.hcl-encore-host { position: relative; }
+.hcl-encore-marker { position: relative; display: inline-block; }
+.hcl-encore-host > .hcl-encore-marker { position: absolute; inset: .4rem auto auto .4rem; z-index: 3; }
+.hcl-encore-badge { position: static; border: 0; cursor: pointer; }
+.hcl-encore-badge:focus-visible { outline: 2px solid var(--gh-focus); outline-offset: 2px; }
+.hcl-encore-marker > [role="tooltip"] {
+  position: absolute; inset: 100% auto auto 0; z-index: 4; visibility: hidden;
+  box-sizing: border-box; width: max-content; max-width: min(16rem, 80vw); padding: .45rem .55rem;
+  background: var(--gh-surface); color: var(--gh-text); border: 1px solid var(--gh-border); border-radius: .35rem;
+  text-align: start; white-space: pre-line; overflow-wrap: anywhere; font: 400 .8rem/1.35 var(--gh-font);
+}
+.hcl-encore-marker:not([data-dismissed]):is(:hover, :focus-within) > [role="tooltip"] { visibility: visible; }
+:root[data-hcl-provider-modal] .hcl-encore-marker { display: none !important; }
 
 
 .hcl-summary {
