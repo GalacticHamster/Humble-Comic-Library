@@ -8,7 +8,8 @@
 (function (global) {
   'use strict';
   const D = () => global.LibraryDownloads, E = () => global.HumbleLibraryEntitlements;
-  const PROVIDER = 'humble', ROOT = 'Humble Library', MESSAGE = 'HCL_DL_PROVIDER', READY = 'HCL_DL_PROVIDER_READY';
+  const PROVIDER = 'humble', ROOT = 'Humble Library', MESSAGE = 'HCL_DL_PROVIDER', READY = 'HCL_DL_PROVIDER_READY', PROGRESS = 'HCL_DL_PROVIDER_PROGRESS';
+  const STAGES = new Set(['reading', 'finding', 'signing']);
   const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
   const KEY = /^[A-Za-z0-9][A-Za-z0-9:._~-]{0,199}$/u;
   const key = v => typeof v === 'string' && KEY.test(v) ? v : null;
@@ -403,7 +404,9 @@
     try { if (new URL(url).protocol !== 'https:' && !TEST_ORIGINS.includes(new URL(url).origin)) throw 0; } catch { throw fail('unexpected-download-host'); }
     return url;
   }
-  function createSource({ fetcher = global.fetch.bind(global), spacingMs = 1000, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
+  function createSource({ fetcher = global.fetch.bind(global), spacingMs = 1000, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)), onProgress = null } = {}) {
+    // Coarse stage reports for the manager's Activity view (never links, titles or identifiers).
+    const progress = (stage, done = 0, total = 0) => { try { onProgress?.({ stage, done, total }); } catch {} };
     let last = -Infinity, action = null, actionFrom = null, discovering = null, gate = Promise.resolve();
     const details = new Map();
     // Recent structural summaries for the compatibility report; kept in this tab's memory only.
@@ -443,7 +446,9 @@
         entry.htmlChunkPaths = paths.length;
       }
       entry.source = source;
-      for (const [index, path] of paths.slice(0, 40).entries()) {
+      const scanned = paths.slice(0, 40);
+      for (const [index, path] of scanned.entries()) {
+        progress('finding', index, scanned.length);
         let source;
         try {
           const r = await paced(path, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(12000) });
@@ -481,6 +486,7 @@
       // starting point: a stale one is replaced by discovery, exactly as a changed page build is.
       async sign({ ref, scope, hint = null }) {
         if (action === null && typeof hint === 'string' && ACTION_ID.test(hint)) { action = hint; actionFrom = 'remembered'; }
+        progress('reading');
         let d = await detail(ref.purchaseId, scope, scope.confirmed ? -1 : 120000);
         for (let round = 0; round < 2; round++) {
           const item = d.parsed.items.filter(i => i.itemId === ref.itemId);
@@ -490,6 +496,7 @@
           try {
             // One discovery at a time: concurrent requests wait for the same one.
             if (action === null) { discovering ??= discover(d.f, ref.purchaseId).finally(() => { discovering = null; }); action = await discovering; actionFrom = 'discovered'; }
+            progress('signing');
             const reply = await post(ref.purchaseId, ref.itemId), shape = signShape(reply, file[0]);
             try { const url = signedLink(reply, file[0]); remember(trace.signing, { outcome: 'signed', shape }); return url; }
             catch (error) { remember(trace.signing, { outcome: errorCode(error), shape }); throw error; }
@@ -526,7 +533,7 @@
       enabled = next === true;
       if (!enabled) return;
       if (bridge) { announce(); return; }
-      const source = bridge = createSource(fetcher ? { fetcher } : {});
+      const source = bridge = createSource({ ...(fetcher ? { fetcher } : {}), onProgress: p => runtime.sendMessage({ type: PROGRESS, ...p }).catch(() => {}) });
       runtime.onMessage.addListener((message, sender, respond) => {
         if (message?.type !== MESSAGE || !enabled) return false;
         // Only this extension's background may ask; pages and other extensions cannot.
@@ -653,6 +660,6 @@
     };
   }
 
-  global.HumbleDownloads = Object.freeze({ PROVIDER, ROOT, VERIFIED_DATE, purchaseDates, MESSAGE, READY, STATE_KEYS, allowUrl, inventory, parseDetail, admit, formatOf, supplemental, encodeLink, relativeLink,
+  global.HumbleDownloads = Object.freeze({ PROVIDER, ROOT, VERIFIED_DATE, purchaseDates, MESSAGE, READY, PROGRESS, STAGES, STATE_KEYS, allowUrl, inventory, parseDetail, admit, formatOf, supplemental, encodeLink, relativeLink,
     actionIn, chunkPaths, htmlChunkPaths, signedLink, detailShape, signShape, createSource, installBridge, createRemote, backgroundProvider, errorCode, sameScope, providerScope, confirmationKey });
 })(globalThis);

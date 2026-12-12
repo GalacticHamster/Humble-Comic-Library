@@ -10,7 +10,9 @@ active account's verified Humble Library entitlements can authorize downloads.
    titles and files. Expanding a title shows files Humble has already listed. Preparing a plan
    checks missing file information for the selection. The manager reuses an open Humble
    Library tab for these checks and for new download links. Keep it signed in. If you just
-   reloaded the extension, reload that Humble tab and use **Check Humble connection**.
+   reloaded the extension, reload that Humble tab and use **Check Humble connection**. A reloaded
+   extension can leave an older tab unreachable; if the check still fails, the manager offers
+   **Open Humble Library in a new tab**, which always connects.
 2. In **Preferences**, choose an independent format rule for books, comics and audiobooks.
    Individual file choices can override a title's default selection. Choose
    a folder layout, root, date style, filename style and optional supplements. The path
@@ -28,7 +30,10 @@ active account's verified Humble Library entitlements can authorize downloads.
    If existing work is globally paused, starting a reviewed plan runs that plan alone.
    The plan shows any sign-in, account, permission, or safety hold that needs attention.
 
-**Activity** shows progress, ready files, individually paused files, held groups and files
+**Activity** acknowledges a started plan at once and says what is happening while links are
+gathered: reading the purchase, locating Humble's download method (first time only, about a
+minute because requests are paced to roughly one per second; the result is remembered), or
+requesting the link, with elapsed time, or the next retry time. It shows progress, ready files, individually paused files, held groups and files
 that need attention. **Pause all** stops scheduling and pauses active transfers. Use
 **Resume previously authorized work** to resume that scheduling. To continue a held group,
 review and release it individually. A temporary interruption can show an automatic retry.

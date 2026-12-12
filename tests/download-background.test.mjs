@@ -59,7 +59,7 @@ export async function background({sources = {}, state = {}, campaigns = []} = {}
     }
     if (!handled) reject(Error('no handler'));
   });
-  return {request, db, files, engine: service.engine, discovery: service.discovery, downloads, D, context,
+  return {listeners, request, db, files, engine: service.engine, discovery: service.discovery, downloads, D, context,
     get alarm() { return alarm; }, get handlesCleared() { return handlesCleared; },
     fireAlarm() { const previous = alarm; alarm = null; for (const fn of alarmListeners) fn(previous ?? {name: 'hcl-downloads'}); },
     setAccount: id => { stored.humbleAccountId = id; }};
@@ -624,4 +624,20 @@ test('confirmed deletion clears only manager data and refuses active transfers o
   assert.equal((await area.get('hclDownloadsExperimental')).hclDownloadsExperimental, false);
   assert(Object.entries(b.db.snapshot()).every(([key, records]) => key === 'control' || !records.length));
   await assert.rejects(b.request('backup-apply', {locationId: 'browser-downloads'}), /Check the folder again/u);
+});
+
+test('startup progress: only the Humble tab can report a stage, and the manager sees it with the engine state', async () => {
+  const b = await background();
+  const send = (message, sender) => { for (const l of b.listeners) if (l(message, sender, () => {}) === true) break; };
+  const tab = {id: 'ext', url: 'https://www.humblebundle.com/home/library', tab: {id: 7}, frameId: 0};
+  assert.equal((await b.request('state')).providerProgress, null, 'nothing reported yet');
+  send({type: 'HCL_DL_PROVIDER_PROGRESS', stage: 'finding', done: 3, total: 6}, {...tab, id: 'other-extension'});
+  send({type: 'HCL_DL_PROVIDER_PROGRESS', stage: 'finding', done: 3, total: 6}, {...tab, frameId: 2});
+  send({type: 'HCL_DL_PROVIDER_PROGRESS', stage: 'finding', done: 3, total: 6}, {id: 'ext', url: 'https://evil.example/', tab: {id: 7}, frameId: 0});
+  send({type: 'HCL_DL_PROVIDER_PROGRESS', stage: 'secret-link', done: 3, total: 6}, tab);
+  assert.equal((await b.request('state')).providerProgress, null, 'other senders and unknown stages are ignored');
+  send({type: 'HCL_DL_PROVIDER_PROGRESS', stage: 'finding', done: 3, total: 6, link: 'https://dl.humble.com/x?token=SECRET'}, tab);
+  const p = (await b.request('state')).providerProgress;
+  assert.deepEqual({stage: p.stage, done: p.done, total: p.total}, {stage: 'finding', done: 3, total: 6});
+  assert(!JSON.stringify(p).includes('SECRET'), 'only the stage and counts are kept');
 });

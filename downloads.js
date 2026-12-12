@@ -63,7 +63,7 @@
     verified: 'Download files listed', 'no-files': 'No direct files found'
   };
   const reason = {
-    'provider-unavailable': 'Reload your existing signed-in Humble Library tab if needed, then check the connection again.',
+    'provider-unavailable': 'Reload your signed-in Humble Library tab, then check the connection again. If it is still not found, open Humble Library in a new tab.',
     'library-sync': 'Waiting for the Humble Library sync to finish. Downloads will continue automatically.',
     signin: 'Sign in to Humble in your existing Library tab, then check again.', account: 'Switch the Humble tab to the account associated with this saved library, then check again.',
     'account-unavailable': 'Humble did not identify the account. Confirm the signed-in account if it matches this saved library.',
@@ -374,18 +374,26 @@
       if (confirm('Have you freed enough space in the browser download folder?')) return retryDownloadBlock(code);
     }];
     if (['provider-unavailable', 'signin', 'account', 'incompatible', 'download-action-unavailable'].includes(code)) {
+      if (code === 'provider-unavailable' && connectionFailed && !status?.providerTabs) return newTabAction;
       return ['Check Humble connection and retry', () => retryDownloadBlock(code, preparation)];
     }
     return null;
   }
+  // A reloaded tab can still be unreachable (its page script was orphaned by an extension reload):
+  // after a failed check, offer a fresh tab, which always connects.
+  let connectionFailed = false;
+  const newTabAction = ['Open Humble Library in a new tab', () => openHumble()];
   async function checkHumbleTab() {
     const found = await request('check-humble-tab');
-    if (!found.ready) throw Error(reason['provider-unavailable']);
+    if (!found.ready) { connectionFailed = true; planAction(); throw Error(reason['provider-unavailable']); }
+    connectionFailed = false;
     startIssue = '';
     await refresh(true);
   }
   async function retryDownloadBlock(code, preparation = false) {
-    await request('retry-download-block', { expectedAccount: account(), reason: code, preparation });
+    try { await request('retry-download-block', { expectedAccount: account(), reason: code, preparation }); }
+    catch (e) { if (code === 'provider-unavailable') { connectionFailed = true; planAction(); } throw e; }
+    connectionFailed = false;
     startIssue = '';
     await refresh(true);
   }
@@ -423,7 +431,9 @@
     }
     if (preparing && !status?.providerTabs && !action) action = ['Check Humble connection', checkHumbleTab];
     if (startIssue === reason['provider-unavailable'] && !status?.providerTabs) action = ['Check Humble connection', checkHumbleTab];
-    text('dl-start-status', startIssue || message || (status.paused ? 'Start runs this plan only. Earlier work stays paused or held.' :
+    if (status?.providerTabs) connectionFailed = false;
+    else if (connectionFailed && action?.[1] === checkHumbleTab) action = newTabAction;
+    text('dl-start-status', startIssue || message || (starting ? 'Plan accepted. Starting…' : status.paused ? 'Start runs this plan only. Earlier work stays paused or held.' :
       status.permission ? 'Ready to start.' : 'Your browser will ask for permission when you start.'));
     $('dl-start').disabled = starting || Boolean(message);
     $('dl-plan').classList.toggle('secondary', !$('dl-start').disabled);
@@ -629,7 +639,9 @@
         confirmedLarge: large, label: plural(rows.length, 'file'), startNewPlan: true });
       invalidate();
       text('dl-plan-summary', '');
-      text('dl-message', plural(result.added, 'file') + ' queued.');
+      text('dl-message', 'Plan accepted: ' + plural(result.added, 'file') + ' queued.');
+      startAck = { at: Date.now(), added: result.added };
+      showStartup();
       await showView('activity');
     } catch (e) { startIssue = e.message; }
     finally { starting = false; await refresh(true).catch(error); }
@@ -646,6 +658,17 @@
     await refresh(true);
   }
   let activityGroups = new Map();
+  // What the Activity view says while work is starting or waiting: acknowledged at once, then taken
+  // from the engine's real state (see LibraryDownloads.activitySummary).
+  let startAck = null;
+  function showStartup() {
+    const s = status && D.activitySummary(status, Date.now()), fresh = startAck && Date.now() - startAck.at < 20000;
+    const line = s ? s.text : fresh && !status?.counts?.downloading ? 'Plan accepted: ' + plural(startAck.added, 'file') + ' queued. Starting…' : '';
+    text('dl-startup', line);
+    $('dl-startup').hidden = !line;
+    for (const [id, row] of queueRows) { const item = status?.items?.find(i => i.id === id); if (item) row.wait.textContent = D.waitDetail(item, Date.now()); }
+  }
+  setInterval(() => { if (view === 'activity' && !document.hidden) showStartup(); }, 1000);
   function groupActivity(s) {
     const c = s.counts, value = key => c[key] ?? 0;
     const active = value('downloading') + value('signing') + value('starting');
@@ -717,14 +740,14 @@
         $('dl-cancel-selected').disabled = pending.size === 0;
       }, item.id + '/selected'));
     }
-    const progress = make('p', { className: 'dl-muted' }), bar = make('progress', { hidden: true });
+    const progress = make('p', { className: 'dl-muted' }), bar = make('progress', { hidden: true }), wait = make('p', { className: 'dl-muted' });
     bar.setAttribute('aria-label', 'Download progress for ' + item.itemTitle);
-    return { progress, bar, node: make('article', { className: 'dl-row' },
+    return { progress, bar, wait, node: make('article', { className: 'dl-row' },
       make('strong', { textContent: item.itemTitle }), make('p', { textContent: item.purchaseTitle ?? '' }),
       make('p', { className: 'dl-path', textContent: item.target }),
       make('p', { textContent: (displayedState ?? 'Waiting') + ' · ' + (item.format ?? '').toUpperCase() + ' · ' + bytes(item.expectedSize) }),
       make('p', { textContent: reason[item.review?.reason ?? item.error] ?? (item.error && ['failed', 'unresolved'].includes(item.state) ? 'The browser or Humble could not finish this transfer.' : '') }),
-      progress, bar, actions) };
+      progress, bar, wait, actions) };
   }
   let lastActivityShape = '';
   function renderQueue() {
@@ -740,6 +763,7 @@
       (totals.some(a => a.paused && a.pending) ? ' Previously authorized groups are paused. You can still start a newly reviewed plan.' : '') +
       (groupTotal('blocked') && status.blocked ? ' ' + (reason[status.blocked.reason] ?? '') : ''));
     $('dl-safety').hidden = $('dl-safety-reset').hidden = !status.safetyStop;
+    showStartup();
     text('dl-safety', status.safetyStop ? 'Downloads stopped as a precaution after unexpected transfer activity. Check your browser downloads before continuing.' : '');
     const host = $('dl-queue'), now = performance.now(), nodes = [];
     for (const item of items) {

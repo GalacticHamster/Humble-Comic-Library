@@ -16,7 +16,7 @@
   const remote = TEST_PROVIDER
     ? { register: async () => {}, count: async () => 1, focus: async () => false, send: async message => (await chrome.runtime.sendMessage({ type: 'HCL_DL_TEST_PROVIDER', message }).catch(() => null)) ?? { ok: false, code: 'provider-unavailable' } }
     : H.createRemote({ tabs: chrome.tabs, windows: chrome.windows, session: chrome.storage.session ?? { get: async v => v, set: async () => {} } });
-  let scheduling = false, scheduleAgain = false, clearing = false, requests = 0;
+  let scheduling = false, scheduleAgain = false, clearing = false, requests = 0, providerProgress = null;
   const optedIn = async () => (await area.get({ hclDownloadsExperimental: false })).hclDownloadsExperimental === true;
   function schedule() {
     if (!chrome.alarms) return;
@@ -476,7 +476,7 @@
       const size = Number.isInteger(page) ? 40 : 1000;
       const s = await engine.status({ states: Array.isArray(queueStates) ? queueStates.filter(v => D.STATES.includes(v)) : D.STATES, limit: summaryOnly ? 0 : size, offset: Number.isInteger(page) ? Math.max(0, Math.min(page, 2500)) * size : 0 });
       const flag = (await area.get({ hclDownloadsExperimental: false })).hclDownloadsExperimental === true, accountId = s.activeAccount;
-      return { ...s, permission: Boolean(chrome.downloads), experimental: flag, providerTabs: flag ? await remote.count() : 0, migration: { state: migration.state, counts: migration.counts ?? null },
+      return { ...s, permission: Boolean(chrome.downloads), experimental: flag, providerTabs: flag ? await remote.count() : 0, providerProgress: flag ? providerProgress : null, migration: { state: migration.state, counts: migration.counts ?? null },
         discovery: accountId ? await discovery.status(accountId) : null, syncBusy: await syncBusy() };
     },
     async inventory({ db }) {
@@ -584,7 +584,7 @@
     async 'check-humble-tab'() { return { ready: Boolean(await optedIn() && await remote.count(true)) }; },
     async 'retry-download-block'({ engine, discovery }, { expectedAccount, reason, preparation }) {
       if (!await optedIn() || !expectedAccount || await account() !== expectedAccount) throw Error('Select the saved Humble account before retrying.');
-      if (reason !== 'disk-full' && !await remote.count(true)) throw Error('Reload the existing Humble Library tab, then check again.');
+      if (reason !== 'disk-full' && !await remote.count(true)) throw Error('Reload your Humble Library tab, then check again. If it is still not found, open Humble Library in a new tab.');
       if (preparation === true && ['provider-unavailable', 'signin', 'account', 'account-unavailable', 'incompatible'].includes(reason)) {
         await discovery.unpause([reason]);
         runDiscovery({ discovery });
@@ -946,6 +946,13 @@
         await s.discovery.unpause(['provider-unavailable']);
         if (await s.discovery.nextWake(await account()) !== null) runDiscovery(s);
       })).catch(() => {});
+      return false;
+    }
+    if (message?.type === H.PROGRESS) {
+      // Stage reports from the Humble tab: counts only, kept in memory, shown in the Activity view.
+      if (!humbleTab(sender) || !H.STAGES.has(message.stage)) return false;
+      const n = v => Number.isInteger(v) && v >= 0 && v <= 1000 ? v : 0;
+      providerProgress = { stage: message.stage, done: n(message.done), total: n(message.total), at: Date.now() };
       return false;
     }
     if (message?.type !== 'HCL_DL') return false;

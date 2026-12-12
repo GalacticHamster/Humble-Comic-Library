@@ -342,3 +342,50 @@ test('a Humble tab signed in to another account or signed out does not stop a ta
   replies[3] = {ok: false, code: 'account'};
   assert.equal((await remote.send({})).code, 'account', 'when no tab can sign, the first refusal is reported');
 });
+
+test('a slow first discovery reports reading, each page checked, then signing; pacing is unchanged', async () => {
+  const chunks = [...Array(8).keys()].map(i => `/_next/static/chunks/c${i}.js`).concat('/_next/static/chunks/product-downloads.js');
+  const p = provider({html: chunks}), seen = [], t = {now: 0, sleeps: []};
+  const source = H.createSource({fetcher: p.fetcher, now: () => t.now, sleep: async ms => { t.sleeps.push(ms); t.now += ms; }, onProgress: e => seen.push(e)});
+  const url = await source.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE});
+  assert.match(url, /^https:\/\/dl\.humble\.com\//u);
+  assert.equal(JSON.stringify(seen[0]), JSON.stringify({stage: 'reading', done: 0, total: 0}));
+  const finding = seen.filter(e => e.stage === 'finding');
+  assert.deepEqual(finding.map(e => e.done), [0, 1, 2, 3, 4, 5, 6, 7, 8], 'one report per page, in order');
+  assert(finding.every(e => e.total === 9));
+  assert.equal(seen.at(-1).stage, 'signing');
+  assert(t.sleeps.every(ms => ms <= 1000) && t.now >= 10000, 'requests stay spaced about one per second: ' + t.now);
+  assert(!JSON.stringify(seen).match(/humble\.com|SECRET|purchase-1|item-1/u), 'reports carry no links or identifiers');
+  // A failing progress callback never affects signing.
+  const bad = H.createSource({fetcher: provider().fetcher, now: () => 0, sleep: async () => {}, onProgress: () => { throw Error('ui gone'); }});
+  assert.match(await bad.sign({ref: refOf('item-1', 'synthetic prose.epub'), scope: SCOPE}), /^https:\/\/dl\.humble\.com\//u);
+});
+test('the Humble tab sends only stage and counts to the background while signing', async () => {
+  const listeners = [], sent = [], local = load(FILES);
+  const runtime = {id: 'ext', onMessage: {addListener: fn => listeners.push(fn)}, sendMessage: async m => { sent.push(m); }};
+  local.HumbleDownloads.installBridge({runtime, storage: {get: async () => ({hclDownloadsExperimental: true})}, fetcher: provider().fetcher});
+  await new Promise(r => setTimeout(r, 5));
+  await new Promise(resolve => { listeners[0]({type: H.MESSAGE, op: 'sign', scope: SCOPE, ref: refOf('item-1', 'synthetic prose.epub')}, {id: 'ext'}, resolve); });
+  const progress = sent.filter(m => m.type === H.PROGRESS);
+  assert(progress.length >= 2 && progress.every(m => Object.keys(m).sort().join() === 'done,stage,total,type'));
+});
+test('activity summary: acknowledges, names the stage, and shows elapsed time or the next retry', () => {
+  const D = load(FILES).LibraryDownloads, now = 1_000_000;
+  const item = (state, extra = {}) => ({id: state, state, updatedAt: new Date(now - 23000).toISOString(), nextAttemptAt: null, ...extra});
+  const summary = (counts, items, extra = {}) => D.activitySummary({counts, items, ...extra}, now);
+  assert.equal(summary({signing: 1}, [item('signing')]).text, 'Getting download links from Humble. 0:23 so far. Nothing needs to be done.');
+  const finding = summary({signing: 1}, [item('signing')], {providerProgress: {stage: 'finding', done: 12, total: 34, at: now - 500}}).text;
+  assert.match(finding, /first time only\): 12 of 34 pages checked/u); assert.match(finding, /0:23 so far/u);
+  assert.match(summary({signing: 1}, [item('signing')], {providerProgress: {stage: 'signing', done: 0, total: 0, at: now - 500}}).text, /Requesting the download link/u);
+  assert.match(summary({signing: 1}, [item('signing')], {providerProgress: {stage: 'finding', done: 1, total: 3, at: now - 60000}}).text, /^Getting download links from Humble\./u, 'a stale report is not shown');
+  assert.equal(summary({'retry-wait': 1}, [item('retry-wait', {nextAttemptAt: now + 12000})]).text, 'Waiting to retry. Next attempt in 0:12.');
+  assert.equal(summary({'retry-wait': 1}, [item('retry-wait', {nextAttemptAt: now - 1})]).text, 'Retrying now.');
+  assert.equal(summary({queued: 2}, []).text, 'Queued. Starting shortly.');
+  assert.equal(summary({starting: 1}, []).text, 'Starting the browser download.');
+  assert.equal(summary({downloading: 1}, []), null, 'transfers show their own progress');
+  assert.equal(summary({signing: 1}, [item('signing')], {blocked: {reason: 'provider-unavailable'}}), null, 'a blocker is explained by its own message, not as progress');
+  assert.equal(summary({queued: 1}, [], {paused: true}), null);
+  assert.equal(D.waitDetail(item('signing'), now), 'Getting download link: 0:23 so far.');
+  assert.equal(D.waitDetail(item('retry-wait', {nextAttemptAt: now + 65000}), now), 'Next attempt in 1:05.');
+  assert.equal(D.waitDetail(item('downloading'), now), '');
+});

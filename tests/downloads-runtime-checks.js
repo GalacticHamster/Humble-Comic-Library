@@ -15,7 +15,7 @@ async function installedDownloadChecks(phase, config) {
     'purchase-2': { title: 'Humble Book Bundle: Synthetic Network', items: [['item-3', 'Slow Title', [['EPUB', 'slow.epub', config.slowSize]]], ['item-4', 'Expiring Title', [['EPUB', 'expiring.epub', 1000]]], ['item-5', 'Cancelled Title', [['EPUB', 'cancel.epub', config.slowSize]]], ['item-6', 'Restart Title', [['EPUB', 'restart.epub', config.slowSize]]]] }
   };
   const signs = {}, metadataReads = [];
-  let mode = 'ok';
+  let mode = 'ok', signDelay = 0;
   if (globalThis.hclTestDownloadListener) chrome.runtime.onMessage.removeListener(globalThis.hclTestDownloadListener);
   globalThis.hclTestDownloadListener = (m, sender, respond) => {
     if (m?.type !== 'HCL_DL_TEST_PROVIDER' || sender.id !== chrome.runtime.id) return false;
@@ -29,7 +29,10 @@ async function installedDownloadChecks(phase, config) {
     else if (q.op === 'sign') {
       const n = signs[q.ref.link] = (signs[q.ref.link] ?? 0) + 1;
       // The first link for expiring.epub has already expired (HTTP 403).
-      respond({ ok: true, url: `${base}/files/${q.ref.link === 'expiring.epub' && n === 1 ? 'expired' : encodeURIComponent(q.ref.link)}?token=SYNTHETIC_SECRET` });
+      const reply = { ok: true, url: `${base}/files/${q.ref.link === 'expiring.epub' && n === 1 ? 'expired' : encodeURIComponent(q.ref.link)}?token=SYNTHETIC_SECRET` };
+      // A delayed provider (first-time action discovery, paced requests): the answer arrives later.
+      if (signDelay) { setTimeout(() => respond(reply), signDelay); return true; }
+      respond(reply);
     } else respond({ ok: false, code: 'invalid' });
     return false;
   };
@@ -443,6 +446,7 @@ async function installedDownloadChecks(phase, config) {
       await chrome.storage.local.set({ hclLibraryEntitlementControl: { token: 'synthetic', startedAt: new Date().toISOString() } });
       el('dl-start').click();
       await until('queue activity', () => !el('dl-activity').hidden && /2 waiting/.test(label('dl-queue-status')), 15000);
+      check(!el('dl-startup').hidden && /^Waiting for the Humble Library sync to finish/.test(label('dl-startup')), 'the manager says why queued work has not started: ' + label('dl-startup'));
       await until('download group actions', () => button('Hold new transfers'), 10000);
       button('Hold new transfers').click();
       await until('held group visible', () => button('Review and release group'), 12000).catch(async e => {
@@ -454,7 +458,16 @@ async function installedDownloadChecks(phase, config) {
     }
     if (phase === 'manager-completed') {
       for (const session of await request('sessions')) if (session.open) await request('session-command', { action: 'release', sessionId: session.id, expectedAccount: ACCOUNT });
+      // A slow first link: the Activity view must acknowledge and show elapsed waiting, not stay silent.
+      signDelay = 5000;
+      nav('activity');
       await request('command', { action: 'resume-all', expectedAccount: ACCOUNT });
+      await until('visible waiting status with elapsed time', () => !el('dl-startup').hidden && /^Getting download links from Humble\. \d:\d\d so far\./.test(label('dl-startup')), 8000)
+        .catch(async e => { throw Error(e.message + ' ' + JSON.stringify({ startup: label('dl-startup'), counts: (await request('state')).counts })); });
+      await until('the row shows its own waiting time', () => /Getting download link: \d:\d\d so far/.test(label('dl-queue')), 4000);
+      const first = label('dl-startup'); await sleep(1500);
+      check(label('dl-startup') !== first || /0:0[0-9]/.test(first), 'elapsed time advances while waiting');
+      signDelay = 0;
       await until('two native completions', async () => (await request('state')).counts.completed === 2, 30000);
       await planAndQueue('purchase-1', ['comic vol 1.cbz'], { redownload: true });
       await until('native conflict completion', async () => (await request('state')).counts.completed === 3, 20000);
