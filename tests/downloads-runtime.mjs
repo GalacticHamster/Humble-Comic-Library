@@ -18,7 +18,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), firefox = p
 const manager = process.argv.includes('--manager'), evidence = process.argv.includes('--evidence');
 const planOnly = process.argv.includes('--plan-only');
 const ordinary = process.argv.includes('--ordinary');
-const workflows = ordinary || process.argv.includes('--workflows');
+const backupAcceptance = process.argv.includes('--backup-acceptance');
+const workflows = ordinary || backupAcceptance || process.argv.includes('--workflows');
 const phase6g = process.argv.includes('--phase6g');
 // --backup: the Backup view against a synthetic existing backup in a disposable folder.
 const backup = process.argv.includes('--backup'), scale = process.argv.includes('--scale');
@@ -98,6 +99,10 @@ const checksSource = await readFile(join(root, 'tests/downloads-runtime-checks.j
 const scaleArg = process.argv.indexOf('--scale-files'), config = {port, slowSize: SLOW, firefox, workflows, phase6g, scaleFiles: scaleArg > 0 ? Number(process.argv[scaleArg + 1]) : 16500};
 // A synthetic backup in the reference backup tool's layout, inside this run's disposable folder.
 const backupDir = join(temporary, 'HumbleBundles_New');
+if (backupAcceptance) {
+  const {createHash} = await import('node:crypto');
+  config.md5 = {'prose.epub': createHash('md5').update(body('prose.epub', 1000)).digest('hex')};
+}
 if (backup) {
   const {createHash} = await import('node:crypto');
   config.md5 = Object.fromEntries(Object.entries(SIZES).map(([name, size]) => [name, createHash('md5').update(body(name, size)).digest('hex')]));
@@ -293,6 +298,10 @@ try {
         }
         throw Error('The installed Firefox content script did not load at the synthetic library.');
       }, () => driver.send('WebDriver:SwitchToWindow', {handle: managerTab}));
+    } else if (backupAcceptance) {
+      for (const c of (await phaseRunner('backup-kept-first')).checks) log(c);
+      await reload(); await open();
+      for (const c of (await phaseRunner('backup-kept-reloaded')).checks) log(c);
     } else {
     await enable();
     for (let n = 0; n < 100; n++) { const r = await driver.send('WebDriver:ExecuteAsyncScript', {script: 'chrome.storage.local.get("hclDownloadsExperimental").then(v=>arguments[arguments.length-1](v.hclDownloadsExperimental===true));', args: []}); if ((r.value ?? r) === true) break; await pause(100); }
@@ -379,6 +388,14 @@ try {
         }
         throw Error('The synthetic provider tab did not load.');
       }, () => driver.send('Target.activateTarget', {targetId: target.targetId}));
+    } else if (backupAcceptance) {
+      for (const c of (await phaseRunner('backup-kept-first')).checks) log(c);
+      await driver.send('ServiceWorker.enable', {}, session);
+      await driver.send('ServiceWorker.stopAllWorkers', {}, session);
+      await driver.send('Page.enable', {}, session);
+      await driver.send('Page.reload', {}, session);
+      await ready();
+      for (const c of (await phaseRunner('backup-kept-reloaded')).checks) log(c);
     } else if (workflows) {
       const attach = async targetId => (await driver.send('Target.attachToTarget', {targetId, flatten: true})).sessionId;
       const loaded = async (targetId, pathname) => {
@@ -498,7 +515,7 @@ try {
     await driver.send('Page.enable', {}, session); await driver.send('Page.reload', {}, session); await ready();
     }
   }
-  if (planOnly) assert.equal(requests.length, 0, 'plan-only checks make no native transfer requests');
+  if (planOnly || backupAcceptance) assert.equal(requests.length, 0, 'plan-only checks make no native transfer requests');
   if (!humble && !manager && !backup && !planOnly && !workflows) {
   const final = await phaseRunner('restart');
   for (const c of final.checks) log(c);

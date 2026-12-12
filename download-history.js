@@ -62,7 +62,8 @@
     for (const v of verifications) {
       const r = record(v.fileKey);
       r.verifications.push({ location: labels.get(v.locationId) ?? 'Backup folder', state: v.state, relativePath: v.relativePath ?? null, size: v.size ?? 'unknown',
-        checksum: v.checksum?.algorithm ? { algorithm: v.checksum.algorithm, result: v.checksum.result } : null, observedAt: v.observedAt, method: v.method ?? 'fresh' });
+        checksum: v.checksum?.algorithm ? { algorithm: v.checksum.algorithm, result: v.checksum.result } : null, observedAt: v.observedAt, method: v.method ?? 'fresh',
+        ...(iso(v.acceptedCopy?.acceptedAt) ? {userAcceptedAt: iso(v.acceptedCopy.acceptedAt)} : {}) });
     }
     return { format: FORMAT, version: VERSION, provider, exportedAt, generator: generator ?? null, source: { id: sourceId }, account: { digest: accountDigest },
       organization, locations: locations.map(l => ({ label: l.label })), records: [...byFile.values()] };
@@ -106,7 +107,8 @@
         if (!object(v) || !STATES.has(v.state) || !iso(v.observedAt) || v.relativePath != null && !relativePath(v.relativePath)) return reject('invalid-verification');
         verifications.push({ location: text(v.location, 80) ?? 'Backup folder', state: v.state, relativePath: v.relativePath ?? null, size: ['match', 'mismatch', 'unknown'].includes(v.size) ? v.size : 'unknown',
           checksum: object(v.checksum) && ['md5', 'sha1'].includes(v.checksum.algorithm) && ['match', 'mismatch'].includes(v.checksum.result) ? { algorithm: v.checksum.algorithm, result: v.checksum.result } : null,
-          observedAt: iso(v.observedAt), method: v.method === 'reused' ? 'reused' : 'fresh' });
+          observedAt: iso(v.observedAt), method: v.method === 'reused' ? 'reused' : 'fresh',
+          ...(iso(v.userAcceptedAt) ? {userAcceptedAt: iso(v.userAcceptedAt)} : {}) });
       }
       if (rejected.at(-1)?.index === index) return;
       const n = { fileKey: r.fileKey, purchaseId: r.purchaseId ?? null, itemId: r.itemId ?? null, purchaseTitle: text(r.purchaseTitle), itemTitle: text(r.itemTitle),

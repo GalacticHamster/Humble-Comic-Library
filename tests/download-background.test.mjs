@@ -200,6 +200,39 @@ function withoutSafeguard(from, to) {
 }
 const verifiedRow = (f, extra = {}) => ({fileKey: f.fileKey, state: 'located', reason: 'expected-path', match: 'expected-path', relativePath: 'B/x/' + f.fileName, localSize: f.expectedSize, localModified: 1700000000000, size: 'match',
   checksum: {algorithm: 'md5', result: 'match', expected: f.checksums.md5}, method: 'fresh', ...extra});
+test('explicit backup acceptance remains scoped to the checked bytes and advertised version', async () => {
+  const b = await background(), [f,, other] = b.files;
+  const a = (await b.request('backup-location-save', {label: 'Drive A'})).id, z = (await b.request('backup-location-save', {label: 'Drive Z'})).id;
+  const relativePath = 'B/x/prose.epub', digest = {algorithm: 'md5', value: 'c'.repeat(32)};
+  const evidence = (file = f, extra = {}) => verifiedRow(file, {relativePath, state: 'mismatch', providerVersion: b.D.advertisedVersion(file), checksum: {algorithm: 'md5', result: 'mismatch', expected: file.checksums.md5}, observedChecksum: digest, ...extra});
+  const apply = (locationId, ...results) => b.request('backup-apply', {locationId, results, expectedAccount: ACCOUNT});
+  const plan = async (locationId, fileKey = f.fileKey) => (await b.request('plan', {purchaseIds: IDS, policy: {}, incremental: {locationId, include: ['replace']}, expectedAccount: ACCOUNT})).entries.find(e => e.fileKey === fileKey);
+  await apply(a, evidence());
+  assert.equal((await plan(a)).status, 'differs');
+  await apply(a, evidence(f, {keepInspected: true}), evidence(other));
+  await apply(z, evidence());
+  const accepted = await plan(a);
+  assert.deepEqual([accepted.status, accepted.include, accepted.selectable, accepted.newCopy], ['accepted-copy', false, true, true]);
+  assert.equal((await plan(a, other.fileKey)).status, 'differs');
+  assert.equal((await plan(z)).status, 'differs');
+  const exportText = JSON.stringify((await b.request('history-export', {expectedAccount: ACCOUNT})).manifest);
+  assert.match(exportText, /userAcceptedAt/u);
+  assert(!exportText.includes(digest.value), 'portable history carries the decision, without local acceptance authority');
+  await apply(a, evidence(f, {checksum: null, observedChecksum: null}));
+  assert.equal((await plan(a)).status, 'uncertain');
+  await apply(a, evidence());
+  assert.equal((await plan(a)).status, 'accepted-copy');
+  await apply(a, evidence(f, {observedChecksum: {algorithm: 'md5', value: 'd'.repeat(32)}}));
+  await apply(a, evidence());
+  assert.equal((await plan(a)).status, 'differs', 'a same-size content change invalidates the acceptance');
+  await apply(a, evidence(f, {keepInspected: true}));
+  await b.db.tx(['files'], 'readwrite', async t => { const row = await t.get('files', [ACCOUNT, f.fileKey]); await t.put('files', {...row, checksums: {...row.checksums, sha1: 'e'.repeat(40)}}); });
+  assert.equal((await plan(a)).status, 'differs', 'changing even the secondary provider digest expires acceptance');
+  await assert.rejects(apply(a, evidence(f, {keepInspected: true})), /file information changed/u);
+  await b.request('backup-location-remove', {id: a, expectedAccount: ACCOUNT});
+  await assert.rejects(b.request('backup-location-save', {id: a, label: 'Drive A'}), /removed/u);
+  assert.equal((await plan(z)).status, 'differs');
+});
 test('negative control: without the continuity check, a reuse claim from another folder selection would be recorded as verified', async () => {
   const b = await withoutSafeguard("if (method === 'reused' && !(continuous && prior?.selectionKey === selection.key", "if (method === 'reused' && false && !(continuous && prior?.selectionKey === selection.key"), [f] = b.files;
   const loc = await b.request('backup-location-save', {label: 'Primary Backup', rootName: 'B'});

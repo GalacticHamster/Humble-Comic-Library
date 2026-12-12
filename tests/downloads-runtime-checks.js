@@ -1000,6 +1000,64 @@ async function installedDownloadChecks(phase, config) {
   }
   // ---------------------------------------------------------------- existing-backup checks
   const backupView = () => globalThis.HumbleBackupView;
+  if (phase === 'backup-kept-first' || phase === 'backup-kept-reloaded') {
+    const el = id => document.getElementById(id), manager = globalThis.HumbleDownloadManager;
+    const first = phase === 'backup-kept-first';
+    if (first) {
+      await seed();
+      check((await request('metadata', {purchaseId: 'purchase-1'})).ok, 'fixture purchase was read');
+    }
+    const location = first ? await request('backup-location-save', {label: 'Inspected fixture'}) :
+      (await request('backup-locations')).find(x => x.label === 'Inspected fixture');
+    const expected = async () => (await request('backup-expected', {locationId: location.id, expectedAccount: ACCOUNT})).files.find(f => f.fileName === 'prose.epub');
+    const complete = async (fill, level) => {
+      await manager.showView('backup');
+      document.querySelector('[data-backup-mode="update"]').click();
+      await backupView().loadLocations(location.id);
+      el('dl-backup-level').value = level;
+      const meta = await expected(), path = meta.paths[0].path, root = path.split('/')[0];
+      const file = new File([new Uint8Array(meta.expectedSize).fill(fill)], meta.fileName, {lastModified: 1700000000000});
+      await backupView().runWith({kind: 'input', root, entries: [{path, size: file.size, lastModified: file.lastModified}], complete: true, errors: 0,
+        file: async p => p === path ? file : null}, location.id);
+      return backupView().review.rows.find(r => r.fileKey === meta.fileKey);
+    };
+    async function save() {
+      el('dl-backup-apply').click();
+      await until('backup review saved', () => /Saved \d/.test(el('dl-backup-progress').textContent), 16000);
+    }
+    if (first) {
+      const row = await complete(41, 'full');
+      check(row.state === 'mismatch' && row.checksum?.result === 'mismatch' && row.localSize === row.expectedSize, 'Full check identified different bytes at the same size');
+      const keep = [...el('dl-backup-review-list').querySelectorAll('button')].find(b => b.textContent === 'Keep this inspected copy');
+      check(keep, 'the mismatch offers the explicit keep action');
+      const confirm = window.confirm;
+      try { window.confirm = () => true; keep.click(); }
+      finally { window.confirm = confirm; }
+      await until('the review displays acceptance', () => /Kept by you.*differs/.test(el('dl-backup-review-list').textContent), 12000);
+      await save();
+      await until('backup plan action is visible', () => !el('dl-backup-update-plan').hidden, 12000);
+      el('dl-backup-plan').click();
+      const box = await until('kept file is present in the plan', async () => document.querySelector('[data-control="plan/' + (await expected()).fileKey + '"]'), 15000);
+      check(!box.checked && !box.disabled && /select to download another copy/.test(box.closest('.dl-row').textContent), 'kept copy is excluded from the default plan but can be selected explicitly');
+      box.click();
+      check(box.checked, 'the file may be explicitly reselected');
+      return {checks: ['Full checksum check, explicit acceptance, save, and manual replacement selection through the installed Backup UI']};
+    }
+    const saved = (await expected()).previous;
+    check(saved?.acceptedCopy && saved.checksum?.result === 'mismatch', 'the worker restart preserved both the acceptance and the provider mismatch');
+    const quick = await complete(41, 'quick');
+    check(quick.accepted === 'unchecked' && !quick.observedChecksum, 'Quick does not claim that the local checksum was read');
+    await save();
+    const same = await complete(41, 'full');
+    check(same.accepted === 'confirmed' && same.checksum?.result === 'mismatch', 'Full reaffirms the retained digest');
+    await save();
+    const changed = await complete(42, 'full');
+    check(!changed.accepted && changed.state === 'mismatch' && changed.localSize === saved.localSize && changed.localModified === saved.localModified,
+      'Full detects different content even at the same size and modification time');
+    await save();
+    check(!(await expected()).previous.acceptedCopy, 'the changed digest invalidates the saved acceptance');
+    return {checks: ['Acceptance survives a restart, Quick reports no reread, and a fresh Full checksum invalidates a same-size replacement']};
+  }
   if (phase === 'backup-prepare') {
     await seed();
     for (const id of ['purchase-1', 'purchase-2']) check((await request('metadata', { purchaseId: id })).ok, 'details read for ' + id);

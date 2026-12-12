@@ -256,7 +256,7 @@
         h || imported ? { ...v, reason: 'shared-with-another-purchase' } : null : v;
       const category = D.incrementalCategory({ file: { ...D.normalizeFile(f), firstListedAt: f.firstListedAt ?? null }, history: h, imported, verification, open: open.has(f.fileKey), failed: failed.has(f.fileKey),
         purchasedAt: purchased.get(f.purchaseId) ?? null, lastBackupAt, mode: locationId ? 'location' : mode, trustImported });
-      out.set(f.fileKey, { category, include: selected.has(category), newCopy: Boolean(h) && ['missing', 'differs', 'changed'].includes(category), history: h, imported, verification: v });
+      out.set(f.fileKey, { category, include: selected.has(category), newCopy: category === 'accepted-copy' || Boolean(h) && ['missing', 'differs', 'changed'].includes(category), history: h, imported, verification: v });
     }
     return out;
   }
@@ -659,7 +659,7 @@
       if (!clean(label)) throw Error('Name the backup location.');
       if (id === BROWSER_LOCATION) throw Error('The browser download folder cannot be renamed.');
       const record = { id: typeof id === 'string' && /^[A-Za-z0-9-]{8,64}$/u.test(id) ? id : crypto.randomUUID(), label: clean(label), kind: 'selected-folder', rootName: clean(rootName) || null, createdAt: new Date().toISOString() };
-      await db.tx(['locations'], 'readwrite', async t => { const prior = await t.get('locations', record.id); await t.put('locations', { ...record, createdAt: prior?.createdAt ?? record.createdAt }); });
+      await db.tx(['locations'], 'readwrite', async t => { const prior = await t.get('locations', record.id); if (id && !prior) throw Error('This backup location was removed. Add it again as a new location.'); await t.put('locations', { ...record, createdAt: prior?.createdAt ?? record.createdAt }); });
       return record;
     },
     async 'backup-location-remove'({ db }, { id, expectedAccount }) {
@@ -667,8 +667,9 @@
       if (!accountId || accountId !== expectedAccount) throw Error('The saved account changed. Open the backup view again.');
       if (id === BROWSER_LOCATION || typeof id !== 'string') throw Error('This location cannot be removed.');
       // Removes the location and this account's results for it; files on disk are never touched.
-      return db.tx(['locations', 'verifications'], 'readwrite', async t => {
+      return db.tx(['locations', 'verifications', 'checks'], 'readwrite', async t => {
         let n = 0; for (const v of await t.query('verifications', { prefix: [accountId, id] })) { await t.delete('verifications', [accountId, id, v.fileKey]); n++; }
+        for (const check of await t.query('checks', {index: 'location', prefix: [accountId, id]})) await t.delete('checks', check.id);
         await t.delete('locations', id); return { removed: n };
       });
     },
@@ -718,7 +719,7 @@
         files: files.map(f => ({ fileKey: f.fileKey, purchaseId: f.purchaseId, purchaseTitle: f.purchaseTitle, itemTitle: f.itemTitle, contentType: f.contentType, fileName: f.fileName, format: f.format,
           expectedSize: f.expectedSize, checksums: { md5: f.checksums?.md5 ?? null, sha1: f.checksums?.sha1 ?? null }, supplemental: f.supplemental, wanted: chosen.has(f.fileKey),
           paths: paths.get(f.fileKey) ?? [], names: [history.get(f.fileKey)?.actualName].filter(Boolean), history: history.has(f.fileKey),
-          previous: prior.get(f.fileKey) ?? null }))
+          providerVersion: D.advertisedVersion(f), previous: prior.get(f.fileKey) ?? null }))
       };
     },
     // Records what a check found. Results were reviewed on the page; every file must belong to the
@@ -753,6 +754,8 @@
             (declared?.mode === 'categories' && !declared.categories.includes(f.contentType)))) continue;
           const path = r.relativePath == null ? null : Hy.relativePath(r.relativePath); if (r.relativePath != null && !path) continue;
           const localSize = Number.isSafeInteger(r.localSize) ? r.localSize : null, localModified = Number.isFinite(r.localModified) ? r.localModified : null;
+          const providerVersion = D.advertisedVersion(f);
+          if (r.keepInspected === true && r.providerVersion !== providerVersion) throw Error('Humble’s file information changed. Check the folder again before keeping a copy.');
           const current = r.checksum && ['md5', 'sha1'].includes(r.checksum.algorithm) ? f.checksums?.[r.checksum.algorithm]?.toLowerCase() ?? null : null;
           // A checksum result must be one the provider published for this file, compared with the
           // checksum the provider lists now: a result against an earlier provider version describes
@@ -764,8 +767,17 @@
           if (method === 'reused' && !(continuous && prior?.selectionKey === selection.key && prior.checksum?.result === 'match' && prior.checksum.expected === checksum.expected &&
             prior.relativePath === path && prior.localSize === localSize && prior.localModified === localModified)) { checksum = null; method = null; }
           const earlier = checksum ? null : prior?.checksum?.result === 'match' ? { algorithm: prior.checksum.algorithm, expected: prior.checksum.expected, relativePath: prior.relativePath ?? null, observedAt: prior.observedAt ?? null, method: prior.method ?? 'fresh' } : prior?.earlier ?? null;
+          const observedChecksum = path && r.method !== 'reused' ? D.localChecksum(r.observedChecksum) : null;
+          const previous = prior?.acceptedCopy;
+          let acceptedCopy = previous?.providerVersion === providerVersion && previous.relativePath === path && previous.localSize === localSize &&
+            (!observedChecksum || D.sameLocalChecksum(observedChecksum, previous.checksum)) && checksum?.result !== 'match' ? previous : null;
+          if (r.keepInspected === true && r.state === 'mismatch' && path && localSize > 0 && observedChecksum && checksum?.result !== 'match' &&
+            f.checksums?.[observedChecksum.algorithm]?.toLowerCase() !== observedChecksum.value) {
+            acceptedCopy = {providerVersion, relativePath: path, localSize, checksum: observedChecksum, acceptedAt: at};
+          }
           await t.put('verifications', { accountId, locationId, fileKey: r.fileKey, state: r.state, reason: typeof r.reason === 'string' ? r.reason.slice(0, 40) : null, match: typeof r.match === 'string' ? r.match.slice(0, 40) : null,
             relativePath: path, localSize, localModified,
+            observedChecksum, acceptedCopy,
             size: ['match', 'mismatch', 'unknown'].includes(r.size) ? r.size : 'unknown', expectedSize: f.expectedSize ?? null, checksum, method, earlier,
             selectionKey: selection?.key ?? null, continuity: selection?.continuity ?? 'unknown', coverage: r.state === 'missing' ? 'confirmed' : null,
             providerSignature: D.signature(D.normalizeFile(f)), observedAt: at, checkId: id });

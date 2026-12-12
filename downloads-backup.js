@@ -152,16 +152,20 @@
     const byId = new Map(index.files.map(e => [e.id, e])), computed = new Map(), notes = { changed: 0, unreadable: 0, reused: 0, epub: 0, reuseRefused: false };
     // Which files to read, by level. A requested full check never reuses earlier results.
     const force = level === 'force', wantHash = r => level === 'full' || level === 'force' ? ['located', 'probable', 'needs-checksum', 'ambiguous'].includes(r.state) || r.state === 'mismatch' && r.reason === 'size-differs' : level === 'uncertain' ? ['probable', 'needs-checksum', 'ambiguous'].includes(r.state) : false;
-    const saved = force || !continuous ? new Map() : await checkpoint.load(locationId, selection.key), jobs = [], reuse = [];
+    const saved = force || !continuous ? new Map() : await checkpoint.load(locationId, selection.key), jobs = [], jobsByEntry = new Map(), reuse = [];
     for (const r of result.results.values()) {
-      if (!wantHash(r) || !(r.file.checksums.md5 || r.file.checksums.sha1)) continue;
+      const accepted = r.file.previous?.acceptedCopy;
+      const algorithm = r.file.checksums.md5 ? 'md5' : r.file.checksums.sha1 ? 'sha1' : accepted?.checksum.algorithm;
+      if (!wantHash(r) || !algorithm) continue;
       // A size-only result reads every local file of its size (each file once across all results).
       for (const c of (r.reason === 'size-only' ? r.candidates : r.state === 'ambiguous' ? r.candidates.slice(0, 5) : [r.chosen])) {
         const prev = r.file.previous;
-        if (!force && continuous && prev && B.reusable(prev, c.entry, r.file, { selectionKey: selection.key })) { if (!reuse.some(x => x.entry.id === c.entry.id)) reuse.push({ entry: c.entry, file: r.file, algorithm: prev.checksum.algorithm }); continue; }
-        const cp = saved.get(c.entry.path);
+        if (!accepted && !force && continuous && prev && B.reusable(prev, c.entry, r.file, { selectionKey: selection.key })) { if (!reuse.some(x => x.entry.id === c.entry.id)) reuse.push({ entry: c.entry, file: r.file, algorithm: prev.checksum.algorithm }); continue; }
+        const cp = accepted ? null : saved.get(c.entry.path);
         if (cp && cp.size === c.entry.size && cp.lastModified === c.entry.lastModified) { computed.set(c.entry.id, cp.digests); continue; }
-        if (!jobs.some(j => j.entry.id === c.entry.id)) jobs.push({ entry: c.entry, algorithms: r.file.checksums.md5 ? ['md5'] : ['sha1'] });
+        const job = jobsByEntry.get(c.entry.id);
+        if (!job) { const next = {entry: c.entry, algorithms: [algorithm]}; jobs.push(next); jobsByEntry.set(c.entry.id, next); }
+        else if (!job.algorithms.includes(algorithm)) job.algorithms.push(algorithm);
       }
     }
     // Earlier results are reused only if a fresh sample of those files still matches: the browser
@@ -209,7 +213,13 @@
     const rows = [];
     for (const r of result.results.values()) {
       const resolved = B.resolve(r, computed), c = resolved.chosen, digests = c ? computed.get(c.entry.id) : null;
+      const previous = r.file.previous?.acceptedCopy;
+      const algorithm = r.file.checksums.md5 ? 'md5' : r.file.checksums.sha1 ? 'sha1' : previous?.checksum.algorithm;
+      const observedChecksum = !digests?.reused ? D.localChecksum({algorithm, value: digests?.[algorithm]}) : null;
+      const retained = previous?.providerVersion === r.file.providerVersion && previous.relativePath === c?.entry.path && previous.localSize === c?.entry.size &&
+        (!observedChecksum || D.sameLocalChecksum(previous.checksum, observedChecksum)) && resolved.checksum?.result !== 'match';
       rows.push({ fileKey: r.file.fileKey, purchaseId: r.file.purchaseId, contentType: r.file.contentType, title: r.file.itemTitle, purchase: r.file.purchaseTitle, fileName: r.file.fileName, wanted: r.file.wanted, expectedSize: r.file.expectedSize, history: r.file.history,
+        providerVersion: r.file.providerVersion, checksums: r.file.checksums, observedChecksum, accepted: retained ? observedChecksum ? 'confirmed' : 'unchecked' : null,
         folder: c?.rank === 'path' ? c.folder : null, folderExact: c?.exact ?? null, layout: c?.layout ?? null,
         state: resolved.state, reason: resolved.reason, candidates: r.state === 'ambiguous' ? r.candidates.slice(0, 5).map(x => ({ path: x.entry.path, size: x.entry.size, lastModified: x.entry.lastModified,
           checksum: computed.has(x.entry.id) ? B.checksumResult(r.file, computed.get(x.entry.id)) : null, method: computed.get(x.entry.id)?.reused ? 'reused' : 'fresh' })) : [],
@@ -284,6 +294,16 @@
         b.addEventListener('click', () => { Object.assign(row, { state: 'located', reason: 'user-associated', match: 'user-associated', relativePath: c.path, localSize: c.size, localModified: c.lastModified, size: row.expectedSize == null ? 'unknown' : c.size === row.expectedSize ? 'match' : 'mismatch', checksum: c.checksum?.algorithm ? c.checksum : null, method: c.method }); renderReview(); });
         node.append(b);
       }
+      if (row.state === 'mismatch' && row.relativePath && row.localSize > 0 && row.accepted !== 'confirmed') {
+        const keep = make('button', {type: 'button', className: 'secondary', textContent: 'Keep this inspected copy'});
+        keep.addEventListener('click', async () => {
+          keep.disabled = true;
+          try { await keepInspected(row); }
+          catch (error) { say('dl-backup-progress', error.message); }
+          finally { keep.disabled = false; }
+        });
+        node.append(keep);
+      }
       return node;
     }));
     const pages = $('dl-backup-review-pages'), prev = make('button', { type: 'button', className: 'secondary', textContent: 'Previous', disabled: reviewPage === 0 }), next = make('button', { type: 'button', className: 'secondary', textContent: 'Next', disabled: start + 25 >= list.length });
@@ -296,6 +316,8 @@
   // copy; a file found by name and size only; identical content shared with another purchase; and an
   // older version or another format that is not the file.
   function describe(row) {
+    if (row.accepted === 'confirmed') return 'Kept by you. Size or checksum differs from Humble’s listing.';
+    if (row.accepted === 'unchecked') return 'Previously kept by you. This check did not read the file’s checksum.';
     const sum = row.checksum?.result === 'match' ? ' · checksum ' + row.checksum.algorithm.toUpperCase() + ' matches' + (row.method === 'reused' ? ' (earlier result reused: same folder, size and time; not read again)' : '') : '';
     if (row.state === 'located' && row.checksum?.result === 'match') return 'Verified: this purchase’s copy of Humble’s current file' + (REASON[row.reason] ? ' — ' + REASON[row.reason] : '') + sum;
     if (row.state === 'located') return 'Found by name and size (not verified by checksum)' + (REASON[row.reason] ? ' — ' + REASON[row.reason] : '');
@@ -304,11 +326,35 @@
     if (row.reason === 'other-format') return 'Not found — this folder has the same title in another format';
     return STATE[row.state] + (REASON[row.reason] ? ' — ' + REASON[row.reason] : '') + (row.checksum?.result === 'mismatch' ? ' · checksum differs' : '');
   }
+  async function keepInspected(row) {
+    if (!confirm('Keep this copy after inspecting it? Save the check to remember your choice. The size or checksum discrepancy remains recorded.')) return;
+    const check = review, folder = source, account = M.account();
+    const found = check?.found.find(x => x.fileKey === row.fileKey);
+    if (!found || found.state !== 'mismatch') return;
+    const file = await folder.file(row.relativePath);
+    if (file?.size !== row.localSize || file.lastModified !== row.localModified) throw Error('The file changed. Check the folder again.');
+    const algorithm = row.checksums.md5 ? 'md5' : 'sha1';
+    const reader = A.verifier({workers: 1});
+    let result;
+    try { result = await reader.verify(file, [algorithm]); }
+    finally { reader.close(); }
+    if (review !== check || source !== folder || account !== M.account()) return;
+    const after = await folder.file(row.relativePath);
+    const observedChecksum = result.status === 'complete' ? D.localChecksum({algorithm, value: result.digests?.[algorithm]}) : null;
+    if (!observedChecksum || after?.size !== file.size || after.lastModified !== file.lastModified ||
+        row.observedChecksum && !D.sameLocalChecksum(row.observedChecksum, observedChecksum)) throw Error('The file changed or could not be read. Check the folder again.');
+    if (row.checksums[algorithm]?.toLowerCase() === observedChecksum.value) throw Error('This copy matches Humble’s checksum. Run a Full check to record the match.');
+    const acceptance = {observedChecksum, accepted: 'confirmed', keepInspected: true};
+    Object.assign(found, acceptance);
+    Object.assign(row, acceptance);
+    await renderReview();
+  }
   async function apply() {
     const r = review; if (!r) return;
     const coverage = coverageChoice();
     const results = r.rows.filter(x => x.state !== 'unknown').map(x => ({ fileKey: x.fileKey, state: x.state, reason: x.reason, match: x.match, coverage: x.coverage, relativePath: x.relativePath, localSize: x.localSize, localModified: x.localModified, size: x.size,
-      checksum: x.checksum?.algorithm ? { algorithm: x.checksum.algorithm, result: x.checksum.result, expected: x.checksum.expected } : null, method: x.method }));
+      checksum: x.checksum?.algorithm ? { algorithm: x.checksum.algorithm, result: x.checksum.result, expected: x.checksum.expected } : null,
+      observedChecksum: x.observedChecksum, providerVersion: x.providerVersion, keepInspected: x.keepInspected === true, method: x.method }));
     const counts = results.reduce((o, x) => { o[x.state] = (o[x.state] ?? 0) + 1; return o; }, {});
     let written = 0;
     for (let i = 0; i < results.length || i === 0; i += 5000) {
@@ -334,14 +380,14 @@
     await loadLocations(r.locationId); await summary();
   }
   // ---------------------------------------------------------------- summary and plans
-  const CATEGORY = { satisfied: 'In the backup', 'satisfied-imported': 'Recorded in imported history', missing: 'Missing', changed: 'Changed at Humble since your copy', uncertain: 'Uncertain match',
+  const CATEGORY = { satisfied: 'In the backup', 'accepted-copy': 'Kept by you despite a mismatch', differs: 'Present, but different from Humble’s listing', 'satisfied-imported': 'Recorded in imported history', missing: 'Missing', changed: 'Changed at Humble since your copy', uncertain: 'Needs a file check',
     'needs-verification': 'Recorded as downloaded, not found by a check yet', 'new-purchase': 'Purchased since the last backup', 'newly-listed': 'Listed since the last backup', 'not-recorded': 'No download recorded',
     'failed-before': 'Did not finish before', queued: 'Queued' };
   const locationFor = () => { const l = locations.find(x => x.id === $('dl-backup-location').value); return l?.lastCheck ? l.id : null; };
   async function summary() {
     if (!M.account()) return;
     const s = await M.request('backup-summary', { locationId: locationFor(), trustImported: $('dl-backup-trust').checked, expectedAccount: M.account() });
-    const accounted = (s.categories.satisfied ?? 0) + (s.categories['satisfied-imported'] ?? 0), known = Object.values(s.bytes).reduce((a, b) => a + b, 0), knownAccounted = (s.bytes.satisfied ?? 0) + (s.bytes['satisfied-imported'] ?? 0);
+    const accounted = (s.categories.satisfied ?? 0) + (s.categories['satisfied-imported'] ?? 0) + (s.categories['accepted-copy'] ?? 0), known = Object.values(s.bytes).reduce((a, b) => a + b, 0), knownAccounted = (s.bytes.satisfied ?? 0) + (s.bytes['satisfied-imported'] ?? 0) + (s.bytes['accepted-copy'] ?? 0);
     const pct = (a, b) => b ? Math.min(accounted < s.files ? 99.9 : 100, Math.floor(1000 * a / b) / 10) : 0;
     say('dl-backup-summary', (locationFor() ? 'For the checked location' : 'From this browser’s download history') + ', whole library: ' + plural(s.files, 'file') + ' in your preferred formats (' + n(s.excludedByFormat) + ' other formats not counted). ' +
       pct(accounted, s.files) + '% of files and ' + pct(knownAccounted, known) + '% of known size accounted for; ' + pct(s.evidence.checksumVerified, s.files) + '% confirmed by checksum' + (s.unknownSize ? '; ' + plural(s.unknownSize, 'file') + ' of unknown size' : '') + '.');

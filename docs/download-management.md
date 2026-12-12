@@ -77,6 +77,11 @@ to you.
 3. Review the results before saving them: files found, confirmed by checksum, missing,
    different, or uncertain. Choose the right file where several could match. Incomplete
    downloads such as `.part` files never count.
+   For a differing file you inspected and want to retain, choose **Keep this inspected copy**
+   and then **Save these results**. The manager reads that copy’s checksum and keeps the mismatch
+   visible. The decision is tied to the checked location, local contents, and Humble’s listed
+   version. A Quick check that does not reread the checksum shows the earlier decision as unchecked.
+   A Full check rereads it and stops applying the choice when the file or Humble’s listing changes.
 4. The summary shows how much of your library the checked location holds. **Review backup
    plan** then downloads only what you choose: new files, files missing from the checked
    folder, files Humble changed since your copy (saved beside the old one), or files that did
@@ -87,6 +92,8 @@ to you.
 sign-in details or browser paths. **Import download history** on another browser or computer
 records it as history from elsewhere. It never proves the files are on that computer: check a
 folder to confirm them. Only history of the same Humble account can be imported.
+The export records that you chose to keep a differing copy. It carries no authority to accept
+another copy. Select an accepted file individually in the backup plan to download a new copy.
 
 Download records and saved ownership are separate. Switching or clearing the library does
 not clear completion history. The engine rechecks the active account and current entitlement

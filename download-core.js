@@ -53,6 +53,14 @@
   // What identifies the provider's current version of a file, when the provider says. A changed
   // signature means a re-upload, so an earlier completion no longer covers it.
   const signature = f => f.checksums?.md5 ? 'md5:' + f.checksums.md5 : f.checksums?.sha1 ? 'sha1:' + f.checksums.sha1 : f.expectedSize !== null && f.expectedSize !== undefined ? 'size:' + f.expectedSize : null;
+  const advertisedVersion = f => JSON.stringify([f.expectedSize ?? null, f.checksums?.md5 ?? null, f.checksums?.sha1 ?? null]);
+  function localChecksum(value) {
+    const format = value?.algorithm === 'md5' ? /^[a-f0-9]{32}$/iu : value?.algorithm === 'sha1' ? /^[a-f0-9]{40}$/iu : null;
+    return typeof value?.value === 'string' && format?.test(value.value) ? {algorithm: value.algorithm, value: value.value.toLowerCase()} : null;
+  }
+  function sameLocalChecksum(a, b) {
+    return Boolean(a && b && a.algorithm === b.algorithm && a.value === b.value);
+  }
 
   // ---------------------------------------------------------------- planning
   // Deterministic and side-effect free: planning never starts a download.
@@ -152,16 +160,17 @@
   // downloaded again: these categories are not selected by default, and can be chosen like any other.
   function incrementalCategory({ file, history = null, imported = null, verification = null, open = false, failed = false, purchasedAt = null, lastBackupAt = null, mode = 'record', trustImported = false, equivalent = false }) {
     if (open) return 'queued';
+    const v = mode === 'location' ? verification : null;
+    if (v?.acceptedCopy && v.acceptedCopy.providerVersion === advertisedVersion(file) && v.relativePath === v.acceptedCopy.relativePath) {
+      if (v.state === 'mismatch' && sameLocalChecksum(v.observedChecksum, v.acceptedCopy.checksum)) return 'accepted-copy';
+      if (!v.observedChecksum) return 'uncertain';
+    }
     const prior = history ?? (imported?.completion ? { signature: imported.completion.signature, intendedName: imported.fileName, expectedSize: imported.expectedSize } : null);
     if (providerChange(prior, file) === 'content-changed') return 'changed';
     if (mode === 'location') {
-      const v = verification;
       if (v?.state === 'located' && v.providerSignature && v.providerSignature !== signature(file) && providerChange({ signature: v.providerSignature, expectedSize: v.expectedSize }, file) === 'content-changed') return 'changed';
       if (v?.state === 'located') return 'satisfied';
-      // A copy whose size differs from Humble's listing. If it has exactly the size Humble served when
-      // this browser downloaded the file, it is that served version (Humble's listed size is out of
-      // date); otherwise it differs, which is not the same as missing.
-      if (v?.state === 'mismatch') return history?.sizeCheck === 'differs-from-expected' && history.bytes != null && v.localSize === history.bytes ? 'satisfied' : 'differs';
+      if (v?.state === 'mismatch') return 'differs';
       // Missing means downloaded before (here or elsewhere) and not in the folder now; a file never
       // downloaded is simply not in the backup yet.
       // A missing result counts only inside coverage the person confirmed; an older result without it is no evidence.
@@ -1031,7 +1040,7 @@
   }
 
   global.LibraryDownloads = Object.freeze({
-    activitySummary, waitDetail, hash, segment, fileName, joinPath, validRelativePath, normalizeFile, signature, plan, policyOf, chooseForItem, formatBytes, urlDigest, providerChange, incrementalCategory, INCLUDE,
+    activitySummary, waitDetail, hash, segment, fileName, joinPath, validRelativePath, normalizeFile, signature, advertisedVersion, localChecksum, sameLocalChecksum, plan, policyOf, chooseForItem, formatBytes, urlDigest, providerChange, incrementalCategory, INCLUDE,
     createEngine, DEFAULT_POLICY, EDITIONS, STATES, OPEN, TRANSITIONS, INTERRUPT, LIMITS, DEFAULTS, redact
   });
 })(globalThis);
