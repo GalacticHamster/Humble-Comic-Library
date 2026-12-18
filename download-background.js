@@ -78,7 +78,14 @@
   async function migrate({ db, engine }) {
     try { migration = await M.migrate({ area, db, provider: H.PROVIDER }); }
     catch (error) { migration = { state: 'error', error: D.redact(error?.message ?? error) }; }
-    engine.setDownloads(migration.state === 'done' && await optedIn() && await hasDownloadPermission() ? chrome.downloads : null);
+    const enabled = migration.state === 'done' && await optedIn(), allowed = enabled && await hasDownloadPermission();
+    engine.setDownloads(allowed ? chrome.downloads : null);
+    // Work left running or waiting without the permission (removed while the background was not
+    // running, so no removal event arrived) is held as on removal, never shown as progressing.
+    if (enabled && !allowed) {
+      const { counts } = await engine.status({ states: [], limit: 0 });
+      if (['downloading', 'starting', 'signing', 'queued', 'retry-wait'].some(k => counts[k] > 0)) await engine.command('pause-all', [], { holdWaiting: true });
+    }
     if (migration.state === 'done') engine.pump();
   }
 

@@ -806,6 +806,8 @@
           if (op === 'pause-all' && options.holdWaiting && active) {
             for (const s of await t.query('sessions', { index: 'account', prefix: [active] })) {
               if (s.status !== 'active') continue;
+              // A group whose files have all finished has nothing to hold.
+              if (!(await t.query('queue', { index: 'session', prefix: [s.id] })).some(it => OPEN.includes(it.state))) continue;
               await t.put('sessions', { ...s, status: 'held', held: { reason: 'permission-revoked', at: stamp() } });
             }
           } else if (op === 'pause-all') {

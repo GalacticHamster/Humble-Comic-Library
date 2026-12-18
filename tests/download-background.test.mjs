@@ -761,6 +761,24 @@ test('startup progress: only the Humble tab can report a stage, and the manager 
   assert(!JSON.stringify(p).includes('SECRET'), 'only the stage and counts are kept');
 });
 
+test('permission missing when the background starts: unfinished work is held, finished groups are not', async () => {
+  const b = await background();
+  const plan = await b.request('plan', {purchaseIds: IDS, policy: {}, expectedAccount: ACCOUNT});
+  const [a, c] = plan.entries.filter(e => e.include);
+  const done = await b.request('enqueue', {purchaseIds: IDS, policy: {}, fileKeys: [a.fileKey], stamp: plan.stamp, expectedAccount: ACCOUNT});
+  const plan2 = await b.request('plan', {purchaseIds: IDS, policy: {}, expectedAccount: ACCOUNT});
+  const open = await b.request('enqueue', {purchaseIds: IDS, policy: {}, fileKeys: [c.fileKey], stamp: plan2.stamp, expectedAccount: ACCOUNT}); await settle();
+  // The first group finished before the browser closed.
+  await b.db.tx(['queue'], 'readwrite', async t => { for (const it of await t.query('queue', {index: 'session', prefix: [done.sessionId]})) await t.put('queue', {...it, state: 'completed', completedAt: '2026-11-05T00:00:00.000Z'}); });
+  const restarted = await background({db: b.db, downloadPermission: false}); await settle();
+  const s = await restarted.request('state');
+  assert.equal(s.permission, false); assert.equal(s.paused, true);
+  const sessions = copy(await restarted.request('sessions'));
+  assert.equal(sessions.find(x => x.id === open.sessionId)?.held?.reason, 'permission-revoked', JSON.stringify(sessions));
+  assert.equal(sessions.find(x => x.id === done.sessionId)?.held ?? null, null, 'a finished group is not counted as held');
+  assert.equal(s.heldSessions, 1);
+});
+
 test('a cached downloads namespace does not grant or restore permission after revocation', async () => {
   const b = await background({downloadPermission: false});
   assert.ok(b.context.chrome.downloads);
