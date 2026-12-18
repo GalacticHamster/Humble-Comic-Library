@@ -37,7 +37,8 @@ continue transfers it already started. Regranting permission leaves held work fo
    links to **History**. Reviewing the same selection again creates no duplicate queue entries.
 4. **Start selected downloads** requests the browser's optional permission on first use.
    Browsing saved inventory and preferences remains available without permission. Allowing
-   permission does not by itself queue files. Removing permission holds pending work.
+   permission does not by itself queue files. Removing permission holds groups with unfinished
+   work; if the permission is already missing when the background starts, the same hold applies.
    Native transfers may continue in the browser while the extension cannot monitor them.
    If existing work is globally paused, starting a reviewed plan runs that plan alone.
    The plan shows any sign-in, account, permission, or safety hold that needs attention.
@@ -240,6 +241,11 @@ determines which plans and records can be used.
   purchases the default skips only identically named bundles with complete matching inventories
   of items, formats, sizes and provider checksums. Incomplete listings, different tiers and changed
   files remain separate. Matching files in unrelated bundles keep independent destinations.
+  Of identical purchases, the plan keeps the one whose files are already present: recorded
+  downloads, or copies verified in the checked folder, where content confirmed by checksum but
+  shared by the purchases' common folder counts for the purchase that recorded downloading it.
+  Its updates and repairs are planned there, and the other purchases are skipped as copies. Only
+  when no purchase has present files does the order of purchase identifiers decide.
 - Paths are relative to the browser's download folder. The organization policy offers
   `type-bundle`, `bundle`, `year-type-bundle`, `type-bundle-title` and `type` layouts.
   It supports a configurable root, compact, underscore, hyphen and readable bundle styles,
@@ -515,7 +521,9 @@ file. For one provider file and one local file, in decreasing strength:
 1. **Expected path**: the local path ends with the file's expected purchase folder and name under
    the saved organization, any preset (including the reference-compatible one, also with the
    historical order's bundle name when it differs), or a path this browser recorded; and the size
-   agrees or is unknown. A name the browser recorded counts the same.
+   agrees or is unknown. A name the browser recorded counts the same. With several copies there (a
+   repair saved beside a damaged copy under a browser-numbered name), a full check reads up to five
+   and a copy matching the published checksum decides.
 
    Folders compare without a leading date (`YYMMDD_`, `YYYYMMDD_`, `YYYY-MM-DD_`, the
    older tool's `000000_`, or none), so a missing or different date does not hide a purchase's
@@ -704,6 +712,13 @@ backup size divided by the measured throughput and the disk's read speed, whiche
   records, verification results, limits and held work are unchanged, and nothing starts.
 - Firefox lists no download history after a full restart in the measured configuration.
 - Firefox has no directory picker; each check needs a new folder selection.
+- Firefox keeps the size and modification time a file had when the folder was chosen, but reads
+  its current bytes. Reads stop at the chosen size: an append is not seen, a shorter file gives a
+  short read (reported as changed while being read), and a same-size change made after the folder
+  was chosen is read as it is now and recorded with the chosen size and time. No browser interface
+  reports that change. Firefox never reuses earlier checksums (it keeps no folder handle), and a
+  later check sees the new size or time. Chrome refuses to read a file that changed after it was
+  chosen and reports it as changed.
 - A kept Chrome handle may need a renewed permission after a restart.
 - Symbolic links and junctions: in the measured Chrome and Firefox listings, a junction inside
   the selected folder pointing outside it was not followed. Browsers do not report whether an
