@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.1
+
+Download Manager beta maintenance:
+
+- When you own the same bundle more than once, plans still download it once, and now keep the copy you already downloaded. Humble's updated files and repairs for that copy are planned instead of being skipped in favor of a copy you never downloaded. In a backup folder shared by both purchases, an Update no longer downloads the whole bundle again.
+- A Full backup check reads every copy of a file in its expected folder, so a repaired copy saved beside a damaged one counts as verified.
+- If the download permission is missing when the browser starts, unfinished downloads are held for review instead of appearing in progress. Removing the permission holds only groups with unfinished files, so the held count no longer includes finished groups.
+
+No saved data changes on upgrade; the Download Manager keeps its existing on or off choice.
+
 ## 1.2.0
 
 - **Download Manager beta.** Open it from the toolbar or Library and choose **Enable Download Manager**. Review downloads for a file, title, purchase, or selection. Choose format preferences and folder layouts, track queued work, and check an existing backup. The browser asks for download permission when you start transfers. Existing ownership and purchase data do not require the beta or this permission.
