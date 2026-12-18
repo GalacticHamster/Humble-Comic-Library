@@ -158,7 +158,7 @@
       const algorithm = r.file.checksums.md5 ? 'md5' : r.file.checksums.sha1 ? 'sha1' : accepted?.checksum.algorithm;
       if (!wantHash(r) || !algorithm) continue;
       // A size-only result reads every local file of its size (each file once across all results).
-      for (const c of (r.reason === 'size-only' ? r.candidates : r.state === 'ambiguous' ? r.candidates.slice(0, 5) : [r.chosen])) {
+      for (const c of B.toHash(r)) {
         const prev = r.file.previous;
         if (!accepted && !force && continuous && prev && B.reusable(prev, c.entry, r.file, { selectionKey: selection.key })) { if (!reuse.some(x => x.entry.id === c.entry.id)) reuse.push({ entry: c.entry, file: r.file, algorithm: prev.checksum.algorithm }); continue; }
         const cp = accepted ? null : saved.get(c.entry.path);

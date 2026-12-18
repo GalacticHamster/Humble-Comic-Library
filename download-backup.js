@@ -244,6 +244,15 @@
     }
     return { algorithm: null, result: 'unavailable' };
   }
+  // The local files a checksum read covers for one result: every size-only candidate; up to five of an
+  // ambiguous result or of several copies at the expected place (a damaged copy there never hides a
+  // good one beside it, such as a repair the browser saved under a numbered name); otherwise the chosen file.
+  function toHash(r) {
+    if (r.reason === 'size-only') return r.candidates;
+    if (r.state === 'ambiguous') return r.candidates.slice(0, 5);
+    if (r.reason === 'several-copies') return r.candidates.filter(c => c.rank === 'path').slice(0, 5);
+    return r.chosen ? [r.chosen] : [];
+  }
   // Resolves a result after checksums were computed for some of its candidates (entryId -> digests).
   // A matching checksum proves the content. It makes the file this purchase's own copy only when no
   // other provider file claims that local file; identical content shared with another purchase (a
@@ -354,5 +363,5 @@
     return s;
   }
 
-  global.LibraryDownloadBackup = Object.freeze({ IGNORED_FOLDERS, COVERAGE_MODES, folderKey, normalizeCoverage, applyCoverage, recognizedFolders, segments, incomplete, buildIndex, prepare, alignment, scopeOf, match, checksumResult, resolve, looksLikeEpub, reusable, summarize, RANK });
+  global.LibraryDownloadBackup = Object.freeze({ IGNORED_FOLDERS, COVERAGE_MODES, folderKey, normalizeCoverage, applyCoverage, recognizedFolders, segments, incomplete, buildIndex, prepare, alignment, scopeOf, match, checksumResult, toHash, resolve, looksLikeEpub, reusable, summarize, RANK });
 })(globalThis);
