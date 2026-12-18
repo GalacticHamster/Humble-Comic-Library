@@ -18,7 +18,8 @@ const obs = (nativeId, title, parentId, parentTitle, formats) => ({scope: SCOPE,
 // sources: file -> replacement text (negative controls run an altered copy of one module).
 // state: extra saved library state (historical orders, titles) merged into the default.
 // campaigns: rows of a synthetic campaign index in place of the packaged one (default: none).
-export async function background({sources = {}, state = {}, campaigns = [], downloadPermission = true} = {}) {
+// db: the memory store of an earlier instance (a restarted background keeps its records).
+export async function background({sources = {}, state = {}, campaigns = [], downloadPermission = true, db: earlier = null} = {}) {
   sources = {'campaign-index.js': `globalThis.HumbleCampaignIndex = Object.freeze({format: 1, builtAt: '2026-12-01', observed: {all: [], live: []}, campaigns: ${JSON.stringify(campaigns)}});`, ...sources};
   let stored = {humbleAccountId: ACCOUNT, humbleProfileLabel: '', hclDownloadsExperimental: true,
     libraryEntitlements: {version: 1, scopes: [{...SCOPE, localAccountId: ACCOUNT, profileLabel: '', lastScan: null, sync: null,
@@ -39,7 +40,7 @@ export async function background({sources = {}, state = {}, campaigns = [], down
   for (const f of FILES) {
     vm.runInContext(sources[f] ?? fs.readFileSync(new URL('../' + f, import.meta.url), 'utf8'), context, {filename: f});
     // The background opens the memory store in place of IndexedDB.
-    if (f === 'download-store.js') { const S = context.LibraryDownloadStore, db = S.memory(); context.LibraryDownloadStore = {...S, indexedDB: async () => db, clearBackupHandles: async () => { handlesCleared++; }}; context.testDb = db; }
+    if (f === 'download-store.js') { const S = context.LibraryDownloadStore, db = earlier ?? S.memory(); context.LibraryDownloadStore = {...S, indexedDB: async () => db, clearBackupHandles: async () => { handlesCleared++; }}; context.testDb = db; }
   }
   const service = await context.HumbleDownloadService.ready, db = context.testDb, D = context.LibraryDownloads;
   // Verified files, as discovery would admit them.
@@ -601,6 +602,69 @@ test('later plans can use a complete equivalent purchase without writing fictiti
   assert.equal(update.duplicatePurchases[0].representative, 'purchase-1', 'the checked folder supplies its own evidence');
   assert.equal((await b.db.tx(['verifications'], 'readonly', t => t.query('verifications'))).length, 2);
   assert.equal((await b.db.tx(['history'], 'readonly', t => t.query('history'))).length, 2);
+});
+
+// The downloaded purchase deliberately sorts after the never-downloaded repeat purchase, so a choice
+// by identifier alone would pick the wrong one.
+const copyFiles = b => b.files.filter(f => f.purchaseId === 'purchase-1').map(f => ({...f, fileKey: f.fileKey + '-copy', purchaseId: 'purchase-copy', itemId: f.itemId + '-copy'}));
+async function downloadedCopy(b) {
+  await b.db.tx(['history'], 'readwrite', async t => {
+    for (const f of copyFiles(b)) t.put('history', {accountId: ACCOUNT, fileKey: f.fileKey, purchaseId: f.purchaseId, completedAt: '2026-11-03T00:00:00.000Z', signature: b.D.signature(f), intendedName: f.fileName, expectedSize: f.expectedSize});
+  });
+}
+// The provider replaced one title's file in the bundle: both purchases list the new version.
+async function reupload(b, item = 'item-1') {
+  await b.db.tx(['files'], 'readwrite', async t => {
+    for (const key of [b.files.find(f => f.itemId === item).fileKey, b.files.find(f => f.itemId === item).fileKey + '-copy']) {
+      const f = await t.get('files', [ACCOUNT, key]); await t.put('files', {...f, expectedSize: f.expectedSize + 7, checksums: {md5: 'c'.repeat(32)}});
+    }
+  });
+}
+async function checked(b, results) {
+  await b.db.tx(['checks', 'verifications'], 'readwrite', async t => {
+    await t.put('checks', {id: 'latest', accountId: ACCOUNT, locationId: 'browser-downloads', startedAt: '2026-11-04T00:00:00.000Z', finishedAt: '2026-11-04T00:01:00.000Z', complete: true, coverage: {mode: 'complete'}});
+    for (const [fileKey, v] of results) await t.put('verifications', {accountId: ACCOUNT, locationId: 'browser-downloads', fileKey, checkId: 'latest', ...v});
+  });
+}
+const included = plan => plan.entries.filter(e => e.include).map(e => [e.purchaseId, e.fileName, e.status]).sort();
+
+test('repeat purchases: a provider update of the downloaded purchase is planned there, and the repeat copy is skipped', async () => {
+  const b = await repeatedBundle();
+  await downloadedCopy(b); await reupload(b);
+  const plan = await b.request('plan', repeatPlan);
+  assert.equal(plan.duplicatePurchases.length, 1);
+  assert.equal(plan.duplicatePurchases[0].representative, 'purchase-copy', 'the purchase with recorded downloads is kept');
+  assert.deepEqual(copy(included(plan)), [['purchase-copy', 'prose.epub', plan.entries.find(e => e.purchaseId === 'purchase-copy' && e.fileName === 'prose.epub').status]]);
+  assert.ok(plan.entries.filter(e => e.purchaseId === 'purchase-1').every(e => e.status === 'identical-bundle-copy' && !e.include));
+  const update = await b.request('plan', {...repeatPlan, incremental: {include: ['new', 'updates']}});
+  assert.equal(update.duplicatePurchases[0]?.representative, 'purchase-copy');
+  assert.deepEqual(copy(included(update)), [['purchase-copy', 'prose.epub', 'changed']], 'the update is never hidden behind the repeat purchase');
+});
+
+test('repeat purchases in one undated shared folder: confirmed shared copies keep the repeat purchase out of an Update', async () => {
+  const b = await repeatedBundle();
+  await downloadedCopy(b);
+  const shared = f => ({state: 'ambiguous', reason: 'content-confirmed-shared', relativePath: 'Shelf/' + f.fileName, checksum: {algorithm: 'md5', result: 'match', expected: f.checksums.md5}});
+  await checked(b, [...b.files.filter(f => f.purchaseId === 'purchase-1'), ...copyFiles(b)].map(f => [f.fileKey, shared(f)]));
+  const update = await b.request('plan', {...repeatPlan, incremental: {locationId: 'browser-downloads', include: ['new', 'repair', 'replace', 'updates']}});
+  assert.deepEqual(copy(included(update)), [], 'nothing is downloaded again: ' + JSON.stringify(update.entries.map(e => [e.purchaseId, e.status])));
+  assert.equal(update.duplicatePurchases[0]?.representative, 'purchase-copy');
+  // A provider update since: the downloaded purchase gets it, the repeat purchase is still skipped.
+  await reupload(b);
+  const changed = await b.request('plan', {...repeatPlan, incremental: {locationId: 'browser-downloads', include: ['new', 'repair', 'replace', 'updates']}});
+  assert.deepEqual(copy(included(changed)), [['purchase-copy', 'prose.epub', 'changed']]);
+  assert.equal(changed.duplicatePurchases[0]?.representative, 'purchase-copy');
+});
+
+test('repeat purchases: a damaged copy of the downloaded purchase is repaired there, never suppressed', async () => {
+  const b = await repeatedBundle();
+  await downloadedCopy(b);
+  const [prose, comic] = copyFiles(b);
+  await checked(b, [[prose.fileKey, {state: 'mismatch', reason: 'checksum-differs', relativePath: 'Shelf/' + prose.fileName, checksum: {algorithm: 'md5', result: 'mismatch', expected: prose.checksums.md5}}],
+    [comic.fileKey, {state: 'located', reason: 'expected-path', relativePath: 'Shelf/' + comic.fileName, checksum: {algorithm: 'md5', result: 'match', expected: comic.checksums.md5}}]]);
+  const update = await b.request('plan', {...repeatPlan, incremental: {locationId: 'browser-downloads', include: ['new', 'replace']}});
+  assert.equal(update.duplicatePurchases[0]?.representative, 'purchase-copy');
+  assert.deepEqual(copy(included(update)), [['purchase-copy', 'prose.epub', 'differs']]);
 });
 
 test('flat paths survive separately planned purchases and backup lookup', async () => {

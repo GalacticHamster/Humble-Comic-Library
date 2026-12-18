@@ -341,25 +341,38 @@
     if (!groupsWithChoice.length) return [];
     const files = groupsWithChoice.flatMap(g => g.flatMap(p => p.files));
     const keys = files.map(f => f.fileKey);
-    const history = locationId ? new Map() : await engine.historyFor(inv.accountId, keys);
-    const verified = locationId ? await db.tx(['verifications', 'checks'], 'readonly', async t => {
+    const history = await engine.historyFor(inv.accountId, keys);
+    // A checked folder supplies its own evidence: copies located there, and content confirmed there by
+    // checksum but shared by the repeat purchases' common folder, which counts for the purchase that
+    // recorded downloading it (here or by imported same-account history).
+    const evidence = locationId ? await db.tx(['verifications', 'checks', 'imports'], 'readonly', async t => {
       const check = (await t.query('checks', { index: 'location', prefix: [inv.accountId, locationId], reverse: true, limit: 1 }))[0];
-      return new Set(check ? (await t.query('verifications', { prefix: [inv.accountId, locationId] }))
-        .filter(v => v.checkId === check.id && v.state === 'located' && v.checksum?.result === 'match')
-        .map(v => JSON.stringify([v.fileKey, v.checksum.algorithm, v.checksum.expected])) : []);
-    }) : new Set();
-    const isComplete = f => locationId ? Object.entries(f.checksums).some(([a, digest]) => verified.has(JSON.stringify([f.fileKey, a, digest])))
-      : history.get(f.fileKey)?.signature === D.signature(f) && history.get(f.fileKey)?.sizeCheck !== 'differs-from-expected';
+      const verified = new Set(), shared = new Set(), imported = new Set();
+      if (check) for (const v of await t.query('verifications', { prefix: [inv.accountId, locationId] })) {
+        if (v.checkId !== check.id || v.checksum?.result !== 'match') continue;
+        const key = JSON.stringify([v.fileKey, v.checksum.algorithm, v.checksum.expected]);
+        if (v.state === 'located') verified.add(key);
+        else if (v.state === 'ambiguous' && v.reason === 'content-confirmed-shared') shared.add(key);
+      }
+      for (const k of keys) if ((await t.query('imports', { prefix: [inv.accountId, k] })).some(i => i.association === 'same-account' && i.record?.completion)) imported.add(k);
+      return { verified, shared, imported };
+    }) : null;
+    const isComplete = f => evidence ? Object.entries(f.checksums).some(([a, digest]) => {
+      const key = JSON.stringify([f.fileKey, a, digest]);
+      return evidence.verified.has(key) || evidence.shared.has(key) && (history.has(f.fileKey) || evidence.imported.has(f.fileKey));
+    }) : history.get(f.fileKey)?.signature === D.signature(f) && history.get(f.fileKey)?.sizeCheck !== 'differs-from-expected';
     const exclusions = [];
     for (const group of groupsWithChoice) {
       // Every member already has the exact same full inventory. Compare the union of the requested
       // file facts against a candidate already present, or require its own plan to cover the union.
+      // The purchase whose copies are already present is kept, so its planned updates and repairs
+      // are never skipped in favor of a repeat purchase that was never downloaded.
       const needed = new Set(group.flatMap(p => p.rows.filter(r => r.include).map(r => logicalFile(r.file))));
       const ranked = group.map(p => {
         const done = new Set(p.files.filter(isComplete).map(logicalFile));
         const chosen = new Set(p.rows.filter(r => r.include).map(r => logicalFile(r.file)));
-        return { ...p, complete: [...needed].every(k => done.has(k)), covers: [...needed].every(k => done.has(k) || chosen.has(k)) };
-      }).filter(p => p.covers).sort((a, b) => Number(b.complete) - Number(a.complete) || a.id.localeCompare(b.id));
+        return { ...p, present: done.size, complete: [...needed].every(k => done.has(k)), covers: [...needed].every(k => done.has(k) || chosen.has(k)) };
+      }).filter(p => p.covers).sort((a, b) => Number(b.complete) - Number(a.complete) || b.present - a.present || a.id.localeCompare(b.id));
       const representative = ranked[0];
       if (!representative) continue;
       for (const p of group) {
