@@ -223,6 +223,54 @@ test('a provider hold cannot repeat without limit for one file', async () => {
   for (let n = 0; n < 10; n++) { await s.engine.unblock(['provider-unavailable']); await settle(); }
   assert.equal(s.acquired.length, 4); assert.equal((await states(s.engine))['item-1'], 'failed');
 });
+// item-1's link is refused (a provider-wide hold); item-2's link, requested beside it, arrives once the
+// hold has begun and cannot be used.
+const stored = async (db, n) => (await db.tx(['queue'], 'readonly', t => t.query('queue', {}))).find(i => i.fileKey === file(n).fileKey);
+const heldBeside = (code = 'incompatible') => async item => {
+  if (item.file.itemId === 'item-1') return {ok: false, code};
+  await settle(5); return null;
+};
+test('a link that another file’s provider-wide hold prevents using does not use up the file’s attempts', async () => {
+  const s = setup({settings: {concurrency: 2}, results: heldBeside()});
+  await s.engine.enqueue([1, 2].map(n => entry(file(n)))); await settle();
+  for (let n = 0; n < 6; n++) { await s.engine.retryBlock('incompatible', ACCOUNT); await settle(); }
+  let it = await stored(s.db, 2);
+  assert.equal(it.state, 'queued', 'still waiting, not failed after more rounds than its attempts');
+  assert.equal(it.signings, 0); assert.equal(it.holds, 7);
+  assert.equal((await s.engine.status()).blocked?.reason, 'incompatible');
+  // Once the hold clears, the file downloads normally.
+  const s2 = setup({db: s.db, api: s.api, settings: {concurrency: 2}, results: item => item.file.itemId === 'item-1' ? {ok: false, code: 'not-entitled'} : null});
+  await s2.engine.retryBlock('incompatible', ACCOUNT); await settle();
+  it = (await items(s2.engine)).find(i => i.fileKey === file(2).fileKey);
+  assert.equal(it.state, 'downloading'); assert.equal(downloadsStarted(s.api), 1);
+});
+test('links held beside another file stay bounded by the hold limit, and a cooldown counts the same way', async () => {
+  const s = setup({settings: {concurrency: 2, maxHolds: 3}, results: heldBeside()});
+  await s.engine.enqueue([1, 2].map(n => entry(file(n)))); await settle();
+  for (let n = 0; n < 10; n++) { await s.engine.retryBlock('incompatible', ACCOUNT); await settle(); }
+  const it = (await items(s.engine)).find(i => i.fileKey === file(2).fileKey);
+  assert.equal(it.state, 'failed'); assert.equal(it.error, 'incompatible');
+  assert.ok(s.acquired.filter(i => i.file.itemId === 'item-2').length <= 4, 'no more link requests than the hold limit allows');
+  assert.equal(downloadsStarted(s.api), 0);
+  // A rate limit on item-1 starts a cooldown while item-2's link is outstanding.
+  const r = setup({settings: {concurrency: 2}, results: heldBeside('rate-limited')});
+  await r.engine.enqueue([1, 2].map(n => entry(file(n)))); await settle();
+  const two = await stored(r.db, 2);
+  assert.equal(two.state, 'queued'); assert.equal(two.signings, 0); assert.equal(two.holds, 1);
+  assert.equal(downloadsStarted(r.api), 0, 'nothing starts during the cooldown');
+});
+test('a link that arrives after the work was paused is kept for later without using an attempt', async () => {
+  let release;
+  const gate = new Promise(r => { release = r; });
+  const s = setup({results: async () => { await gate; return null; }});
+  await s.engine.enqueue([entry(file(1))]); await settle();
+  await s.engine.command('pause-all'); release(); await settle();
+  const it = await stored(s.db, 1);
+  assert.equal(it.state, 'queued'); assert.equal(it.signings, 0); assert.equal(it.holds, 0);
+  assert.equal(downloadsStarted(s.api), 0);
+  s.engine.command('resume-all'); await settle();
+  assert.equal((await items(s.engine))[0].state, 'downloading');
+});
 test('rate limits, transient failures, bounded retries and partial failure', async () => {
   const s = setup({settings: {concurrency: 3, backoffMs: [1000, 2000, 4000], maxAttempts: 3}, results: item => item.file.itemId === 'item-2' ? {ok: false, code: 'transient'} : item.file.itemId === 'item-3' ? {ok: false, code: 'not-entitled'} : null});
   await s.engine.enqueue([1, 2, 3, 4].map(n => entry(file(n)))); await settle();

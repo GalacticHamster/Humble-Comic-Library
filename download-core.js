@@ -521,7 +521,13 @@
         if (!it || it.state !== 'signing' || it.claim !== claim) return null; // cancelled or superseded meanwhile
         const session = await t.get('sessions', it.sessionId), m = await control(t, 'queue', QUEUE_DEFAULT);
         if (stillActive !== it.accountId || !runnableSession(session, m.paused) || result.ok && (m.blocked || m.cooldownUntil > now())) {
-          move(it, 'queued', { error: null });
+          // A link that was provided but cannot be used now (the account changed, the work was paused,
+          // or another file's provider-wide hold or cooldown began meanwhile) is not this file's
+          // failure: its link request is not counted against the file's attempts. A provider-wide hold
+          // counts toward the file's hold limit instead, so repeated holds stay bounded.
+          const held = result.ok && stillActive === it.accountId && runnableSession(session, m.paused);
+          if (held && it.holds + 1 > config.maxHolds) move(it, 'failed', { error: m.blocked?.reason ?? 'rate-limited' });
+          else move(it, 'queued', { error: null, ...(result.ok ? { signings: Math.max(0, it.signings - 1) } : {}), ...(held ? { holds: it.holds + 1 } : {}) });
           await t.put('queue', it);
           return null;
         }

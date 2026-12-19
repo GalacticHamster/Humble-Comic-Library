@@ -114,6 +114,37 @@ folder to confirm them. Only history of the same Humble account can be imported.
 The export records that you chose to keep a differing copy. It carries no authority to accept
 another copy. Select an accepted file individually in the backup plan to download a new copy.
 
+**Where downloads are saved.** Browsers let an extension save files only inside the browser's own
+download directory, the folder set in the browser's settings. The manager saves everything in a
+**Humble Library** folder there and cannot choose another drive or folder; it never reads or changes
+the browser's setting, and checking a backup folder does not change where downloads go. Choosing
+any destination folder in the manager is a possible later improvement.
+
+To keep the library on another drive on Windows without moving the browser's other downloads,
+replace the **Humble Library** folder with an NTFS directory junction to a folder on that drive. The
+browser still saves to `Downloads\Humble Library\…`; Windows stores the files on the other drive.
+Only that folder is redirected: the browser's download location and every other download are
+unchanged, and recorded paths, history and backup checks stay valid.
+
+1. Let running downloads finish, then close the Download Manager.
+2. Create the target folder, for example `D:\Humble Library`. If `Downloads\Humble Library`
+   already exists, move everything in it to the target, keeping its folders, and delete the then
+   empty folder.
+3. In **Command Prompt** (`mklink` is a Command Prompt command, not a PowerShell one), run, with
+   your own download directory if it is not `Downloads`:
+
+   ```
+   mklink /J "%USERPROFILE%\Downloads\Humble Library" "D:\Humble Library"
+   ```
+
+4. Open the Download Manager and continue. Free space is that of the target drive.
+
+The target must be a folder on a local drive; a junction cannot point to a network share. To undo,
+remove the junction with `rmdir "%USERPROFILE%\Downloads\Humble Library"` (without `/s`): that
+removes the link and keeps the files on the target drive. Do not delete the junction folder's
+contents, which are the files on the target drive. A symbolic link may work the same way on macOS
+and Linux; that has not been tested.
+
 Download records and saved ownership are separate. Switching or clearing the library does
 not clear completion history. The engine rechecks the active account and current entitlement
 before requesting each new link. Signed links are used only to start native transfers and are
