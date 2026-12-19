@@ -974,7 +974,7 @@ function galacticPossibleMatches(itemKind, title, comparison) {
 }
 
 function displayProviderName(provider) {
-  return provider === 'gog' ? 'GOG' : String(provider ?? '').replace(/^./u, (letter) => letter.toUpperCase());
+  return globalThis.HumbleOwnership?.presentation?.providerName?.(provider) ?? (provider === 'gog' ? 'GOG' : String(provider ?? '').replace(/^./u, (letter) => letter.toUpperCase()));
 }
 
 function catalogueSortTitle(link, card) {

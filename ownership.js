@@ -520,7 +520,7 @@
 
 /* Purchasing summary presentation only: consumes, never changes, match states. */
 (function(global) {
-  const providerName = value => ({steam:'Steam',gog:'GOG',epic:'Epic Games',humble:'Humble Bundle',fanatical:'Fanatical',kindle:'Kindle',kobo:'Kobo',audible:'Audible','amazon-games':'Amazon Games'}[value] || String(value || 'another library').replaceAll('-', ' ').replace(/^./u, c=>c.toUpperCase()));
+  const providerName = value => ({steam:'Steam',gog:'GOG',epic:'Epic Games',humble:'Humble Bundle',fanatical:'Fanatical',kindle:'Kindle',kobo:'Kobo',audible:'Audible','amazon-games':'Amazon Games','amazon-video':'Amazon Video','fandango-at-home':'Fandango at Home',manning:'Manning',nintendo:'Nintendo',playstation:'PlayStation',xbox:'Xbox'}[value] || String(value || 'another library').replaceAll('-', ' ').replace(/^./u, c=>c.toUpperCase()));
   function records(match) {
     return [match.item,match.localMatch?.item,...(match.historicalItems||[]),...(match.candidates||[]),...(match.externalMatches||[]),...(match.externalPossibleMatches||[]),...(match.externalResult?.matches||[]),...(match.externalResult?.possibleMatches||[]),...(match.externalResult?.partialMatches||[])].flat(Infinity).filter(Boolean);
   }
