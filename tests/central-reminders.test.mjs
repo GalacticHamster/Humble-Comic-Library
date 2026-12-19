@@ -27,6 +27,17 @@ test('Humble Library pages through Galactic Library reminders for Humble by defa
   assert.equal(sent.at(-1).provider, undefined, 'All providers sends no provider filter');
 });
 
+test('Humble Library accepts all 15 Galactic Library providers in GET_REMINDERS', async () => {
+  const H = load();
+  for (const provider of ['manning', 'nintendo', 'playstation', 'xbox']) {
+    const send = async message => message.type === 'GET_STATUS'
+      ? {ok: true, apiVersion: 1, ready: true, capabilities: {entitlementReminders: true}}
+      : {ok: true, apiVersion: 1, total: 1, nextOffset: null, reminders: [row(1, {provider})]};
+    const page = await H.loadCentralReminders(send, {provider, offset: 0, limit: 1});
+    assert.equal(page.reminders[0].provider, provider);
+  }
+});
+
 test('invalid pages, older Galactic Library versions and other providers are rejected', async () => {
   const H = load();
   const status = caps => async message => message.type === 'GET_STATUS' ? {ok: true, apiVersion: 1, ready: true, capabilities: caps} : {ok: true, apiVersion: 1, total: 1, nextOffset: null, reminders: [row(1, {provider: 'steam'})]};

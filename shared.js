@@ -979,7 +979,7 @@
     finally{clearTimeout(timer);}
   }
   async function loadCentralReminders(send,{provider='humble',offset=0,limit=50}={}){
-    const providers=['steam','gog','epic','amazon-games','audible','kindle','amazon-video','fandango-at-home','kobo','fanatical','humble'];
+    const providers=['steam','gog','epic','amazon-games','audible','kindle','amazon-video','fandango-at-home','kobo','manning','fanatical','humble','nintendo','playstation','xbox'];
     if(provider!==undefined&&provider!==''&&!providers.includes(provider)||!Number.isSafeInteger(offset)||offset<0||offset>1000000||!Number.isSafeInteger(limit)||limit<1||limit>200)throw Error('Invalid reminder page or provider.');
     const caps=(await reminderCall(send,{type:'GET_STATUS'})).capabilities;if(caps?.entitlementReminders!==true)throw Error('This Galactic Library version does not advertise entitlement reminders.');
     const response=await reminderCall(send,{type:'GET_REMINDERS',apiVersion:1,offset,limit,...(provider?{provider}:{})});
