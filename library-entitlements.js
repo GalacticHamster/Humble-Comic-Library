@@ -805,6 +805,70 @@
       finished = true; return { ...saved, batch, scope: final.scope };
     } finally { if (!finished) await store('entitlementAbort', token).catch(() => {}); }
   }
+  // ------------------------------------------------------------ key reminder revisit
+  // Humble's Library lists the newest purchases first, so Check recent purchases reads only the newest pages.
+  // Keys of older purchases that Humble last listed as not redeemed, or without a redemption state, are
+  // revisited a few purchases at a time from each purchase's own account-checked detail page: the oldest
+  // check (or attempt) first, so every pending key is revisited over successive checks without a full sync.
+  // Only saved key entitlements are refreshed; nothing is added or removed. A purchase checked recently is
+  // not read again until REMINDER_REVISIT_AFTER_MS has passed.
+  const REMINDER_PARENTS = 20, REMINDER_REVISIT_AFTER_MS = 2 * 3600 * 1000;
+  const keyEntitlement = r => r?.namespace !== 'download_drm_free' && r?.purchaseStatus === 'purchased';
+  const pendingKey = (r, now) => keyEntitlement(r) && ['none', 'unknown'].includes(r.eligibility?.redeemedAt?.state) && r.eligibility.expired !== true
+    && !(r.eligibility.unavailableAfter?.state === 'date' && Date.parse(r.eligibility.unavailableAfter.value) <= now);
+  function reminderTargets(scope, attempted = {}, { limit = REMINDER_PARENTS, now = Date.now(), after = REMINDER_REVISIT_AFTER_MS } = {}) {
+    const parents = new Map(), observations = Array.isArray(scope?.observations) ? scope.observations : [];
+    for (const r of observations) {
+      if (!pendingKey(r, now) || typeof r.parentId !== 'string') continue;
+      const p = parents.get(r.parentId) ?? { parentId: r.parentId, parentType: r.eligibility.parentType, checkedAt: r.observedAt, children: [] };
+      if (Date.parse(r.observedAt) < Date.parse(p.checkedAt)) p.checkedAt = r.observedAt;
+      parents.set(r.parentId, p);
+    }
+    // Every saved key of a revisited purchase is refreshed with it, so an unrelated offer in the same purchase stays current.
+    for (const r of observations) if (keyEntitlement(r) && parents.has(r.parentId)) parents.get(r.parentId).children.push({ nativeId: r.nativeId, namespace: r.namespace, title: r.title });
+    const at = p => Math.max(Date.parse(p.checkedAt) || 0, Date.parse(attempted?.[p.parentId]) || 0);
+    return [...parents.values()].filter(p => now - at(p) >= after).sort((a, b) => at(a) - at(b) || (a.parentId < b.parentId ? -1 : 1)).slice(0, Math.max(0, limit));
+  }
+  async function revisitReminders({ fetcher, store, context, scope, limit = REMINDER_PARENTS, shouldStop = () => false, progress = () => {} }) {
+    const targets = await store('entitlementReminderTargets', { scope, limit });
+    const out = { targets: Array.isArray(targets) ? targets.length : 0, read: 0, refreshed: 0, failed: 0, unresolved: 0, stopped: false };
+    if (!out.targets) return out;
+    const { token } = await store('entitlementBegin', { scope, confirmed: true, expectedAccountId: context.accountId, expectedProfileLabel: context.profileLabel });
+    const checkedAt = new Date().toISOString(), observations = [];
+    let finished = false;
+    try {
+      for (const t of targets) {
+        if (shouldStop()) { out.stopped = true; break; }
+        progress({ ...out });
+        let df;
+        try { df = await read(fetcher, '/home/library/' + encodeURIComponent(t.parentId)); }
+        catch (error) { if (halts(error)) throw error; out.failed++; continue; }
+        out.read++;
+        if (principal(df) !== scope.principalId) throw Object.assign(Error('Library detail account changed.'), { fatalScope: true });
+        const cs = df.components.filter(c => c.name === 'ProductKeysDownloads');
+        if (cs.length !== 1 || df.resolve(cs[0].props?.productEntitlementId) !== t.parentId) { out.failed++; continue; }
+        const parent = df.resolve(cs[0].props.userLibraryItem);
+        const kids = [...(df.resolve(parent?.entitlements?.keys) ?? []), ...(df.resolve(parent?.entitlements?.downloads) ?? [])];
+        if (kids.length > 10000) { out.failed++; continue; }
+        for (const c of t.children) {
+          // An entitlement Humble no longer lists here is left as saved: absence is not evidence.
+          const matches = kids.filter(k => df.resolve(k.id) === c.nativeId && enumeration(df.resolve(k.type)) === c.namespace);
+          if (matches.length !== 1) { out.unresolved++; continue; }
+          try {
+            const row = { id: c.nativeId, type: c.namespace, title: c.title, productEntitlementId: t.parentId, revoked: null, temporaryAccess: null, giftStatus: enumeration(df.resolve(matches[0].giftStatus)), listingEvidence: [] };
+            observations.push(projectChild(df, row, parent, matches[0], scope, t.parentType, checkedAt));
+          } catch { out.unresolved++; }
+        }
+      }
+      progress({ ...out });
+      if (!observations.length) return out;
+      const partial = out.failed > 0 || out.unresolved > 0;
+      await store('entitlementCommit', token, { scope, observations, scan: { acquisition: partial ? 'partial' : 'finished', coverage: 'incomplete', checkedAt, firstPage: 1, pageSize: PAGE_SIZES.full,
+        pagesRead: 1, reportedTotal: 0, reportedPages: 0, verifiedItems: observations.length, unresolvedItems: out.unresolved + out.failed, duplicateItems: 0, conflictingItems: 0, failures: partial ? ['item-unresolved'] : [] } });
+      finished = true; out.refreshed = observations.length;
+      return out;
+    } finally { if (!finished) await store('entitlementAbort', token).catch(() => {}); }
+  }
   function syncSettings(raw = {}) {
     const c = { ...SYNC_DEFAULTS, ...raw };
     if (!Number.isInteger(c.batchPages) || c.batchPages < 1 || c.batchPages > MAX_PAGES || !Number.isInteger(c.refreshPages) || c.refreshPages < 1 || c.refreshPages > MAX_REFRESH_PAGES
@@ -850,6 +914,14 @@
         const orders = await readOrderHistory({ fetcher: paced, scope: result.scope, state: result.orders ?? null, full: mode === 'full', maxPages: mode === 'full' ? ORDER_PAGES_PER_SYNC : RECENT_ORDER_PAGES });
         emit({ orderDates: await store('entitlementOrders', { scope: result.scope, lines: orders.lines, state: orders.state }) });
       } catch (error) { emit({ orderDates: { error: orderFailure(error), detail: String(error?.message ?? error).slice(0, 200) + (error?.status ? ` (HTTP ${error.status})` : '') } }); }
+    }
+    // After Check recent purchases: one bounded batch of earlier purchases with keys still to check. A failure
+    // here never fails the sync; the next check continues with the purchases not yet revisited.
+    async function recheckReminders(result, context, paced) {
+      emit({ phase: 'reminders', pageRange: null, reminders: { targets: 0, read: 0 } });
+      try {
+        emit({ reminders: await revisitReminders({ fetcher: paced, store, context, scope: result.scope, shouldStop: () => stop, progress: r => emit({ reminders: r }) }) });
+      } catch (error) { emit({ reminders: { ...(view.reminders ?? {}), error: failureKind(error) } }); }
     }
     // Refresh purchase dates: the whole Order History, newest order to oldest, without reading Library pages.
     // Each batch of pages is saved with its resume position before the next is read, so a cancelled,
@@ -921,6 +993,7 @@
         claim = false; replace = false; cp = result.sync; id = cp.id; revision = cp.revision; action = result.batch.action;
         emit({ checkpoint: cp });
         if (cp.status === 'completed') await datePurchases(result, mode, paced);
+        if (cp.status === 'completed' && mode === 'refresh') await recheckReminders(result, context, paced);
         if (cp.status !== 'running') return finish(cp.status, { checkpoint: cp, error: cp.reason === 'user' ? null : cp.reason });
         const progressed = cp.nextPage > startPage;
         startPage = cp.nextPage; overlap = cp.lastSignature;
@@ -947,7 +1020,7 @@
         const prior = resume && checkpoint(resume);
         if (!['full','refresh'].includes(mode) || prior && prior.mode !== mode) throw Error('Invalid Library sync request.');
         stop = null;
-        emit({ phase: 'starting', mode, checkpoint: prior, error: null, retry: null, retryAfter: null, orderDates: null });
+        emit({ phase: 'starting', mode, checkpoint: prior, error: null, retry: null, retryAfter: null, orderDates: null, reminders: null });
         running = loop({ mode, resume: prior, context, replace })
           .catch(error => { const kind = failureKind(error); emit({ phase: 'stopped', error: kind === 'transient' ? 'failed' : kind }); })
           .finally(() => { running = null; emit({}); });
@@ -1143,6 +1216,7 @@
       else if (live) text = { starting: 'Starting…', pausing: 'Pausing after the current page…', cancelling: 'Cancelling after the current page… Purchases already found stay saved.',
         waiting: 'Syncing… pausing briefly between pages to keep requests to Humble modest.',
         dates: 'Looking up purchase dates in your Humble order history…',
+        reminders: `Rechecking key status in earlier purchases…${v.reminders?.targets ? ` ${number(Math.min((v.reminders.read ?? 0) + (v.reminders.failed ?? 0), v.reminders.targets))} of ${number(v.reminders.targets)} checked.` : ''}`,
         retrying: v.retry ? `Humble did not respond as expected. Trying again in about ${Math.max(1, Math.round((v.retry.at - Date.now()) / 1000))} seconds. Progress so far is saved.` : 'Trying again…'
       }[v.phase] ?? `${v.mode === 'refresh' ? 'Checking recent purchases' : 'Syncing'}… reading pages ${number(v.pageRange?.[0] ?? 1)}–${number(v.pageRange?.[1] ?? 1)}.`;
       else if (v.phase === 'stopped' && v.error === 'superseded') text = STOP_TEXT.superseded;
@@ -1155,6 +1229,8 @@
       else if (cp.mode === 'refresh') text = `Checked your most recent Library ${cp.targetPages === 1 ? 'page' : `${number(cp.targetPages)} pages`} for new purchases. Older pages were not checked again${cp.lastFull ? '' : '; run a full sync to check the available older pages'}.` + (cp.uncertainty.length?' Coverage warnings are listed in Scan details.':'');
       else if (cp.coverage === 'accessible-pages-traversed') text = `Finished: read all ${number(cp.reportedPages)} pages your Humble Library currently shows. This reflects what the Library shows today, not proof of your complete purchase history. Existing purchases were kept.`;
       else text = 'Finished reading the available pages. Coverage could not be confirmed; see Scan details for the observed issues. Existing purchases were kept.';
+      if (!live && !message && showCompleted && cp?.status === 'completed' && cp.mode === 'refresh' && v.mode !== 'dates' && v.reminders?.targets)
+        text += ` Rechecked key status in ${plural(v.reminders.read, 'earlier purchase')}${v.reminders.failed || v.reminders.error ? '; the rest are rechecked next time' : ''}.`;
       if (!live && !message && showCompleted && cp?.status === 'completed' && v.mode !== 'dates' && v.orderDates?.error) text += ' Purchase dates could not be looked up in your Humble order history this time; the next sync tries again.';
       if (!message && v.mode === 'dates' && v.orderDates) text = live ? datesProgressText(v) : v.phase === 'dates-done' ? datesText(v.orderDates) : text;
       status.textContent = text;
@@ -1232,6 +1308,6 @@
     panel.dataset.installed = 'true'; render();
   }
   global.HumbleLibraryEntitlements = Object.freeze({ ENABLED, MAX_RECORDS, MAX_PAGES, MAX_REFRESH_PAGES, PAGE_SIZES, BATCH_ROWS, SYNC_DEFAULTS, collection, observation, refreshObservation, identity, scopeKey, admission, scan, checkpoint, syncBegin, advance, settle, syncSettings,
-    matchingItems, companionRecords, sharedRecord, resolvedMedia, nativeMediaKey, historicalKinds, syncReport, providerMedia, purchaseViews, syncView, projectForGL, flight, collect, createSync, installPanel,
+    reminderTargets, revisitReminders, REMINDER_PARENTS, REMINDER_REVISIT_AFTER_MS, matchingItems, companionRecords, sharedRecord, resolvedMedia, nativeMediaKey, historicalKinds, syncReport, providerMedia, purchaseViews, syncView, projectForGL, flight, collect, createSync, installPanel,
     orderHistory, orderDates, readOrderHistory, ORDER_PAGES_PER_SYNC, read, principal, principalEvidence });
 })(globalThis);

@@ -1133,7 +1133,7 @@
       // Account changes, restore, clear and legacy scans end both the pending batch and the tab's sync lease.
       const pendingEntitlements=await area.get({hclLibraryEntitlementControl:null,hclLibraryEntitlementLease:null});
       const invalidateEntitlements=pendingEntitlements.hclLibraryEntitlementControl||pendingEntitlements.hclLibraryEntitlementLease?{hclLibraryEntitlementControl:null,hclLibraryEntitlementLease:null}:{};
-      if(['entitlementContext','entitlementBegin','entitlementCommit','entitlementAbort','entitlementSync','entitlementOrders','entitlementOrderState'].includes(operation)){
+      if(['entitlementContext','entitlementBegin','entitlementCommit','entitlementAbort','entitlementSync','entitlementOrders','entitlementOrderState','entitlementReminderTargets'].includes(operation)){
         const E=global.HumbleLibraryEntitlements;
         if(!E?.ENABLED)throw Error('Library entitlement collection is not enabled.');
         const current=await area.get(LIBRARY_STATE_DEFAULTS),key='hclLibraryEntitlementControl',leaseKey='hclLibraryEntitlementLease',lease=pendingEntitlements[leaseKey];
@@ -1198,6 +1198,20 @@
           const scope=E.collection(current.libraryEntitlements).scopes.find(s=>s.localAccountId!==null&&s.localAccountId===current.humbleAccountId);
           if(!scope)return null;
           return {scope:{principalId:scope.principalId,userId:scope.userId},state:{newest:scope.orders?.newest??null,resume:scope.orders?.resume??null},dated:E.orderDates(scope).size,lines:Object.keys(scope.orders?.lines??{}).length};
+        }
+        if(operation==='entitlementReminderTargets'){
+          // The next earlier purchases whose keys a Check recent purchases revisits, for the active account's own
+          // synced Library only. When each was last offered is kept (hclReminderRevisit, scheduling state only,
+          // not backed up) so a purchase that could not be read waits behind the others instead of blocking them.
+          const [q]=args,scope=E.collection(current.libraryEntitlements).scopes.find(s=>s.localAccountId!==null&&s.localAccountId===current.humbleAccountId);
+          if(!scope||!q?.scope||E.scopeKey(scope)!==E.scopeKey(q.scope))return [];
+          const limit=Number.isInteger(q.limit)&&q.limit>=0?Math.min(q.limit,E.REMINDER_PARENTS):E.REMINDER_PARENTS,revisitKey='hclReminderRevisit',saved=(await area.get({[revisitKey]:null}))[revisitKey];
+          const attempted=saved?.scope===E.scopeKey(scope)&&saved.attempted&&typeof saved.attempted==='object'?saved.attempted:{};
+          const targets=E.reminderTargets(scope,attempted,{limit}),pending=new Set(E.reminderTargets(scope,{},{limit:Infinity,after:0}).map(t=>t.parentId)),at=new Date().toISOString();
+          const next=Object.fromEntries(Object.entries(attempted).filter(([id,v])=>pending.has(id)&&typeof v==='string'));
+          for(const t of targets)next[t.parentId]=at;
+          await area.set({[revisitKey]:{scope:E.scopeKey(scope),attempted:next}});
+          return targets;
         }
         const control=(await area.get({[key]:null}))[key];
         const tabId=operation==='entitlementCommit'?args[2]:args[1];
@@ -1524,7 +1538,7 @@
         const clear=keys.includes('libraryItems');
         if(!clear&&keys.some(key=>!['hclPurchaseFocus','galacticLibraryExtensionId'].includes(key)))throw new Error('Unsupported removal.');
         const retirement=clear?await globalThis.GalacticPurchaseSync?.retirementPatch(area):null;
-        await area.remove(clear?['galacticPurchaseAccountIds','galacticPurchaseSync',...Object.keys(LIBRARY_STATE_DEFAULTS),'humbleKeyReviews','hclPurchaseFocus',controlKey,shareScopeKey,'hclLibraryEntitlementControl','hclLibraryEntitlementLease']:keys);Promise.resolve().then(()=>onInvalidated(retirement?.retired??[])).catch(()=>{});return true;
+        await area.remove(clear?['galacticPurchaseAccountIds','galacticPurchaseSync',...Object.keys(LIBRARY_STATE_DEFAULTS),'humbleKeyReviews','hclPurchaseFocus',controlKey,shareScopeKey,'hclLibraryEntitlementControl','hclLibraryEntitlementLease','hclReminderRevisit']:keys);Promise.resolve().then(()=>onInvalidated(retirement?.retired??[])).catch(()=>{});return true;
       }
       throw new Error('Unsupported library operation.');
     }

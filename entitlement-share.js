@@ -10,12 +10,20 @@
   async function project(state,salt,representedIds=null){
     if(!uuid.test(salt)||!state.humbleProfileLabel&&!uuid.test(state.humbleAccountId))throw new Error('Import a confirmed Humble profile before sharing reminders.');
     const records=new Map(),purchaseTitles=new Set();
+    // Key evidence saved by the retired order importer carries Humble's newer Library answer for the same key
+    // when the Library sync has one (HumbleLibraryBrowser.newerKeyEvidence), as the reminder list shows it.
+    const B=global.HumbleLibraryBrowser;let newer=()=>null;
+    if(B?.newerKeyEvidence&&((state.keyReminders??[]).length||(state.libraryItems??[]).some(item=>item.source==='humble'))){
+      const model=B.buildGroups({items:state.libraryItems??[],purchaseSummaries:state.purchaseSummaries??[],libraryEntitlements:state.libraryEntitlements??null,humbleAccountId:state.humbleAccountId??null,mediaTypeOverrides:state.mediaTypeOverrides??null});
+      if(model.native.present)newer=B.newerKeyEvidence(state,B.reconcile(model.groups).groups);
+    }
     for(const item of state.libraryItems??[]){
       if(item.source!=='humble')continue;
       const origins=item.provenance?.length?item.provenance:[item];
       for(const origin of origins){
         if(origin.entitlement!=='third-party-key')continue;
-        const checkedAt=iso(origin.keyCheckedAt??item.keyCheckedAt);if(!checkedAt)continue;
+        const current=newer({purchaseKey:origin.purchaseKey??item.purchaseKey,title:item.title,keyType:origin.keyType??item.keyType,checkedAt:origin.keyCheckedAt??item.keyCheckedAt});
+        const checkedAt=iso(current?.checkedAt??origin.keyCheckedAt??item.keyCheckedAt);if(!checkedAt)continue;
         const identity=JSON.stringify([origin.purchaseKey??item.purchaseKey??'',origin.entitlementId??item.entitlementId??'',item.kind??'unknown',item.title]);
         purchaseTitles.add(JSON.stringify([origin.purchaseKey??item.purchaseKey??'',item.title]));
         const shareKind = item.kind === 'comic' ? 'book' : ['game','software','book','audiobook'].includes(item.kind) ? item.kind : 'unknown';
@@ -23,14 +31,15 @@
         // native records. Share only additional reminders in the automatic feed,
         // using exact native identity rather than title-based cross-app matching.
         const nativeId=origin.providerItemId??item.providerItemId??(origin.entitlementId?(origin.purchaseKey+':entitlement:'+origin.entitlementId):null);
-        if(!representedIds?.has(nativeId))records.set(identity,{title:item.title,mediaType:shareKind,keyStatus:origin.keyStatus??'unknown',expiresAt:iso(origin.expiresAt),checkedAt});
+        if(!representedIds?.has(nativeId))records.set(identity,{title:item.title,mediaType:shareKind,keyStatus:current?.keyStatus??origin.keyStatus??'unknown',expiresAt:iso(origin.expiresAt),checkedAt});
       }
     }
     for(const reminder of state.keyReminders??[]){
-      const checkedAt=iso(reminder.checkedAt);if(!checkedAt)continue;
+      const current=newer(reminder);
+      const checkedAt=iso(current?.checkedAt??reminder.checkedAt);if(!checkedAt)continue;
       // Reminder-only entitlements may be courses or another unclassified media.
       if(purchaseTitles.has(JSON.stringify([reminder.purchaseKey??'',reminder.title])))continue;
-      records.set(JSON.stringify([reminder.purchaseKey??'',reminder.id??'', 'unknown',reminder.title]),{title:reminder.title,mediaType:'unknown',keyStatus:reminder.isExpired?'expired':reminder.status==='unrevealed'?'unrevealed':'unknown',expiresAt:iso(reminder.expiresAt),checkedAt});
+      records.set(JSON.stringify([reminder.purchaseKey??'',reminder.id??'', 'unknown',reminder.title]),{title:reminder.title,mediaType:'unknown',keyStatus:current?.keyStatus??(reminder.isExpired?'expired':reminder.status==='unrevealed'?'unrevealed':'unknown'),expiresAt:iso(reminder.expiresAt),checkedAt});
     }
     if(records.size>100000)throw new Error('Too many entitlements to share. No reminders were sent.');
     const entries=[];

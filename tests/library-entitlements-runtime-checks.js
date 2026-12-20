@@ -145,15 +145,15 @@ function syncTransport(rows,{title=null,orders=null}={}){
   const response=(body,status=200,type='text/x-component')=>({ok:status===200,status,type:'basic',headers:{get:name=>name==='content-type'?type:null},text:async()=>body});
   const html=components=>response('<!doctype html><script>self.__next_f.push('+JSON.stringify([1,frames(components)])+')</script>',200,'text/html');
   const auth={name:'AuthProvider',props:{user:{id:'principal-A'}}};
-  const child=r=>({...r,giftStatus:'unassigned',expired:false,preOrdered:false,outOfStock:false,redeemable:true,directRedeem:false,keyIntegrationId:null,unavailableBefore:null,unavailableAfter:null,redeemedAt:null,redemptionData:{keyFormatted:'SYNTHETIC_SECRET_NEVER_PERSIST'}});
+  const child=r=>({...r,giftStatus:'unassigned',expired:false,preOrdered:false,outOfStock:false,redeemable:true,directRedeem:false,keyIntegrationId:null,unavailableBefore:null,unavailableAfter:null,redeemedAt:r.redeemedAt??null,redemptionData:{keyFormatted:'SYNTHETIC_SECRET_NEVER_PERSIST'}});
   const fetch=async(path,init={})=>{
     requests++;paths.push(path);
     if(hang&&hang(path,init))return new Promise(()=>{});
     if(failNext&&failNext(path,init)){const r=failNext.response;failNext=null;if(r==='network')throw TypeError('Synthetic network failure');return r;}
     if(path==='/_next/static/chunks/synthetic-library.js')return response(`(0,r.createServerReference)("${'a'.repeat(40)}",r.callServer,void 0,r.findSourceMapURL,"filterUserLibrary")`,200,'text/javascript');
-    if(path==='/home/library'&&init.method!=='POST')return html([auth,{name:'UserLibrary',props:{bundleItems:[{id:'group-A',productEntitlementId:'parent-A',userId:'hub-A',type:'bundle'}]}}]);
+    if(path==='/home/library'&&init.method!=='POST')return html([auth,{name:'UserLibrary',props:{bundleItems:[...new Set(['parent-A',...rows.map(r=>r.productEntitlementId)])].map((parent,i)=>({id:'group-'+i,productEntitlementId:parent,userId:'hub-A',type:'bundle'}))}}]);
     if(path==='/home/library'&&init.method==='POST'){const page=Number(init.body.get('_1_page'));return response('0:'+JSON.stringify({success:true,results:rows.slice((page-1)*Number(init.body.get('_1_limit')),page*Number(init.body.get('_1_limit'))),pagination:{page,totalPages:Math.max(1,Math.ceil(rows.length/Number(init.body.get('_1_limit')))),totalDocs:rows.length}})+'\n');}
-    if(path==='/home/library/parent-A')return html([auth,{name:'ProductKeysDownloads',props:{productEntitlementId:'parent-A',userLibraryItem:{id:'detail-A',preOrder:false,...(title?{title}:{}),entitlements:{redemptionGroups:[],downloads:[],keys:rows.map(child)}}}}]);
+    if(path.startsWith('/home/library/parent-')){const parent=decodeURIComponent(path.split('/').pop());return html([auth,{name:'ProductKeysDownloads',props:{productEntitlementId:parent,userLibraryItem:{id:'detail-'+parent,preOrder:false,...(title?{title}:{}),entitlements:{redemptionGroups:[],downloads:[],keys:rows.filter(r=>r.productEntitlementId===parent).map(child)}}}}]);}
     if(orders&&path.startsWith('/home/purchases?page=')){
       // As on Humble: an RSC GET without the _rsc cache key is redirected to the same URL with the key added.
       if(init.redirect!=='follow')return {ok:false,status:0,type:'opaqueredirect',redirected:false,url:'',headers:{get:()=>null},text:async()=>''};
@@ -249,6 +249,27 @@ async function installedSyncChecks({store,state,baseline,row,check}){
   view=await current();check(view.checkpoint.mode==='refresh'&&view.checkpoint.coverage==='recent-pages'&&view.checkpoint.added===2&&view.saved===25,'installed recent-purchase refresh adds new purchases without a full traversal');
   check(view.checkpoint.lastFull?.coverage==='accessible-pages-traversed','installed refresh keeps the last full sync result');
   await unchanged('installed refresh and restore preserve legacy purchases, history and corrections');
+
+  // Key reminders of earlier purchases: a check that finds nothing new still revisits them, one bounded batch.
+  // The three older purchases and parent-A (only 5 of its 25 keys are on the recent page) are due.
+  const older=[0,1,2].map(n=>({...row(500+n),productEntitlementId:'parent-old-'+n}));rows.push(...older);
+  runner=E.createSync({fetcher:transport.fetch,store,settings:{pageSize:5,batchPages:2},...fast});await runner.start({mode:'full',context,confirmed:true});
+  const aged=await chrome.storage.local.get({libraryEntitlements:null}),monthAgo=new Date(Date.now()-30*86400000).toISOString();
+  for(const o of aged.libraryEntitlements.scopes.find(x=>x.localAccountId===context.accountId).observations){o.observedAt=monthAgo;o.firstObservedAt=monthAgo;}
+  await chrome.storage.local.set({libraryEntitlements:aged.libraryEntitlements});
+  older[1].redeemedAt='2026-12-01T02:35:00.000Z';const legacyReminders=JSON.stringify((await chrome.storage.local.get({keyReminders:[]})).keyReminders);
+  const pathsBefore=transport.paths().length;
+  runner=E.createSync({fetcher:transport.fetch,store,settings:{pageSize:5,batchPages:2,refreshPages:1},...fast});await runner.start({mode:'refresh',context,confirmed:true});
+  const revisits=transport.paths().slice(pathsBefore).filter(p=>/^\/home\/library\/parent-old-/.test(p));
+  const saved=(await chrome.storage.local.get({libraryEntitlements:null})).libraryEntitlements.scopes.find(x=>x.localAccountId===context.accountId).observations;
+  check(runner.view.phase==='completed'&&runner.view.checkpoint.added===0&&runner.view.reminders?.targets===4&&revisits.length===3,'installed check with no new purchase revisits each earlier purchase with a pending key once');
+  check(saved.find(o=>o.nativeId==='native-501').eligibility.redeemedAt.state==='date'&&saved.find(o=>o.nativeId==='native-500').eligibility.redeemedAt.state==='none','installed revisit records a later reveal and keeps the other keys pending');
+  check(HumbleLibraryBrowser.keyReminders(await chrome.storage.local.get(H.LIBRARY_STATE_DEFAULTS)).every(r=>r.title!=='Synthetic game 501'),'installed reminder list drops a key Humble now lists as revealed');
+  check(JSON.stringify((await chrome.storage.local.get({keyReminders:[]})).keyReminders)===legacyReminders,'installed revisit leaves imported reminders and review state untouched');
+  const quiet=transport.paths().length;runner=E.createSync({fetcher:transport.fetch,store,settings:{pageSize:5,batchPages:2,refreshPages:1},...fast});await runner.start({mode:'refresh',context,confirmed:true});
+  check(!transport.paths().slice(quiet).some(p=>/parent-old-/.test(p)),'installed second check soon after revisits nothing again');
+  rows.splice(rows.length-3,3);
+  await unchanged('installed reminder revisit preserves legacy purchases, history and corrections');
 
   // Default 1,000-row pages through the installed worker and storage.
   await store('replace',{...state,libraryEntitlements:{version:1,scopes:[]}});

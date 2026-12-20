@@ -439,6 +439,44 @@
     return rows.sort((a, b) => at(a) - at(b) || globalThis.LibraryTitleSort.compare(a.title, b.title) || (a.ref < b.ref ? -1 : 1));
   }
 
+  // Reminders saved by the retired order importer are not refreshed any more. When the Library sync has
+  // observed the same key entitlement (the reminder's verified destination) more recently than the reminder
+  // was checked, Humble's newer answer decides: keyStatus 'revealed' when Humble lists the key as redeemed
+  // (revealed on Humble; activation elsewhere stays unknown), 'unrevealed' when not redeemed, 'unknown'
+  // otherwise. newerKeyEvidence returns a resolver for any key record of the retired importer ({ purchaseKey,
+  // title, keyType, checkedAt }: a saved reminder or a title's key origin), giving { keyStatus, checkedAt } or
+  // null; legacyReminderEvidence maps saved reminders (by reference) that have newer evidence.
+  const legacyRef = (state, record) => JSON.stringify(['legacy', state.humbleAccountId || state.humbleProfileLabel || '', record.purchaseKey, record.id]);
+  function newerKeyEvidence(state, groups) {
+    const E = global.HumbleLibraryEntitlements;
+    if (!E?.ENABLED || !Array.isArray(groups)) return () => null;
+    const byRoute = new Map(), orders = new Map();
+    for (const s of E.collection(state.libraryEntitlements ?? undefined).scopes) {
+      if (s.localAccountId === null || s.localAccountId !== (state.humbleAccountId ?? null)) continue;
+      for (const r of s.observations) {
+        if (r.namespace === 'download_drm_free' || r.purchaseStatus !== 'purchased') continue;
+        const route = entitlementRoute(r.nativeId), old = byRoute.get(route);
+        if (!old || Date.parse(r.observedAt) > Date.parse(old.observedAt)) byRoute.set(route, r);
+      }
+    }
+    for (const group of groups) {
+      if (group.source === 'unified') orders.set(group.historical.key, group);
+      if (group.source === 'historical') orders.set(group.key, group);
+    }
+    if (!byRoute.size) return () => null;
+    return record => {
+      const destination = reminderDestination(record, groups, orders), native = destination.kind === 'entitlement' ? byRoute.get(destination.url) : null;
+      if (!native || !(Date.parse(native.observedAt) > Date.parse(record?.checkedAt))) return null;
+      const redeemed = native.eligibility?.redeemedAt?.state;
+      return { keyStatus: redeemed === 'date' ? 'revealed' : native.eligibility?.expired === true ? 'expired' : redeemed === 'none' ? 'unrevealed' : 'unknown', checkedAt: native.observedAt };
+    };
+  }
+  function legacyReminderEvidence(state, groups) {
+    const out = new Map(), resolve = newerKeyEvidence(state, groups);
+    for (const record of state?.keyReminders ?? []) { const e = resolve(record); if (e) out.set(legacyRef(state, record), e); }
+    return out;
+  }
+
   function unifiedKeyReminders(state, groups, reviews = {}, now = Date.now()) {
     const native = keyReminders(state, reviews, now).map(row => ({...row, native: true, targets: [{ref: row.ref, basis: row.status}]}));
     const legacy = new Map(), byItem = new Map();
@@ -447,9 +485,12 @@
       if (group.source === 'unified') orders.set(group.historical.key, group);
       if (group.source === 'historical') orders.set(group.key, group);
     }
+    const newer = legacyReminderEvidence(state, groups);
     for (const record of state.keyReminders ?? []) {
-      const ref = JSON.stringify(['legacy', state.humbleAccountId || state.humbleProfileLabel || '', record.purchaseKey, record.id]);
+      const ref = legacyRef(state, record);
       if (legacy.has(ref)) continue;
+      // Humble now lists the key as revealed: the older imported reminder is resolved.
+      if (newer.get(ref)?.keyStatus === 'revealed') continue;
       const destination = reminderDestination(record, groups, orders);
       const inferred = new Date(Date.parse(record.checkedAt) + (record.daysUntilExpiry >= 0 ? record.daysUntilExpiry * 86400000 : NaN));
       const availableUntil = record.expiresAt || (Number.isFinite(record.daysUntilExpiry) && Number.isFinite(inferred.getTime()) ? inferred.toISOString() : null);
@@ -499,5 +540,5 @@
     });
   }
 
-  global.HumbleLibraryBrowser = Object.freeze({ keyReminders, unifiedKeyReminders, buildGroups, nativeOnlyTitles, contentPlaceholder, reconcile, filterGroups, recentlyAdded, titleAddedAt, reminderDestination, titleLinks, titlePurchases, titlePurchaseCount, nativeSignature, purchaseRoute, entitlementRoute, category });
+  global.HumbleLibraryBrowser = Object.freeze({ keyReminders, unifiedKeyReminders, legacyReminderEvidence, newerKeyEvidence, buildGroups, nativeOnlyTitles, contentPlaceholder, reconcile, filterGroups, recentlyAdded, titleAddedAt, reminderDestination, titleLinks, titlePurchases, titlePurchaseCount, nativeSignature, purchaseRoute, entitlementRoute, category });
 })(globalThis);
