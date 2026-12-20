@@ -1,8 +1,11 @@
 // Release check: an installed same-identity upgrade from an archived HB release that already has the
 // Download Manager. The previous release's own store holds download history, queue entries, held and
-// finished groups, verification results, backup locations and preferences; after the upgrade, a
-// restart and a second restart, every record and every saved setting is unchanged, the beta keeps its
-// choice and no permission is granted. Disposable profile and synthetic data only; no provider tab.
+// finished groups, verification results, backup locations and preferences, beside a saved library with
+// purchases, Library observations, imported key reminders and their review decisions, a media correction,
+// a wishlist entry, a collection mapping and a confirmed Galactic Library pairing. After the upgrade and a
+// restart every record and every saved value is unchanged, the beta keeps its choice, no permission is
+// granted, and the candidate's reminder list reads the saved decisions. Disposable profile and synthetic
+// data only; no provider tab.
 //   UPGRADE_FROM_PACKAGE=<published zip> UPGRADE_TO_PACKAGE=<candidate zip> node tests/release-download-upgrade.mjs [--firefox]
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -20,6 +23,27 @@ const digest = async path => createHash('sha256').update(await readFile(path)).d
 const temp = await mkdtemp(join(tmpdir(), 'hcl-download-upgrade-')), stage = join(temp, 'stage'), account = '11111111-1111-4111-8111-111111111111';
 const expand = archive => execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Expand-Archive -LiteralPath $env:UP_ZIP -DestinationPath $env:UP_STAGE -Force'], {windowsHide: true, env: {...process.env, UP_ZIP: archive, UP_STAGE: stage}});
 const pass = message => console.log(`PASS ${firefox ? 'Firefox' : 'Chrome'}: ${message}`);
+// A saved library as an earlier release keeps it (synthetic): purchases, Library observations, imported reminders,
+// a dismissal, a media correction, a wishlist entry, a collection mapping and a confirmed companion pairing.
+function library(account) {
+  const scope = {principalId: 'principal-upgrade', userId: 'hub-upgrade'}, at = '2026-12-10T00:00:00.000Z', uuid = n => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
+  const elig = redeemed => ({expired: false, preOrdered: false, outOfStock: false, redeemable: true, directRedeem: false, parentPreOrder: false, revoked: null, temporaryAccess: null, giftStatus: 'unassigned', parentType: 'bundle',
+    integration: 'none', redemptionGroups: 'none', unavailableBefore: {state: 'none', value: null}, unavailableAfter: {state: 'none', value: null}, redeemedAt: redeemed ? {state: 'date', value: '2026-12-01T00:00:00.000Z'} : {state: 'none', value: null}});
+  const obs = (n, title, namespace, redeemed) => ({scope, nativeId: uuid(n), namespace, title, parentId: uuid(100), parentTitle: 'Synthetic Upgrade Bundle', source: 'authenticated-humble-library', observedAt: at, firstObservedAt: at, eligibility: elig(redeemed)});
+  const item = title => ({title, kind: 'game', source: 'humble', purchaseKey: 'upgrade-order', sourceBundle: 'Synthetic Upgrade Bundle', purchasedAt: '2026-07-18T00:00:00.000Z', provenance: [{title, purchaseKey: 'upgrade-order', sourceBundle: 'Synthetic Upgrade Bundle', purchasedAt: '2026-07-18T00:00:00.000Z', entitlement: 'third-party-key'}]});
+  const reminder = (title, extra = {}) => ({id: 'upgrade-order\u0000' + title, purchaseKey: 'upgrade-order', title, sourceBundle: 'Synthetic Upgrade Bundle', keyType: 'Steam', status: 'unrevealed', directRedeem: false, isExpired: false, checkedAt: '2026-10-31T00:00:00.000Z', ...extra});
+  const imported = reminder('Synthetic Imported Only Key');
+  return {
+    libraryItems: ['Synthetic Tier Key', 'Synthetic Trial Offer', 'Synthetic Imported Only Key'].map(item), purchaseSummaries: [{purchaseKey: 'upgrade-order', sourceBundle: 'Synthetic Upgrade Bundle', purchasedAt: '2026-07-18T00:00:00.000Z', itemCount: 3}],
+    libraryEntitlements: {version: 1, scopes: [{...scope, localAccountId: account, profileLabel: 'Upgrade', observations: [obs(1, 'Synthetic Tier Key', 'steam', true), obs(2, 'Synthetic Trial Offer', 'steam', false)], lastScan: null, sync: null}]},
+    keyReminders: [reminder('Synthetic Tier Key'), reminder('Synthetic Trial Offer'), imported],
+    humbleKeyReviews: {[JSON.stringify(['legacy', account, imported.purchaseKey, imported.id])]: {action: 'dismissed', basis: 'unrevealed', updatedAt: '2026-11-02T00:00:00.000Z'}},
+    mediaTypeOverrides: {'upgrade-order:upgrade-override': 'software'}, wishlistItems: [{title: 'Synthetic Wish', addedAt: '2026-11-01T00:00:00.000Z'}],
+    customCollectionMappings: [{collection: 'Synthetic Collection', titles: ['Synthetic Tier Key']}],
+    galacticPurchaseSync: {humble: {id: '44444444-4444-4444-8444-444444444444', peerId: 'abcdefghijklmnopabcdefghijklmnop', localId: account, remoteId: '55555555-5555-4555-8555-555555555555', confirmed: true, remoteConfirmed: true, previouslyConfirmed: true,
+      peerVerified: true, status: 'synced', pending: false, epoch: 3, attempts: 0, pair: {local: 'a'.repeat(64), remote: 'b'.repeat(64)}}}
+  };
+}
 let session;
 try {
   const hashes = {from: await digest(from), to: await digest(to)};
@@ -62,7 +86,7 @@ try {
 
   // The previous release's own writers: the background's preference and location requests, and its
   // record store for the records a provider tab would produce.
-  await evaluate(`chrome.storage.local.set({humbleAccountId:${JSON.stringify(account)},humbleProfileLabel:'Upgrade',hclDownloadsExperimental:true}).then(()=>true)`);
+  await evaluate(`chrome.storage.local.set({humbleAccountId:${JSON.stringify(account)},humbleProfileLabel:'Upgrade',hclDownloadsExperimental:true,...${JSON.stringify(library(account))}}).then(()=>true)`);
   await wait('the opt-in', async () => (await request('state')).experimental);
   await request('policy-set', {organization: {layout: 'type-bundle', root: 'Humble Library'}, formats: {preferences: {comic: ['cbz', 'pdf']}}, expectedAccount: account}).catch(e => console.log('policy-set: ' + e.message));
   const location = await request('backup-location-save', {label: 'Upgrade drive', rootName: 'Backup'});
@@ -100,6 +124,18 @@ try {
   assert.ok(before.stores.history.length === 2 && before.stores.queue.length === 3 && before.stores.verifications.length === 2 && before.stores.locations.length >= 1, JSON.stringify(counts(before)));
   pass(`baseline ${oldVersion} saved download records with its own store and requests: ${JSON.stringify(counts(before))}`);
 
+  // The candidate reads the saved reminder decisions: the imported reminder of a key the Library has since
+  // listed as revealed is resolved, the pending offer of the same purchase stays, and the dismissed imported
+  // reminder without a Library match stays dismissed.
+  const reminders = () => evaluate(`(async()=>{
+    for (const f of ['library-entitlements.js','shared.js','library-browser.js']) if (!document.querySelector('script[data-upgrade-check="'+f+'"]')) await new Promise((ok,no)=>{const s=document.createElement('script');s.src=f;s.dataset.upgradeCheck=f;s.onload=ok;s.onerror=no;document.head.append(s);});
+    const s=await chrome.storage.local.get(HumbleComicLibrary.LIBRARY_STATE_DEFAULTS), B=HumbleLibraryBrowser;
+    const model=B.buildGroups({items:s.libraryItems,purchaseSummaries:s.purchaseSummaries,libraryEntitlements:s.libraryEntitlements,humbleAccountId:s.humbleAccountId,mediaTypeOverrides:s.mediaTypeOverrides});
+    const groups=model.native.present?B.reconcile(model.groups).groups:null;
+    const reviews=(await chrome.storage.local.get({humbleKeyReviews:{}})).humbleKeyReviews;
+    return B.unifiedKeyReminders(s,groups,reviews,Date.parse('2026-12-20T00:00:00Z')).map(r=>[r.title,r.status,r.reviewState]).sort();
+  })()`);
+
   // The upgrade: the candidate's files replace the previous release's in place, keeping the identity.
   expand(to);
   const newVersion = JSON.parse(await readFile(join(stage, 'manifest.json'), 'utf8')).version;
@@ -109,14 +145,21 @@ try {
     assert.equal(await evaluate('chrome.runtime.getManifest().version'), newVersion);
     const after = await snapshot();
     assert.deepEqual(after.stores, before.stores, step + ': every Download Manager record is unchanged');
-    assert.deepEqual(after.local, before.local, step + ': saved settings, account and beta choice are unchanged');
+    // The pairing points at a companion that is not installed: its retry bookkeeping may change, the relationship may not.
+    const steady = local => Object.fromEntries(Object.entries(local).filter(([k]) => k !== 'galacticPurchaseSync' && !k.startsWith('galacticPurchaseDiscovery')));
+    const relationship = local => { const r = local.galacticPurchaseSync?.humble; return r && {id: r.id, peerId: r.peerId, localId: r.localId, remoteId: r.remoteId, confirmed: r.confirmed, remoteConfirmed: r.remoteConfirmed, pair: r.pair}; };
+    assert.deepEqual(steady(after.local), steady(before.local), step + ': saved library, reminders, reviews, settings, account and beta choice are unchanged');
+    assert.deepEqual(relationship(after.local), relationship(before.local), step + ': the Galactic Library pairing is kept');
+    assert.ok(relationship(before.local)?.confirmed, 'the baseline holds a confirmed pairing');
     assert.equal(after.permission, false, step + ': the upgrade grants no permission');
     const state = await request('state');
     assert.equal(state.experimental, true); assert.equal(state.permission, false);
     const sessions = await request('sessions');
     assert.equal(sessions.find(s => s.id === 'upgrade-held')?.held?.reason, 'held-by-request', step + ': a held group stays held for its own reason');
     assert.equal(sessions.find(s => s.id === 'upgrade-finished')?.held ?? null, null, step + ': a finished group is not held');
-    pass(`${step} to ${newVersion}: history, queue, groups, verification results, imported history, locations and preferences unchanged; beta choice kept; no permission`);
+    assert.deepEqual(await reminders(), [['Synthetic Imported Only Key', 'unrevealed', 'dismissed'], ['Synthetic Trial Offer', 'unrevealed', 'active']], step + ': the reminder list reads saved decisions and newer Library evidence');
+    assert.equal((await evaluate('chrome.storage.local.get(null)')).hclReminderRevisit, undefined, step + ': no recheck runs without a Library check');
+    pass(`${step} to ${newVersion}: history, queue, groups, verification results, imported history, locations and preferences unchanged; library, reminders, reviews and pairing unchanged; beta choice kept; no permission`);
   }
   assert.equal(await digest(from), hashes.from); assert.equal(await digest(to), hashes.to);
   pass('the archives were not modified');
