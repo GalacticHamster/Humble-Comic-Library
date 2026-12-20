@@ -196,3 +196,106 @@ test('Galactic Library also receives the newer status for a title’s key eviden
   assert.deepEqual(byTitle['Synthetic Comics - $18 Tier'], ['revealed', '2026-12-19T12:00:00.000Z']);
   assert.deepEqual(byTitle['Synthetic 30-day trial offer'], ['unrevealed', '2026-12-19T12:00:00.000Z']);
 });
+
+// ------------------------------------------------------------ acceptance: scheduling, concurrency, matching
+const failing = (f, parents) => async (path, init) => parents.has(path.split('/').pop()) ? {ok: false, status: 503, headers: {get: () => 'text/html'}, text: async () => ''} : f.fetcher(path, init);
+const since = (f, ms) => scope(f).observations.filter(o => Date.now() - Date.parse(o.observedAt) < ms).map(o => o.parentId);
+
+test('more than 20 due purchases with persistent failures: every readable purchase is reached, failures wait out the cooldown', async () => {
+  const f = library(35);
+  await sync(f, 'full'); await age(f, 30);
+  const broken = new Set(['parent-20', 'parent-25', 'parent-30', 'parent-34']), fetcher = failing(f, broken), offered = [];
+  for (let n = 0; n < 4; n++) { const v = await sync(f, 'refresh', fetcher); offered.push(v.reminders?.targets ?? 0); }
+  assert.deepEqual(offered, [20, 10, 0, 0], 'one bounded batch per check, then nothing due');
+  const fresh = new Set(since(f, 60000));
+  for (let i = 0; i < 35; i++) assert.equal(fresh.has('parent-' + i), !broken.has('parent-' + i), 'parent-' + i);
+  // After the cooldown only the purchases that could not be read are due again; their saved evidence is unchanged until then.
+  const st = copy(f.stored.hclReminderRevisit); for (const k of Object.keys(st.attempted)) st.attempted[k] = new Date(Date.now() - 3 * 3600000).toISOString();
+  await f.area.set({hclReminderRevisit: st});
+  const again = await sync(f, 'refresh');
+  assert.equal(again.reminders.targets, broken.size); assert.equal(again.reminders.failed, 0);
+  assert.equal(since(f, 60000).length, 35);
+});
+
+test('a key recheck never interrupts a sync running in another tab', async () => {
+  const f = library(8);
+  await sync(f, 'full'); await age(f, 30);
+  const sc = {principalId: scope(f).principalId, userId: scope(f).userId};
+  await f.area.set({hclLibraryEntitlementLease: {id: 'lease-other', syncId: 'sync-other', tabId: 99}});
+  assert.equal((await f.store('entitlementReminderTargets', {scope: sc, limit: 20})).length, 0);
+  assert.equal(f.stored.hclReminderRevisit, undefined, 'nothing is marked as attempted');
+  await assert.rejects(f.store('entitlementBegin', {scope: sc, confirmed: true, revisit: true}), /another tab/);
+  await f.area.set({hclLibraryEntitlementLease: null, hclLibraryEntitlementControl: {token: 'batch-other', tabId: 99, startedAt: new Date().toISOString()}});
+  await assert.rejects(f.store('entitlementBegin', {scope: sc, confirmed: true, revisit: true}), /another tab/);
+  assert.equal(f.stored.hclLibraryEntitlementControl.token, 'batch-other', 'the other batch keeps its slot');
+});
+
+test('pausing during the recheck keeps what was read; a backup restore during it saves nothing from it', async () => {
+  const f = library(9);
+  await sync(f, 'full'); await age(f, 30);
+  const s = runner(f);
+  s.subscribe(v => { if (v.phase === 'reminders' && v.reminders?.read === 2) s.pause(); });
+  await s.start({mode: 'refresh', context: await f.store('entitlementContext'), confirmed: true});
+  assert.equal(s.view.reminders.stopped, true); assert.equal(s.view.reminders.refreshed, 2);
+  assert.equal(since(f, 60000).length, 5 + 2);
+  const g = library(9);
+  await sync(g, 'full'); await age(g, 30);
+  const before = copy(scope(g).observations), r = runner(g);
+  let restored = false;
+  r.subscribe(v => { if (!restored && v.phase === 'reminders' && v.reminders?.read === 1) { restored = true; g.store('replace', g.H.restoreBackupState(g.H.createLibraryBackup(g.stored))); } });
+  await r.start({mode: 'refresh', context: await g.store('entitlementContext'), confirmed: true});
+  assert.ok(r.view.reminders.error, 'the recheck stops');
+  for (const id of ['key-5', 'key-6', 'key-7', 'key-8']) assert.equal(obs(g, id)?.observedAt, before.find(o => o.nativeId === id).observedAt, id);
+});
+
+function purchaseWith(titlesWithRedemption, legacyTitles = Object.keys(titlesWithRedemption), {observedAt = '2026-12-19T12:00:00.000Z', namespace = 'steam', keyType = 'Steam'} = {}) {
+  const {E, B} = load();
+  let n = 10;
+  const native = Object.entries(titlesWithRedemption).flatMap(([title, redeemed]) => [].concat(redeemed).map(r => {
+    const o = nativeObservation(E, {id: n++, parent: 200, title, parentTitle: 'Synthetic Game Bundle', namespace});
+    return E.observation({...o, observedAt, firstObservedAt: observedAt, eligibility: {...o.eligibility, ...(r === 'expired' ? {expired: true} : {}), redeemedAt: r === 'revealed' ? {state: 'date', value: '2026-12-01T00:00:00.000Z'} : {state: 'none', value: null}}});
+  }));
+  const titles = [...new Set(Object.keys(titlesWithRedemption))];
+  const state = {humbleAccountId: ACCOUNT, humbleProfileLabel: 'Main', libraryItems: titles.map(title => ({title, kind: 'game', source: 'humble', purchaseKey: 'K2', sourceBundle: 'Synthetic Game Bundle', purchasedAt: '2026-07-18T00:00:00.000Z'})),
+    purchaseSummaries: [{purchaseKey: 'K2', sourceBundle: 'Synthetic Game Bundle', purchasedAt: '2026-07-18T00:00:00.000Z', itemCount: titles.length}], libraryEntitlements: entitlements(native),
+    keyReminders: legacyTitles.map((title, i) => ({id: 'K2\u0000' + title + '\u0000' + i, purchaseKey: 'K2', title, sourceBundle: 'Synthetic Game Bundle', keyType, status: 'unrevealed', directRedeem: false, isExpired: false, checkedAt: '2026-10-31T00:00:00.000Z'}))};
+  const model = B.buildGroups({items: state.libraryItems, purchaseSummaries: state.purchaseSummaries, libraryEntitlements: state.libraryEntitlements, humbleAccountId: ACCOUNT});
+  return {B, state, groups: B.reconcile(model.groups).groups};
+}
+const now = Date.parse('2026-12-19T13:00:00Z');
+
+test('similar keys in one purchase are matched one to one: only the revealed tier is resolved', () => {
+  const {B, state, groups} = purchaseWith({'Synthetic Game - $10 Tier': 'unrevealed', 'Synthetic Game - $18 Tier': 'revealed', 'Synthetic Game Soundtrack': 'unrevealed'});
+  assert.deepEqual(copy(B.unifiedKeyReminders(state, groups, {}, now).map(r => r.title).sort()), ['Synthetic Game - $10 Tier', 'Synthetic Game Soundtrack']);
+  assert.deepEqual(copy([...B.legacyReminderEvidence(state, groups).values()].map(e => e.keyStatus).sort()), ['revealed', 'unrevealed', 'unrevealed']);
+});
+
+test('two copies of one key in a purchase cannot be told apart: the imported reminders keep their saved status', () => {
+  const {B, state, groups} = purchaseWith({'Synthetic Game': ['revealed', 'unrevealed']}, ['Synthetic Game', 'Synthetic Game']);
+  assert.equal(B.legacyReminderEvidence(state, groups).size, 0, 'no guess between identical copies');
+  const imported = B.unifiedKeyReminders(state, groups, {}, now).filter(r => !r.native);
+  assert.deepEqual(copy(imported.map(r => [r.status, r.checkedAt])), [['unrevealed', '2026-10-31T00:00:00.000Z'], ['unrevealed', '2026-10-31T00:00:00.000Z']]);
+});
+
+test('expired, snoozed and unmatched imported reminders are kept as decided', () => {
+  const {B, state, groups} = purchaseWith({'Synthetic Expired Key': 'expired', 'Synthetic Pending Key': 'unrevealed'}, ['Synthetic Expired Key', 'Synthetic Pending Key', 'Synthetic Key Not In Library']);
+  const rows = B.unifiedKeyReminders(state, groups, {}, now), byTitle = Object.fromEntries(rows.map(r => [r.title, r]));
+  assert.equal(byTitle['Synthetic Expired Key'].expired, true, 'an expired key stays listed as expired');
+  assert.equal(byTitle['Synthetic Key Not In Library'].checkedAt, '2026-10-31T00:00:00.000Z', 'unmatched evidence is kept unchanged');
+  const snooze = Object.fromEntries(byTitle['Synthetic Pending Key'].targets.map(t => [t.ref, {action: 'snoozed', basis: t.basis, until: '2027-01-01T00:00:00.000Z', updatedAt: '2026-12-18T00:00:00.000Z'}]));
+  const unmatched = Object.fromEntries(byTitle['Synthetic Key Not In Library'].targets.map(t => [t.ref, {action: 'dismissed', basis: t.basis, updatedAt: '2026-12-18T00:00:00.000Z'}]));
+  const reviewed = Object.fromEntries(B.unifiedKeyReminders(state, groups, {...snooze, ...unmatched}, now).map(r => [r.title, r.reviewState]));
+  assert.equal(reviewed['Synthetic Pending Key'], 'snoozed'); assert.equal(reviewed['Synthetic Key Not In Library'], 'dismissed');
+});
+
+test('Galactic Library: unmatched imported reminders are sent unchanged, and no entry claims activation', async () => {
+  const {state} = purchaseWith({'Synthetic Game - $18 Tier': 'revealed'}, ['Synthetic Game - $18 Tier', 'Synthetic Key Not In Library']);
+  const context = vm.createContext({console, Intl, Date, URL, TextEncoder, crypto: globalThis.crypto});
+  context.globalThis = context;
+  for (const file of ['library-entitlements.js', 'shared.js', 'library-browser.js', 'entitlement-share.js']) vm.runInContext(fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8'), context, {filename: file});
+  const feed = await context.HumbleEntitlements.project(copy(state), '33333333-3333-4333-8333-333333333333');
+  const byTitle = Object.fromEntries(feed.entries.map(e => [e.title, e]));
+  assert.equal(byTitle['Synthetic Game - $18 Tier'].keyStatus, 'revealed');
+  assert.deepEqual([byTitle['Synthetic Key Not In Library'].keyStatus, byTitle['Synthetic Key Not In Library'].checkedAt], ['unrevealed', '2026-10-31T00:00:00.000Z']);
+  assert.ok(feed.entries.every(e => e.activationStatus === 'unknown'));
+});

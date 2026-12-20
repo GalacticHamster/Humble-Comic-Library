@@ -1153,6 +1153,8 @@
           if(bound.some(s=>E.scopeKey(s)!==E.scopeKey(options.scope)))throw Error('This saved account is bound to a different Humble Library. Select the correct saved account first.');
           const existing=collection.scopes.find(s=>E.scopeKey(s)===E.scopeKey(options.scope));
           if(existing&&existing.localAccountId!==current.humbleAccountId)throw Error('This Humble Library belongs to another saved account.');
+          // A key recheck never interrupts a sync or another batch: it waits for the next check instead.
+          if(options.revisit===true&&(lease||pendingEntitlements.hclLibraryEntitlementControl&&Date.now()-Date.parse(pendingEntitlements.hclLibraryEntitlementControl.startedAt)<=15*60*1000))throw Error('A Library sync is running in another tab; key rechecks wait for it.');
           const sync=options.sync===undefined?null:E.syncBegin(options.sync,existing?.sync??null,lease);
           const token=global.crypto.randomUUID();
           await area.set({[key]:{token,tabId,principalId:scope[0],userId:scope[1],localAccountId:current.humbleAccountId,profileLabel:current.humbleProfileLabel,startedAt:new Date().toISOString(),...(sync?{sync}:{})},
@@ -1204,7 +1206,7 @@
           // synced Library only. When each was last offered is kept (hclReminderRevisit, scheduling state only,
           // not backed up) so a purchase that could not be read waits behind the others instead of blocking them.
           const [q]=args,scope=E.collection(current.libraryEntitlements).scopes.find(s=>s.localAccountId!==null&&s.localAccountId===current.humbleAccountId);
-          if(!scope||!q?.scope||E.scopeKey(scope)!==E.scopeKey(q.scope))return [];
+          if(!scope||!q?.scope||E.scopeKey(scope)!==E.scopeKey(q.scope)||pendingEntitlements.hclLibraryEntitlementLease)return [];
           const limit=Number.isInteger(q.limit)&&q.limit>=0?Math.min(q.limit,E.REMINDER_PARENTS):E.REMINDER_PARENTS,revisitKey='hclReminderRevisit',saved=(await area.get({[revisitKey]:null}))[revisitKey];
           const attempted=saved?.scope===E.scopeKey(scope)&&saved.attempted&&typeof saved.attempted==='object'?saved.attempted:{};
           const targets=E.reminderTargets(scope,attempted,{limit}),pending=new Set(E.reminderTargets(scope,{},{limit:Infinity,after:0}).map(t=>t.parentId)),at=new Date().toISOString();

@@ -833,13 +833,13 @@
     const targets = await store('entitlementReminderTargets', { scope, limit });
     const out = { targets: Array.isArray(targets) ? targets.length : 0, read: 0, refreshed: 0, failed: 0, unresolved: 0, stopped: false };
     if (!out.targets) return out;
-    const { token } = await store('entitlementBegin', { scope, confirmed: true, expectedAccountId: context.accountId, expectedProfileLabel: context.profileLabel });
+    const { token } = await store('entitlementBegin', { scope, confirmed: true, revisit: true, expectedAccountId: context.accountId, expectedProfileLabel: context.profileLabel });
     const checkedAt = new Date().toISOString(), observations = [];
     let finished = false;
     try {
       for (const t of targets) {
-        if (shouldStop()) { out.stopped = true; break; }
         progress({ ...out });
+        if (shouldStop()) { out.stopped = true; break; }
         let df;
         try { df = await read(fetcher, '/home/library/' + encodeURIComponent(t.parentId)); }
         catch (error) { if (halts(error)) throw error; out.failed++; continue; }
