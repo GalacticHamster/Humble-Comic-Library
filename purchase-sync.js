@@ -6,15 +6,19 @@
  // Only this versioned preference records the new product decision. Keep it
  // separate from account mappings, imports, library clears and backup restore.
  const preferenceWrites=new WeakMap();
- function sharingUpdate(area,change){const work=(preferenceWrites.get(area)??Promise.resolve()).then(async()=>{const value=await readSharing(area);const next=change?change(value):value;if(stable(value)!==stable(next))await area.set({[PREFERENCE]:next});return next;});preferenceWrites.set(area,work.catch(()=>{}));return work;}
+ function sharingUpdate(area,change,serialize=null){
+  const step=async()=>{const value=await readSharing(area);const next=change?change(value):value;if(stable(value)!==stable(next))await area.set({[PREFERENCE]:next});return next;};
+  if(typeof serialize==='function')return serialize(step);
+  const work=(preferenceWrites.get(area)??Promise.resolve()).then(step);preferenceWrites.set(area,work.catch(()=>{}));return work;
+ }
  async function readSharing(area){
   const value=(await area.get({[PREFERENCE]:null}))[PREFERENCE];
   if(value===null){const initial={version:1,humble:true,fanatical:true};await area.set({[PREFERENCE]:initial});return initial;}
   if(!value||!Number.isInteger(value.version)||value.version<1||providers.some(p=>typeof value[p]!=='boolean'))throw Error('Automatic sharing settings are unreadable. Your purchases were kept. Review sharing in Extension options.');
   return value;
  }
- const sharingPreferences=area=>sharingUpdate(area);
- async function sharingAllowed(area,provider){if(!providers.includes(provider))return false;return (await sharingPreferences(area))[provider];}
+ const sharingPreferences=(area,serialize=null)=>sharingUpdate(area,null,serialize);
+ async function sharingAllowed(area,provider,serialize=null){if(!providers.includes(provider))return false;return (await sharingPreferences(area,serialize))[provider];}
  const stable=value=>JSON.stringify(sort(value));
  function sort(value){if(Array.isArray(value))return value.map(sort);if(value&&typeof value==='object')return Object.fromEntries(Object.keys(value).sort().filter(k=>value[k]!==undefined).map(k=>[k,sort(value[k])]));return value;}
  async function fingerprint(raw){const data=root.GalacticPurchaseSnapshot.validate(raw);return root.GalacticPurchaseSnapshot.hash(stable({provider:data.provider,records:data.records.map(stable).sort()}));}
@@ -89,11 +93,15 @@
   return {patch:{[KEY]:next},retired};
  }
  function mapping(raw){if(!raw||Object.keys(raw).some(k=>!['id','localId','remoteId'].includes(k))||![raw.id,raw.localId,raw.remoteId].every(validId))throw Error('Invalid account relationship.');return raw;}
- function createCoordinator({runtime,area,alarms,service,role,catalog,ensureAccount=async()=>{},busy=async()=>false,revision=null,now=()=>Date.now(),coalesceMs=750,onActive=async()=>{},onSynced=async()=>{}}){
+ function createCoordinator({runtime,area,alarms,service,role,catalog,ensureAccount=async()=>{},busy=async()=>false,revision=null,now=()=>Date.now(),coalesceMs=750,onActive=async()=>{},onSynced=async()=>{},serialize=null}){
   const central=role==='gl',supported=central?providers:[role==='hb'?'humble':'fanatical'];let tail=Promise.resolve(),cycleTail=Promise.resolve(),timer,disposed=false;const jobs=new Map(),discoveryJobs=new Map(),availability=new Map(),discoveryErrors=new Map(),wakeTimers=new Map(),pendingDiscovery=new Map();
-  const allowed=p=>sharingAllowed(area,p);
+  const allowed=p=>sharingAllowed(area,p,serialize);
   async function read(){return (await area.get({[KEY]:{}}))[KEY];}
-  function update(provider,fn){const work=tail.then(async()=>{const all=await read(),previous=all[provider]??null,next=fn(previous);if(stable(previous)!==stable(next))await area.set({[KEY]:{...all,[provider]:next}});return next;});tail=work.catch(()=>{});return work;}
+  function update(provider,fn){
+   const step=async()=>{const all=await read(),previous=all[provider]??null,next=fn(previous);if(stable(previous)!==stable(next))await area.set({[KEY]:{...all,[provider]:next}});return next;};
+   if(typeof serialize==='function')return serialize(step);
+   const work=tail.then(step);tail=work.catch(()=>{});return work;
+  }
   function checkProvider(provider){if(!supported.includes(provider))throw Error('Wrong synchronization provider.');}
   async function accounts(provider){checkProvider(provider);let rows=await catalog(provider);if(!rows.length){await ensureAccount(provider);rows=await catalog(provider);}return Promise.all(rows.map(async a=>{const data=await service.snapshot(provider,a.accountRef);return {...a,transferCount:data.records.length,excluded:Math.max(0,a.count-(a.eligibleCount??data.records.length)),limitations:[...new Set([...(a.limitations??[]),...data.limitations])].slice(0,20),fingerprint:await fingerprint(data)};}));}
   async function getMapped(provider,state){const a=(await accounts(provider)).find(a=>a.stableId===state.localId);if(!a)throw Error('Mapped account is unavailable or replaced. Confirm a new account relationship.');return a;}
@@ -196,7 +204,7 @@
   async function local(message){const p=message.provider;checkProvider(p);
    if(message.action==='syncSetSharing'){
     if(typeof message.enabled!=='boolean')throw Error('Choose whether automatic sharing is enabled.');
-    await sharingUpdate(area,value=>({...value,[p]:message.enabled}));
+    await sharingUpdate(area,value=>({...value,[p]:message.enabled}),serialize);
     await alarms?.clear(ALARM+p);await alarms?.clear(ALARM+'discovery-'+p);
     if(message.enabled)await discover(p,undefined,true);
     else {const s=(await read())[p];if(s)try{await service.request(s.peerId,{type:PREFIX+'SUSPEND',provider:p,id:s.id,sharingDisabled:true});}catch{}}
@@ -326,7 +334,7 @@
     }
    }
   }
-  async function startup(){await sharingPreferences(area);for(const p of supported){const s=(await read())[p];if(needsRepair(s)&&!['sharing-disabled','operation-failed'].includes(s.errorCode))continue;await discover(p);}}
+  async function startup(){await sharingPreferences(area,serialize);for(const p of supported){const s=(await read())[p];if(needsRepair(s)&&!['sharing-disabled','operation-failed'].includes(s.errorCode))continue;await discover(p);}}
   function register(){service.setSync({external,local,allowed});alarms?.onAlarm?.addListener(alarm=>{if(alarm.name.startsWith(ALARM+'discovery-')){const p=alarm.name.slice((ALARM+'discovery-').length);if(supported.includes(p))discover(p).catch(()=>{});}else if(alarm.name.startsWith(ALARM)){const p=alarm.name.slice(ALARM.length);if(supported.includes(p))run(p).catch(()=>{});}});runtime.onStartup?.addListener(()=>startup().catch(()=>{}));runtime.onInstalled?.addListener(()=>startup().catch(()=>{}));startup().catch(()=>{});}
   async function notifyInvalidated(events){for(const event of events)try{await service.request(event.peerId,{type:PREFIX+'DISCONNECT',provider:event.provider,id:event.id});}catch{}}
   return {register,mark,run,local,external,allowed,discover,accounts,startup,configurationChanged,notifyInvalidated,dispose(){disposed=true;clearTimeout(timer);for(const t of wakeTimers.values())clearTimeout(t);}};

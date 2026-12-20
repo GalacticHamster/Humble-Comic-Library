@@ -11,6 +11,9 @@ Key reminders:
 Galactic Library companion:
 
 - Reminders Galactic Library shares for Manning, Nintendo, PlayStation and Xbox purchases are accepted, and those providers are named in ownership explanations.
+- Updated the shared matching policy to `2026-12-19.1` (`NORMALIZER_VERSION` 2, matching Galactic Library 1.2.0): trademark, service-mark, registered and copyright symbols are removed before Unicode normalization (`DOOM™` matches `Doom`); surname particles (`Le`, `van`, `de`, `di`, `al`, `bin` and similar) stay part of the surname when comparing author names; and dotted game initialisms followed by a colon, comma, dash or bracket match their undotted form (`S.T.A.L.K.E.R.: Shadow of Chernobyl` matches `STALKER: Shadow of Chernobyl`).
+- Synchronized shared purchase synchronization helper `purchase-sync.js` from Galactic Library 1.2.0 (adds optional `serialize` argument for callers; existing Humble Library behavior is unchanged).
+- `MATCH_ITEMS` v1 requests are unchanged: Humble Library does not send Steam AppIDs or undocumented contradiction metadata. Contradiction and AppID storefront checks await a future `MATCH_ITEMS` v2 contract.
 
 No saved data changes on upgrade; library, reminders, review decisions, Download Manager records and the Galactic Library pairing are kept.
 

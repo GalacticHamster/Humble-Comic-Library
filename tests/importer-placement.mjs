@@ -25,6 +25,8 @@ let child,checks=[];
 try{
   const archive=process.env.HB_RUNTIME_PACKAGE??(()=>{execFileSync('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',join(root,'scripts/package-release.ps1'),'-Target','Chrome','-OutputDirectory',temporary],{windowsHide:true,stdio:'pipe'});const {version}=JSON.parse(readFileSync(join(root,'manifest.json'),'utf8'));return join(temporary,`Humble-Comic-Library-${version}.zip`);})();
   execFileSync('powershell.exe',['-NoProfile','-Command','Expand-Archive -LiteralPath $env:Z -DestinationPath $env:D -Force'],{windowsHide:true,env:{...process.env,Z:archive,D:stage}});
+  const stagedManifest=JSON.parse(readFileSync(join(stage,'manifest.json'),'utf8'));
+  assert.equal(Boolean(stagedManifest.browser_specific_settings?.gecko),false,'importer-placement.mjs is Chrome-only; do not pass a Firefox manifest.');
   child=spawn(binary,['--headless=new','--no-first-run','--no-default-browser-check','--disable-background-networking',`--user-data-dir=${profile}`,'--remote-debugging-pipe','--enable-unsafe-extension-debugging','about:blank'],{windowsHide:true,stdio:['ignore','pipe','pipe','pipe','pipe']});
   const driver=chromePipe(child);await driver.send('Extensions.loadUnpacked',{path:stage});
   const target=await driver.send('Target.createTarget',{url:'about:blank'}),{sessionId}=await driver.send('Target.attachToTarget',{targetId:target.targetId,flatten:true});

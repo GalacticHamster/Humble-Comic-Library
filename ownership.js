@@ -13,7 +13,7 @@
   // Store punctuation in a dotted initialism is presentation only. Keep this
   // game-only and compare the complete title, retaining numbers and editions.
   function gameAcronymKey(title){
-    return policy.presentationTitle(String(title??'').replace(/\b(?:[A-Za-z]\.){2,}[A-Za-z]\.?(?=\s|$)/gu,value=>value.replace(/\./gu,'')),'game');
+    return policy.presentationTitle(String(title??'').replace(/\b(?:[A-Za-z]\.){2,}[A-Za-z]\.?(?=$|[\s:,\-\u2013\u2014)\]])/gu,value=>value.replace(/\./gu,'')),'game');
   }
   const fullTitleMatches=(offered,stored,kind)=>policy.fullTitleMatches(offered,stored,kind)
     ||kind==='game'&&Boolean(gameAcronymKey(offered))&&gameAcronymKey(offered)===gameAcronymKey(stored);

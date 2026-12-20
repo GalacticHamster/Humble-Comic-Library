@@ -1,12 +1,17 @@
 // BEGIN SHARED MATCHING POLICY
 (function installLibraryMatchingPolicy(global) {
   'use strict';
+  const POLICY_VERSION = '2026-12-19.1';
+  const NORMALIZER_VERSION = 2;
   const roman = { i: 1, ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9, x: 10 };
+  const TRADEMARK_SYMBOLS = /[\u2122\u2120\u00ae\u00a9]/gu;
+  const SURNAME_PARTICLES = new Set(['le', 'la', 'de', 'del', 'della', 'di', 'da', 'du', 'des', 'dos', 'das', 'van', 'von', 'der', 'den', 'ten', 'ter', 'ibn', 'bin', 'binti', 'al', 'el', 'mc', 'mac', 'st', 'san', 'santa']);
   // Comic is a presentation category for books, never an identity assertion.
   const identityKind = kind => kind === 'comic' ? 'book' : kind;
   function presentationTitle(value, kind = 'book') {
     kind = identityKind(kind);
-    let title = String(value ?? '').normalize('NFKC').toLowerCase().trim();
+    // Strip trademark/service-mark/registered/copyright symbols before NFKC so ™/℠ do not expand to TM/SM.
+    let title = String(value ?? '').replace(TRADEMARK_SYMBOLS, ' ').normalize('NFKC').toLowerCase().trim();
     if (kind === 'book') {
       const format = /\s+(?:\(digital\)|(?:[\[(]\s*)?(?:pdf|cbz|cbr|epub|mobi|kindle|tp|tpb|hc|hardcover|paperback|trade paperback|digital edition)(?:\s*[\])])?)\s*$/iu;
       while (format.test(title)) title = title.replace(format, '').trim();
@@ -109,7 +114,7 @@
   // Prefer explicit structure/semantic markers to a list of accepted titles.
   function revisionTitleParts(value, kind = 'book') {
     kind = identityKind(kind);
-    const title = String(value ?? '').normalize('NFKC').replace(/\s+/gu, ' ').trim();
+    const title = String(value ?? '').replace(TRADEMARK_SYMBOLS, ' ').normalize('NFKC').replace(/\s+/gu, ' ').trim();
     const result = (base, qualifier = '') => ({base, qualifier});
     if (!['book', 'audiobook', 'software'].includes(kind)) return result(title);
     if (kind === 'software') {
@@ -237,6 +242,15 @@
     if (comma) name = comma[2] + ' ' + comma[1];
     return name.replace(/['\u2018\u2019]/gu, '').replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').replace(/\s+/gu, ' ').trim();
   }
+  function splitPersonName(tokens) {
+    let surnameStart = tokens.length - 1;
+    while (surnameStart > 1 && SURNAME_PARTICLES.has(tokens[surnameStart - 1])) surnameStart--;
+    return {
+      given: tokens[0],
+      middle: tokens.slice(1, surnameStart),
+      surname: tokens.slice(surnameStart).join(' ')
+    };
+  }
   function authorNameVariant(left, right) {
     const a = personKey(left), b = personKey(right);
     if (!a || !b) return false;
@@ -245,13 +259,13 @@
     const l = a.split(' '), r = b.split(' ');
     if (l.length < 2 || r.length < 2) return false;
     if ([...l].sort().join(' ') === [...r].sort().join(' ')) return true;
-    if (l.at(-1) !== r.at(-1)) return false;
+    const lp = splitPersonName(l), rp = splitPersonName(r);
+    if (lp.surname !== rp.surname) return false;
     const given = (x, y) => x === y || x.length === 1 && y.startsWith(x) || y.length === 1 && x.startsWith(y);
-    if (!given(l[0], r[0])) return false;
+    if (!given(lp.given, rp.given)) return false;
     // An omitted middle name is missing information; two explicit incompatible
     // middle names are not silently equivalent. Initials remain review-only.
-    const lm = l.slice(1, -1), rm = r.slice(1, -1);
-    return !lm.length || !rm.length || lm.length === rm.length && lm.every((name, index) => given(name, rm[index]));
+    return !lp.middle.length || !rp.middle.length || lp.middle.length === rp.middle.length && lp.middle.every((name, index) => given(name, rp.middle[index]));
   }
   function authorRelation(left = [], right = []) {
     const a = (Array.isArray(left) ? left : [left]).map(personKey).filter(Boolean);
@@ -285,7 +299,7 @@
     if (fraction && Number(fraction[2])) return String(Number(fraction[1]) / Number(fraction[2]));
     return /^\d+(?:\.\d+)?$/u.test(text) ? String(Number(text)) : presentationTitle(text, 'unit');
   }
-  global.LibraryMatchingPolicy = Object.freeze({ presentationTitle, ownershipTitleKeys, fullTitleMatches,
+  global.LibraryMatchingPolicy = Object.freeze({ POLICY_VERSION, NORMALIZER_VERSION, presentationTitle, ownershipTitleKeys, fullTitleMatches,
     gameInstallmentConflict, relatedPresentationReason, relatedTitleKeys, trailingTitleQualifier, revisionTitleParts, collectionTitleParts, collectionTitleRelation, revisionWordingConflict, numberedCollectionRelation, personKey, authorRelation, authorNames, unitKey, ambiguousWorks });
 }(globalThis));
 // END SHARED MATCHING POLICY
