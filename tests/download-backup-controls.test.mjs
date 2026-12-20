@@ -7,7 +7,8 @@ import fs from 'node:fs';
 import {load, fakeDownloads, file, settle, ACCOUNT} from './download-fixture.mjs';
 
 function altered(module, pairs, deps = []) {
-  let source = fs.readFileSync(new URL('../' + module, import.meta.url), 'utf8');
+  // Line endings follow the checkout (CRLF on Windows with autocrlf); the patterns below are written with LF.
+  let source = fs.readFileSync(new URL('../' + module, import.meta.url), 'utf8').replace(/\r\n/gu, '\n');
   for (const [from, to] of pairs) { assert.equal(source.split(from).length, 2, module + ': ' + from.slice(0, 60)); source = source.replace(from, () => to); }
   return load(deps, {}, {[module]: source});
 }

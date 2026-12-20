@@ -640,7 +640,8 @@ async function forbidden(engineLib, settings) {
 test('negative control: without the per-file transfer limit a refused file is transferred again and again', async () => {
   assert.equal(await forbidden(L, {breakerEvents: 1000, breakerMinMargin: 1000}), 3);
   // Both places that enforce the limit are removed: before a transfer starts, and after it fails.
-  const source = fs.readFileSync(new URL('../download-core.js', import.meta.url), 'utf8');
+  // Line endings follow the checkout (CRLF on Windows with autocrlf); the checks below are written with LF.
+  const source = fs.readFileSync(new URL('../download-core.js', import.meta.url), 'utf8').replace(/\r\n/gu, '\n');
   const checks = ["if (it.initiations >= config.maxInitiations) { move(it, 'failed', { error: 'transfer-limit' }); await t.put('queue', it); return null; }",
     "if (!resumable && it.initiations >= config.maxInitiations) move(it, 'failed', { error: code });\n      else move("];
   for (const c of checks) assert.equal(source.split(c).length, 2, c.slice(0, 60));
