@@ -415,6 +415,80 @@ The tests should demonstrate that:
 5. Existing correct behavior did not regress.
 
 --------------------------------------------------
+PHASE 1D POLICY, IDENTIFIERS & CURRENT BOUNDARIES
+--------------------------------------------------
+
+Shared matching policy version: `2026-12-19.1` (`NORMALIZER_VERSION: 2`,
+block SHA-256 `f7304c4819a1d7759526c66eecd16b406e37c0da6305742fff8839da008f3c51`),
+synchronized across Galactic Library `1.2.0`, Humble Library `1.2.2`, and
+Fanatical Library `1.1.1`.
+
+Implemented normalization (active across GL, HB, and FAN):
+
+- trademark, service-mark, registered, and copyright symbols (`™`, `℠`, `®`, `©`)
+  are stripped before NFKC normalization so they do not expand into title words
+- author-name comparisons keep compound surname particles (such as `Le`, `van`,
+  `von`, `de`, `di`, `del`, `ibn`, `bin`, and `al`) attached to the surname
+- dotted game initialisms followed by punctuation or a subtitle match their
+  undotted form (`S.T.A.L.K.E.R.: Shadow of Chernobyl` matches
+  `STALKER: Shadow of Chernobyl`) while preserving numbers and editions
+
+Games, platform identifiers, and contradicting metadata (implemented in GL's
+matcher; active for Library grouping when metadata is present):
+
+- two different Steam App IDs on same-titled games are a conflict (degrading to
+  Possible and keeping canonical groups separate); a shared App ID identifies
+  the same product even after a rename
+- provider release dates describe a printing, digital release, port, or regional
+  release; a shared validated ISBN, ASIN, or Steam App ID overrides a
+  release-date difference
+- contradicting metadata between an offer and a saved record degrades an
+  identical-title match to Possible:
+  - release year more than 1 year apart (games, film, TV) or 2 years apart
+    (books, audiobooks)
+  - no developer in common (games)
+  - different director, narrator, or translator
+  - abridged versus unabridged edition
+  - different collected issue set on a comic printing
+- missing metadata values are neutral and never create negative ownership evidence
+- differences between two saved copies do not by themselves downgrade an
+  otherwise matching title-only offer
+
+Entitlements, keys, overrides, and simplicity principles:
+
+- duplicate-purchase prevention uses practical ownership evidence rather than
+  requiring absolute proof of permanent ownership
+- purchased entitlements, unredeemed keys, and confirmed external platform
+  activation remain distinct: revealing a key on Humble or Fanatical never
+  implies Steam activation (external activation stays unknown unless observed)
+- explicit user corrections, manual match decisions, and ownership overrides
+  always win over automatic heuristics without erasing original provenance
+- advanced multi-account and multi-profile capabilities must not complicate the
+  ordinary single-account experience
+
+Current protocol limitations (MATCH_ITEMS v1):
+
+- MATCH_ITEMS v1 remains unchanged across GL `1.2.0`, HB `1.2.2`, and FAN
+  `1.1.1`. `identifiers` accepts only `isbn`, `asin`, and `workId` — a batch
+  containing `identifiers.steamAppId` is rejected as a whole.
+- Request-side `publicationDate`, `developers`, and other contradiction metadata
+  are not passed through MATCH_ITEMS v1. Consequently, Phase 1D App ID and
+  contradiction rules affect GL Library grouping today; storefront-level
+  enforcement awaits negotiated MATCH_ITEMS v2 and provider metadata acquisition.
+- Fanatical order payloads expose `steam.id` without confirming whether every
+  value is a Steam application ID or a package/subscription ID. No speculative
+  reinterpretation or migration is active.
+
+Planned / deferred (not yet implemented):
+
+- **S5 homonym policy:** title-only identical matches with missing metadata
+  (e.g., short or generic game/film/TV/comic-issue titles) currently remain
+  Owned; any cap to Possible awaits realistic-library measurement in Phase 2.
+- **Phase 2 metadata & protocol expansion:** negotiated MATCH_ITEMS v2 (keeping
+  v1 backward-compatible), actual provider metadata acquisition, and a unified
+  three-axis entitlement representation preserving practical ownership badges.
+
+--------------------------------------------------
 BEFORE FINISHING
 --------------------------------------------------
 
