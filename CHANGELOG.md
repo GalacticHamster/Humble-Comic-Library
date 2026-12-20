@@ -1,11 +1,18 @@
 # Changelog
 
-## Unreleased
+## 1.2.2
 
 Key reminders:
 
 - **Check recent purchases** rechecks up to 20 earlier purchases whose keys Humble last listed as not redeemed, oldest first, even when no purchase is new. Keys revealed since the last full sync no longer remain as reminders. Each recheck is one Library page request per purchase, skipped for purchases checked in the last two hours.
 - Reminders saved by purchase imports before Humble's 2026 redesign are no longer refreshed by Humble. When the Library sync has newer evidence for the same key, it is shown instead: a key Humble now lists as revealed is no longer listed, and Galactic Library receives the newer status and check date. Other reminders of the same purchase, such as a separate trial offer, are unaffected. Activation on another store stays unknown.
+- A key recheck waits while a sync runs in another Humble tab, so it never interrupts that sync.
+
+Galactic Library companion:
+
+- Reminders Galactic Library shares for Manning, Nintendo, PlayStation and Xbox purchases are accepted, and those providers are named in ownership explanations.
+
+No saved data changes on upgrade; library, reminders, review decisions, Download Manager records and the Galactic Library pairing are kept.
 
 ## 1.2.1
 

@@ -19,7 +19,7 @@ Prices and tier summaries require concrete metadata belonging to the current off
 - **Chrome:** Install the published Humble Library from its Chrome Web Store listing.
 - **Firefox desktop 140+:** Install the signed published Humble Library through Firefox Add-ons.
 
-Version 1.2.1 is prepared locally for both stores. It contains Download Manager maintenance fixes; the Download Manager beta was introduced in 1.2.0.
+Version 1.2.2 is prepared locally for both stores. It keeps key reminders current with Check recent purchases and improves Galactic Library reminder sharing; 1.2.1 contained Download Manager maintenance fixes, and the Download Manager beta was introduced in 1.2.0.
 
 For source installation or temporary Firefox testing, see [Development and testing](#development-and-testing). Those instructions are separate from store installation.
 

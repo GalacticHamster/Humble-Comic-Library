@@ -17,7 +17,7 @@ try {
     windowsHide: true, env: {...process.env, BETA_TEST_ZIP: archive, BETA_TEST_STAGE: stage}
   });
   const manifest = JSON.parse(await readFile(join(stage, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '1.2.1');
+  assert.equal(manifest.version, '1.2.2');
   assert.deepEqual(manifest.optional_permissions, ['downloads']);
   session = await openSession({browser: firefox ? 'firefox' : 'chrome', profile: join(temp,'profile'), extension: stage, downloads: join(temp,'downloads'),
     headless: !nativePrompt, firefoxPrefs: { 'extensions.webextOptionalPermissionPrompts': nativePrompt }, args: nativePrompt ? ['--force-renderer-accessibility'] : []});
