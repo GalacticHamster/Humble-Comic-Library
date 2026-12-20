@@ -2,7 +2,7 @@
 
 Sync full Library reads the pages Humble currently makes accessible. Finishing
 that traversal is not proof that Humble exposes every historical purchase. Check
-recent purchases revisits only recent pages; it does not repeat older pages.
+recent purchases revisits only recent pages; it does not repeat older pages. It then rechecks the keys of up to 20 earlier purchases that still have a key Humble listed as not redeemed, one Library page request per purchase (see [reminder sharing](reminder-sharing.md)).
 Scan details retains page totals, saved observations, unresolved items and actual
 coverage issues. A count that does not reconcile with Humble's row total is a
 coverage discrepancy, not proof that a particular purchase is missing.
