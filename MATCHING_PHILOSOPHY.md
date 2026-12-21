@@ -491,6 +491,16 @@ Entitlements, keys, overrides, and simplicity principles:
   rebinding.
 - advanced multi-account and multi-profile capabilities must not complicate the
   ordinary single-account experience
+- **Presumption of Library Accessibility (established product requirement):**
+  previously accessible user data remains accessible unless there is affirmative
+  evidence that it cannot safely be read. Validation protects data; it must not
+  unnecessarily prevent access to it. Validating saved data for reading is
+  distinct from validating proposed changes for safe persistence. When
+  validation fails, contain the failure at the narrowest boundary: block the
+  unsafe operation (for example a synchronization or reconciliation write that
+  depends on unverified metadata), not unrelated browsing, searching, matching
+  or export of otherwise valid records. Original data and supporting metadata
+  are preserved, never silently discarded, repaired or presented as verified.
 
 Current protocol limitations (MATCH_ITEMS v1):
 
