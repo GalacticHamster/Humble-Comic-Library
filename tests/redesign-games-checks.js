@@ -21,6 +21,28 @@
   check(state('Synthetic Strategy')==='elsewhere','a game Galactic Library reports from another store is Owned elsewhere');
   check(state('Synthetic Saga Remastered')==='possible','a related saved title makes a remaster Possible, not Owned');
   check(state('Synthetic Saga 2 Remastered')==='new','a saved first game does not imply its numbered sequel');
+  // Issue #3: ownership badges never cover native artwork labels such as Steam review ratings.
+  const cardOf=title=>[...document.querySelectorAll('[data-testid="bundle-item-card"]')].find(card=>card.querySelector('img').alt===title);
+  const buttonOf=title=>cardOf(title).closest('li').querySelectorAll('.hcl-status-button');
+  const overlaps=(a,b)=>a.left<b.right&&b.left<a.right&&a.top<b.bottom&&b.top<a.bottom;
+  const clear=title=>{const b=buttonOf(title)[0]?.getBoundingClientRect();return Boolean(b)&&[...cardOf(title).querySelectorAll('[data-native-label]')].every(n=>!overlaps(b,n.getBoundingClientRect()));};
+  const labelled=['Synthetic Owned Game','Synthetic Saga Remastered','Synthetic Strategy'];
+  await wait(()=>labelled.every(clear),'a badge still covers a native artwork label');
+  const placement=title=>buttonOf(title)[0].parentElement.dataset.hclBadgePlacement;
+  check(placement('Synthetic Owned Game')==='top-right','an Owned badge moves upper-right when a Steam rating occupies upper-left');
+  check(placement('Synthetic Saga Remastered')==='top-right','a Possible badge moves upper-right when a Steam rating occupies upper-left');
+  check(placement('Synthetic Strategy')==='below-native','with both upper corners occupied the badge sits just below the native labels');
+  const plain=buttonOf('Synthetic Shooter')[0],plainHost=plain.parentElement.getBoundingClientRect(),plainBox=plain.getBoundingClientRect();
+  const plainStyle=getComputedStyle(plain);
+  check(placement('Synthetic Shooter')===undefined&&plainStyle.left==='6.4px'&&plainStyle.top==='6.4px'&&plainBox.left<plainHost.left+plainHost.width/2,'artwork without native labels keeps the existing upper-left badge');
+  check([...document.querySelectorAll('[data-native-label]')].every(n=>getComputedStyle(n).visibility==='visible'&&n.isConnected),'native labels stay visible and in place');
+  check(getComputedStyle(buttonOf('Synthetic Owned Game')[0]).backgroundColor===getComputedStyle(plain).backgroundColor||buttonOf('Synthetic Owned Game')[0].dataset.state!==plain.dataset.state,'badge colours are unchanged by placement');
+  // Repeated refreshes and a narrower layout neither duplicate badges nor reintroduce the overlap.
+  const grid=document.querySelector('#game-cards');grid.style.width='520px';window.dispatchEvent(new Event('resize'));
+  await new Promise(r=>setTimeout(r,400));
+  await wait(()=>labelled.every(clear),'a narrower layout reintroduced an overlap');
+  check([...document.querySelectorAll('[data-testid="bundle-item-card"]')].every(card=>card.closest('li').querySelectorAll('.hcl-status-button').length===1),'refreshes keep exactly one badge per card');
+  grid.style.width='';window.dispatchEvent(new Event('resize'));await new Promise(r=>setTimeout(r,400));
   check(state('Synthetic Shooter')==='new','a saved numbered sequel does not imply the first game');
   check(/Owned 1 · Owned elsewhere 1 · New 2 · Partial 0 · Possible 1/.test(summary()),'summary totals count the five games');
   check(/\$10\.00 tier: 0 new \/ 2/.test(summary())&&/\$20\.00 tier: 1 new \/ 4/.test(summary())&&/\$30\.00 tier: 2 new \/ 5/.test(summary()),'tier summaries are cumulative');
@@ -43,6 +65,6 @@
   await wait(()=>document.querySelectorAll('.hcl-status-button').length===5&&/Owned elsewhere 1/.test(summary()),'returning cards were not compared again');
   check(!document.querySelector('#hcl-progress')||!/No active bundle items/.test(document.querySelector('#hcl-progress').textContent),'returning cards replace the no-items message with a fresh comparison');
   window.redesignResult={checks};
- }catch(error){window.redesignResult={checks,error:error.stack??String(error)};}
+ }catch(error){window.redesignResult={checks,error:String(error?.message??error)+'\n'+(error?.stack??'')};}
  await fetch('/test-result',{method:'POST',body:JSON.stringify(window.redesignResult)});
 })();

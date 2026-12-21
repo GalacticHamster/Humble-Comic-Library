@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Storefront badges no longer cover Steam ratings (issue #3):** On Humble game bundle pages, the New/Owned/Possible/Partial badge was pinned to the upper-left corner of the artwork, where Humble shows its Steam review rating and labels such as DLC. The badge now moves to the upper-right corner when the upper-left corner has a native label, or just below the labels when both corners are used. Artwork without native labels keeps the badge in its usual place. Colors, tooltips and matching are unchanged.
+
 ## 1.2.2
 
 Key reminders:

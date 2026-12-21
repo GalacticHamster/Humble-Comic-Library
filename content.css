@@ -435,3 +435,12 @@
 #hcl-summary .hcl-title-row > .hcl-wishlist-control { margin: 0 !important; }
 .hcl-title-row > [role="status"] { grid-column: 1 / -1; }
 .hcl-title-row > [role="status"]:empty { display: none; }
+
+/* Native artwork labels (for example Steam review ratings) keep their corner
+   (issue #3). Placement is measured in content.js; colors, borders and
+   tooltips are unchanged. */
+.hcl-badge-host[data-hcl-badge-placement="top-right"] > .hcl-status-button,
+.hcl-badge-host[data-hcl-badge-placement="top-right"]::after { left: auto; right: .4rem; }
+.hcl-badge-host[data-hcl-badge-placement="top-right"] > .hcl-encore-marker { inset: .4rem .4rem auto auto; }
+.hcl-badge-host[data-hcl-badge-placement="below-native"] > .hcl-status-button,
+.hcl-badge-host[data-hcl-badge-placement="below-native"]::after { top: var(--hcl-badge-top, .4rem); }

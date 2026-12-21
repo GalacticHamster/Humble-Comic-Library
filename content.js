@@ -1657,7 +1657,7 @@ function clearBundleAnnotations() {
   });
   document.querySelectorAll('.hcl-owned-item, .hcl-unchecked-item, .hcl-elsewhere-item, .hcl-new-item, .hcl-possible-item, .hcl-partial-item, .hcl-badge-host, .hcl-card-owned, .hcl-card-unchecked, .hcl-card-elsewhere, .hcl-card-new, .hcl-card-possible, .hcl-card-partial, .hcl-cover-owned, .hcl-cover-unchecked, .hcl-cover-elsewhere, .hcl-cover-new, .hcl-cover-possible, .hcl-cover-partial').forEach((item) => {
     // Discard our inherited tooltip when a card is cleared or leaves this route.
-    if (item.classList.contains('hcl-badge-host')) item.removeAttribute('title');
+    if (item.classList.contains('hcl-badge-host')) { item.removeAttribute('title'); delete item.dataset.hclBadgePlacement; item.style.removeProperty('--hcl-badge-top'); }
     item.classList.remove('hcl-owned-item', 'hcl-elsewhere-item', 'hcl-new-item', 'hcl-possible-item', 'hcl-partial-item', 'hcl-badge-host', 'hcl-card-owned', 'hcl-card-elsewhere', 'hcl-card-new', 'hcl-card-possible', 'hcl-card-partial', 'hcl-cover-owned', 'hcl-cover-elsewhere', 'hcl-cover-new', 'hcl-cover-possible', 'hcl-cover-partial');
     delete item.dataset.hclBadge;
     item.classList.remove('hcl-unchecked-item', 'hcl-card-unchecked', 'hcl-cover-unchecked');
@@ -2500,6 +2500,49 @@ function significantTokens(title) {
   return new Set(HumbleComicLibrary.titleKey(title).split(' ').filter((token) => token.length > 1 && !ignore.has(token)));
 }
 
+// Storefront artwork can carry native labels (Steam review rating, DLC and
+// similar pills) in its upper corners. Keep the ownership badge clear of them:
+// upper-left when free, otherwise upper-right, otherwise just below the native
+// row. Only measured, visible, non-HB elements in the artwork's upper band count.
+function nativeArtworkOccupancy(host) {
+  const thumbnail = host?.querySelector?.('[data-testid="product-thumbnail"], [data-testid="bundle-item-native-image"]');
+  const media = thumbnail?.parentElement;
+  if (!media || !host.contains(media)) return null;
+  const box = media.getBoundingClientRect(), hostBox = host.getBoundingClientRect();
+  if (!box.width || !box.height) return null;
+  const occupied = { left: 0, right: 0 };
+  for (const element of media.querySelectorAll('*')) {
+    if (thumbnail.contains(element) || element.closest('.hcl-status-button, .hcl-encore-marker, [id^="hcl-"]') || element.children.length) continue;
+    const rect = element.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2 || rect.top - box.top > box.height * 0.4) continue;
+    const style = getComputedStyle(element);
+    if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) continue;
+    const side = (rect.left + rect.right) / 2 - box.left < box.width / 2 ? 'left' : 'right';
+    occupied[side] = Math.max(occupied[side], Math.ceil(rect.bottom - hostBox.top));
+  }
+  return occupied;
+}
+function placeOwnershipBadge(host) {
+  if (!host?.isConnected || !host.classList.contains('hcl-badge-host')) return;
+  const occupied = nativeArtworkOccupancy(host);
+  const placement = !occupied || !occupied.left ? '' : !occupied.right ? 'top-right' : 'below-native';
+  if ((host.dataset.hclBadgePlacement ?? '') !== placement) {
+    if (placement) host.dataset.hclBadgePlacement = placement; else delete host.dataset.hclBadgePlacement;
+  }
+  const top = placement === 'below-native' ? `${Math.max(occupied.left, occupied.right) + 4}px` : '';
+  if (host.style.getPropertyValue('--hcl-badge-top') !== top) {
+    if (top) host.style.setProperty('--hcl-badge-top', top); else host.style.removeProperty('--hcl-badge-top');
+  }
+}
+// Native labels can render after our annotation (hydration, lazy content) and
+// layouts change with the viewport. Re-measure only; never rebuild badges here.
+let badgePlacementTimer = 0;
+function refreshBadgePlacements() {
+  clearTimeout(badgePlacementTimer);
+  badgePlacementTimer = setTimeout(() => { for (const host of document.querySelectorAll('.hcl-badge-host')) placeOwnershipBadge(host); }, 150);
+}
+if (typeof window !== 'undefined') window.addEventListener?.('resize', refreshBadgePlacements, { passive: true });
+
 function annotateBundleItem(bundleItem, match) {
   if (!bundleItem.element.isConnected) return;
   const isOwned = match.state === 'owned';
@@ -2540,6 +2583,8 @@ function annotateBundleItem(bundleItem, match) {
     });
     badgeHost.classList.add('hcl-interactive-badge');
     badgeHost.append(button);
+    placeOwnershipBadge(badgeHost);
+    for (const delay of [400, 1500]) setTimeout(() => placeOwnershipBadge(badgeHost), delay);
     if(!redesignedCard&&(isPossible||isPartial)){const noteHost=bundleItem.container??badgeHost;appendRelatedTitles(noteHost,match);}
   }
   const stateClass = isOwned ? 'owned' : isElsewhere ? 'elsewhere' : isPartial ? 'partial' : isPossible ? 'possible' : isUnchecked ? 'unchecked' : 'new';
