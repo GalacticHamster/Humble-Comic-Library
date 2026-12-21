@@ -962,8 +962,15 @@ async function queryGalacticLibrary(items, itemKind, comparison, job, diagnostic
     lookup.status = `Available. ${matchCount} exact non-Humble title match${matchCount === 1 ? '' : 'es'}.`;
     lookup.error = lookup.failuresByKey.size ? `${lookup.failuresByKey.size} incomplete ownership checks. ${lookup.failuresByKey.values().next().value}` : null;
   } catch (error) {
-    lookup.status = 'Some checks unavailable.';
     const message = String(error?.message ?? error);
+    // Invalidate cached connection/capability state on transport or version failure
+    // so a subsequent retry re-negotiates cleanly after worker restart or GL update.
+    if (/incompatible|receiving end|could not establish|unavailable|disconnected/iu.test(message)) {
+      lookup.connectionState = null;
+      lookup.matchApiVersion = null;
+      lookup.softwareCapability = null;
+    }
+    lookup.status = 'Some checks unavailable.';
     for (const requestId of requested.keys()) if (!lookup.resultsByKey.has(requestId)) lookup.failuresByKey.set(requestId, message);
     lookup.error = message;
   } finally {
