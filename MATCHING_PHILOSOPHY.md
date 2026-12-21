@@ -456,11 +456,26 @@ matcher; active for Library grouping when metadata is present):
 
 Entitlements, keys, overrides, and simplicity principles:
 
+- **Presumption of Ownership (established product requirement):** presence in a
+  user's personal library establishes a rebuttable presumption of ownership.
+  Galactic Library requires affirmative evidence of non-ownership (such as
+  confirmed subscription-only access, rental-only access, expired unclaimed
+  entitlements, or explicit return/revocation) rather than requiring affirmative
+  proof of purchase.
 - duplicate-purchase prevention uses practical ownership evidence rather than
-  requiring absolute proof of permanent ownership
+  requiring absolute proof of permanent ownership; missing metadata, uncertain
+  acquisition method, and unconfirmed external activation do not independently
+  weaken ownership
 - purchased entitlements, unredeemed keys, and confirmed external platform
-  activation remain distinct: revealing a key on Humble or Fanatical never
-  implies Steam activation (external activation stays unknown unless observed)
+  activation remain distinct: purchased unredeemed keys and revealed keys with
+  unknown external activation count as Owned, and a passed claim or redemption
+  deadline must not automatically invalidate previously obtained or redeemed
+  entitlements; revealing a key on Humble or Fanatical never implies Steam
+  activation (external activation stays unknown unless observed)
+- subscription availability never negates independent purchase evidence, general
+  storefront listings and subscription catalogs do not establish personal
+  library membership, and incomplete scans or ambiguous evidence never erase
+  established ownership
 - explicit user corrections, manual match decisions, and ownership overrides
   always win over automatic heuristics without erasing original provenance
 - advanced multi-account and multi-profile capabilities must not complicate the
