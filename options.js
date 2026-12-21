@@ -1772,7 +1772,8 @@
 
   document.querySelector('#export-library').addEventListener('click', async () => {
     const saved = await chrome.storage.local.get({...HumbleComicLibrary.LIBRARY_STATE_DEFAULTS, humbleKeyReviews: {}, wishlistItems: []});
-    const contents = JSON.stringify(HumbleComicLibrary.createLibraryBackup(saved), null, 2);
+    // Raw Humble account IDs never leave this browser (keyed in exported backups).
+    const contents = JSON.stringify(await HumbleComicLibrary.exportLibraryBackup(saved, chrome.storage.local), null, 2);
     const url = URL.createObjectURL(new Blob([contents], { type: 'application/json' }));
     const link = Object.assign(document.createElement('a'), { href: url, download: 'humble-library-export.json' });
     link.click();

@@ -783,6 +783,57 @@
     return { humbleAccountId:value.accountId??null, libraryItems, purchaseSummaries, keyReminders, keyReminderScan, lastImport, mediaImportVersion, customCollectionMappings, historicalLibraryItems, historicalPurchaseSummaries, humbleProfileLabel, profileArchives, mediaTypeOverrides, rejectedPurchaseItems, libraryEntitlements, ...reviews };
   }
 
+  // F-P2-10: exported backups never contain raw Humble account IDs. Library
+  // scope identities are replaced by HMAC-SHA-256 values keyed by a local
+  // installation secret that is never exported. On this installation a restore
+  // maps them back to the saved raw IDs; elsewhere the next Library check
+  // re-establishes them for that saved account (Presumption of Account Continuity).
+  const INSTALL_SECRET_KEY = 'hclInstallSecret';
+  const validSecret = v => Boolean(v && v.version === 1 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(v.secretId ?? '') && /^[0-9a-f]{64}$/u.test(v.secretHex ?? ''));
+  async function installSecret(area) {
+    const stored = (await area.get({ [INSTALL_SECRET_KEY]: null }))[INSTALL_SECRET_KEY];
+    if (validSecret(stored)) return stored;
+    const bytes = global.crypto.getRandomValues(new Uint8Array(32));
+    const secret = { version: 1, secretId: global.crypto.randomUUID(), secretHex: [...bytes].map(b => b.toString(16).padStart(2, '0')).join('') };
+    await area.set({ [INSTALL_SECRET_KEY]: secret });
+    return secret;
+  }
+  async function scopeIdKey(secret, raw) {
+    const key = await global.crypto.subtle.importKey('raw', Uint8Array.from(secret.secretHex.match(/../gu).map(h => parseInt(h, 16))), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const signature = await global.crypto.subtle.sign('HMAC', key, new TextEncoder().encode('humble-library-scope\u0000' + raw));
+    return 'hmac:' + secret.secretId + ':' + [...new Uint8Array(signature)].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  const entitlementCollections = state => [state?.libraryEntitlements, ...(state?.profileArchives ?? []).map(entry => entry?.backup?.libraryEntitlements)].filter(c => c?.scopes?.length);
+  const rawScopeIds = collections => new Set(collections.flatMap(c => c.scopes.flatMap(s => [s.principalId, s.userId])).filter(v => !global.HumbleLibraryEntitlements.isPseudonymous(v)));
+  function withEntitlementCollections(backup, map) {
+    const E = global.HumbleLibraryEntitlements;
+    const swap = c => c?.scopes?.length ? E.mapScopeIds(c, map) : c;
+    return { ...backup, ...(backup.libraryEntitlements ? { libraryEntitlements: swap(backup.libraryEntitlements) } : {}),
+      profileArchives: (backup.profileArchives ?? []).map(entry => entry?.backup?.libraryEntitlements ? { ...entry, backup: { ...entry.backup, libraryEntitlements: swap(entry.backup.libraryEntitlements) } } : entry) };
+  }
+  async function exportLibraryBackup(state, area) {
+    const backup = createLibraryBackup(state);
+    if (!global.HumbleLibraryEntitlements || !entitlementCollections(backup).length) return backup;
+    const secret = await installSecret(area), keys = new Map();
+    for (const raw of rawScopeIds(entitlementCollections(backup))) keys.set(raw, await scopeIdKey(secret, raw));
+    return withEntitlementCollections(backup, value => keys.get(value));
+  }
+  // Map keyed identities made by this installation back to raw IDs it already holds.
+  async function rebindKeyedScopes(state, current, area) {
+    const E = global.HumbleLibraryEntitlements;
+    if (!E || !entitlementCollections(state).some(c => c.scopes.some(s => E.isPseudonymous(s.principalId) || E.isPseudonymous(s.userId)))) return state;
+    const secret = await installSecret(area), known = new Map();
+    for (const raw of rawScopeIds(entitlementCollections(current))) known.set(await scopeIdKey(secret, raw), raw);
+    // Keys from another installation: the same saved account (same local account ID) already
+    // re-established here keeps its current raw identity (continuity); others stay keyed.
+    const currentScopes = entitlementCollections(current).flatMap(c => c.scopes).filter(s => !E.isPseudonymous(s.principalId));
+    for (const scope of entitlementCollections(state).flatMap(c => c.scopes)) {
+      if (!E.isPseudonymous(scope.principalId) || known.has(scope.principalId)) continue;
+      const same = currentScopes.filter(c => c.localAccountId.toLowerCase() === scope.localAccountId.toLowerCase());
+      if (same.length === 1) { known.set(scope.principalId, same[0].principalId); known.set(scope.userId, same[0].userId); }
+    }
+    return withEntitlementCollections(state, value => known.get(value));
+  }
   function createLibraryBackup(state, exportedAt = new Date().toISOString()) {
     const saved = { ...LIBRARY_STATE_DEFAULTS, ...state };
     return {
@@ -1162,9 +1213,20 @@
           const [options,tabId]=args;
           if(options?.confirmed!==true)throw Error('Confirm the signed-in Humble account before checking Library entitlements.');
           if(options.expectedAccountId!==current.humbleAccountId||options.expectedProfileLabel!==current.humbleProfileLabel)throw Error('The selected saved account changed. Confirm it again before checking Library entitlements.');
-          const scope=JSON.parse(E.scopeKey(options.scope)),collection=E.collection(current.libraryEntitlements);
+          const scope=JSON.parse(E.scopeKey(options.scope));let collection=E.collection(current.libraryEntitlements);
           if(!current.humbleAccountId)throw Error('Select an established saved account before checking Library entitlements.');
-          const bound=collection.scopes.filter(s=>s.localAccountId===current.humbleAccountId&&(s.localAccountId!==null||s.profileLabel===current.humbleProfileLabel));
+          let bound=collection.scopes.filter(s=>s.localAccountId===current.humbleAccountId&&(s.localAccountId!==null||s.profileLabel===current.humbleProfileLabel));
+          // A scope restored with keyed identities (F-P2-10) is re-established from the signed-in Library.
+          // Keys from this installation must match; keys from another installation assume continuity.
+          if(bound.length===1&&(E.isPseudonymous(bound[0].principalId)||E.isPseudonymous(bound[0].userId))){
+            const owner=collection.scopes.find(s=>E.scopeKey(s)===E.scopeKey(options.scope));
+            if(owner&&owner.localAccountId!==current.humbleAccountId)throw Error('This Humble Library belongs to another saved account.');
+            const secret=await installSecret(area),target=bound[0],pairs=[[target.principalId,scope[0]],[target.userId,scope[1]]];
+            for(const [keyed,raw]of pairs)if(E.isPseudonymous(keyed)&&keyed.split(':')[1]===secret.secretId&&keyed!==await scopeIdKey(secret,raw))throw Error('This saved account is bound to a different Humble Library. Select the correct saved account first.');
+            const map=new Map(pairs.filter(([keyed])=>E.isPseudonymous(keyed)));
+            collection=E.mapScopeIds(collection,value=>map.get(value));await area.set({libraryEntitlements:collection});
+            bound=collection.scopes.filter(s=>s.localAccountId===current.humbleAccountId);
+          }
           if(bound.some(s=>E.scopeKey(s)!==E.scopeKey(options.scope)))throw Error('This saved account is bound to a different Humble Library. Select the correct saved account first.');
           const existing=collection.scopes.find(s=>E.scopeKey(s)===E.scopeKey(options.scope));
           if(existing&&existing.localAccountId!==current.humbleAccountId)throw Error('This Humble Library belongs to another saved account.');
@@ -1213,7 +1275,8 @@
         if(operation==='entitlementOrderState'){
           // Read-only: what a purchase-date refresh needs for the active account's synced Library.
           const scope=E.collection(current.libraryEntitlements).scopes.find(s=>s.localAccountId!==null&&s.localAccountId===current.humbleAccountId);
-          if(!scope)return null;
+          // Restored keyed identities wait for the next Library check to re-establish them.
+          if(!scope||E.isPseudonymous(scope.principalId)||E.isPseudonymous(scope.userId))return null;
           return {scope:{principalId:scope.principalId,userId:scope.userId},state:{newest:scope.orders?.newest??null,resume:scope.orders?.resume??null},dated:E.orderDates(scope).size,lines:Object.keys(scope.orders?.lines??{}).length};
         }
         if(operation==='entitlementReminderTargets'){
@@ -1385,8 +1448,9 @@
       }
       if(operation==='restore'){
         // Adds a full backup to the saved library (mergeRestoredLibrary). Replace remains for manual title lists.
-        const [backup]=args,restored=restoreBackupState(backup);
+        const [backup]=args;
         const current=await area.get({...LIBRARY_STATE_DEFAULTS,humbleKeyReviews:{},wishlistItems:[]});
+        const restored=await rebindKeyedScopes(restoreBackupState(backup),current,area);
         const merged=mergeRestoredLibrary(current,restored),replacement=globalThis.GalacticPurchaseSync?await GalacticPurchaseSync.restoredAccounts('hb',merged):merged;
         const retirement=await globalThis.GalacticPurchaseSync?.restorationPatch(area,{humble:[replacement.humbleAccountId,...replacement.profileArchives.map(a=>a.backup.accountId)]});
         // Newer review decisions win, so an older backup cannot undo a later dismissal, snooze or restore.
@@ -1397,7 +1461,7 @@
         return {items:replacement.libraryItems.length,purchases:replacement.purchaseSummaries.length,reminders:replacement.keyReminders.length,wishes:wishlistItems.length,accounts:1+replacement.profileArchives.length};
       }
       if(operation==='replace'){
-        const parsed=restoreBackupState(createLibraryBackup(args[0])),replacement=globalThis.GalacticPurchaseSync?await GalacticPurchaseSync.restoredAccounts('hb',parsed):parsed;const retirement=await globalThis.GalacticPurchaseSync?.restorationPatch(area,{humble:[replacement.humbleAccountId,...replacement.profileArchives.map(a=>a.backup.accountId)]});
+        const parsed=await rebindKeyedScopes(restoreBackupState(createLibraryBackup(args[0])),await area.get({libraryEntitlements:LIBRARY_STATE_DEFAULTS.libraryEntitlements,profileArchives:[]}),area),replacement=globalThis.GalacticPurchaseSync?await GalacticPurchaseSync.restoredAccounts('hb',parsed):parsed;const retirement=await globalThis.GalacticPurchaseSync?.restorationPatch(area,{humble:[replacement.humbleAccountId,...replacement.profileArchives.map(a=>a.backup.accountId)]});
         if (Object.hasOwn(replacement, 'humbleKeyReviews')) {
           const {humbleKeyReviews: current} = await area.get({humbleKeyReviews: {}});
           const reviews = new Map(Object.entries(checkedKeyReviews(current)));
@@ -1589,7 +1653,7 @@
     CURRENT_IMPORT_VERSION,
     normalizeSummaryPreferences, validKeyReview, createSyncStore, storageRequest, storageSet, storageRemove, nativeHumbleProductId, enrichMissingProductIds, contentPlaceholder,
     COMPANION_IDENTITIES, companionBrowser, builtinGalacticId, resolveGalacticId, galacticAvailability, galacticPermissionDenied, trustedGalacticSender, companionTargetProblem, testGalacticLink, loadCentralReminders, normalizeTitle, presentationTitle, possibleTitleRelation, candidateTitleKeys, titleKey, normalizeLibraryImportItem, uniqueStrings, isExtensionId, catalogItemKey, normalizeWishlist, entitlementFields,
-    createTitleCatalog, createTitleCatalogCsv, LIBRARY_STATE_DEFAULTS, createLibraryBackup, restoreBackupState, mergeRestoredLibrary, manualTitleImportState, mediaOverrideKey, LIBRARY_ITEM_KINDS, isComicItem,
+    createTitleCatalog, createTitleCatalogCsv, LIBRARY_STATE_DEFAULTS, createLibraryBackup, exportLibraryBackup, restoreBackupState, mergeRestoredLibrary, manualTitleImportState, mediaOverrideKey, LIBRARY_ITEM_KINDS, isComicItem,
     text, names, validIsbn, bibliographicFields
   };
 }(globalThis));

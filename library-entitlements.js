@@ -1307,7 +1307,17 @@
     document.body.prepend(panel);
     panel.dataset.installed = 'true'; render();
   }
-  global.HumbleLibraryEntitlements = Object.freeze({ ENABLED, MAX_RECORDS, MAX_PAGES, MAX_REFRESH_PAGES, PAGE_SIZES, BATCH_ROWS, SYNC_DEFAULTS, collection, observation, refreshObservation, identity, scopeKey, admission, scan, checkpoint, syncBegin, advance, settle, syncSettings,
+  // Backups carry keyed scope identities instead of raw Humble account IDs
+  // (F-P2-10). A keyed value names the installation secret that produced it.
+  const PSEUDONYM = /^hmac:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{64}$/u;
+  const isPseudonymous = value => typeof value === 'string' && PSEUDONYM.test(value);
+  // Rewrite every scope identity (scopes and their observation rows) consistently.
+  function mapScopeIds(raw, map) {
+    const source = collection(raw), swap = value => map(value) ?? value;
+    return collection({ version: 1, scopes: source.scopes.map(s => ({ ...s, principalId: swap(s.principalId), userId: swap(s.userId),
+      observations: s.observations.map(r => ({ ...r, scope: { principalId: swap(r.scope.principalId), userId: swap(r.scope.userId) } })) })) });
+  }
+  global.HumbleLibraryEntitlements = Object.freeze({ ENABLED, isPseudonymous, mapScopeIds, MAX_RECORDS, MAX_PAGES, MAX_REFRESH_PAGES, PAGE_SIZES, BATCH_ROWS, SYNC_DEFAULTS, collection, observation, refreshObservation, identity, scopeKey, admission, scan, checkpoint, syncBegin, advance, settle, syncSettings,
     reminderTargets, revisitReminders, REMINDER_PARENTS, REMINDER_REVISIT_AFTER_MS, matchingItems, companionRecords, sharedRecord, resolvedMedia, nativeMediaKey, historicalKinds, syncReport, providerMedia, purchaseViews, syncView, projectForGL, flight, collect, createSync, installPanel,
     orderHistory, orderDates, readOrderHistory, ORDER_PAGES_PER_SYNC, read, principal, principalEvidence });
 })(globalThis);

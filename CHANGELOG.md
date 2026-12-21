@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Backup privacy:** Exported library backups no longer contain Humble account identifiers from Library entitlement checks. They are replaced by codes that only this browser can recognise. Restoring on the same browser keeps everything as before. On another browser, entitlements stay available for matching, and the next Library check re-links them to the signed-in account automatically. Purchases, reminders, download history and saved accounts are unchanged.
 - **Storefront badges no longer cover Steam ratings (issue #3):** On Humble game bundle pages, the New/Owned/Possible/Partial badge was pinned to the upper-left corner of the artwork, where Humble shows its Steam review rating and labels such as DLC. The badge now moves to the upper-right corner when the upper-left corner has a native label, or just below the labels when both corners are used. Artwork without native labels keeps the badge in its usual place. Colors, tooltips and matching are unchanged.
 
 ## 1.2.2
