@@ -67,6 +67,9 @@
   if(/destination account changed|source account changed/i.test(text))return 'identity-changed';
   if(/Response (?:lost|interrupted)|timed out|worker restarted/i.test(text))return 'transport';
   if(/setup|ticket|acceptance/i.test(text))return 'setup-incomplete';
+  // Another import holding the writer lock is ordinary concurrent activity: retry after it
+  // finishes instead of stopping automatic sharing for a user decision.
+  if(/already importing|Wait for it to finish/i.test(text))return 'source-busy';
   if(/still saving|scan to finish|purchases changed|Saved source purchases|changed during synchronization/i.test(text))return 'source-busy';
   if(/unavailable|timed out|timeout|Receiving end|connection|network|offline|Response (?:lost|interrupted)|worker restarted|expired/i.test(text))return 'transport';
   return 'operation-failed';
