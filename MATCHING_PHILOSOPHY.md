@@ -478,6 +478,17 @@ Entitlements, keys, overrides, and simplicity principles:
   established ownership
 - explicit user corrections, manual match decisions, and ownership overrides
   always win over automatic heuristics without erasing original provenance
+- **Presumption of Account Continuity (established product requirement):** unless
+  affirmative, reliable evidence indicates that the current provider account
+  differs from the previously scanned account, assume account continuity.
+  Missing, unavailable, or inconclusive account identity evidence (including
+  restored backups, missing or regenerated installation secrets, or reinstalls)
+  must not independently block ordinary single-account synchronization. Account
+  binding assists with account recognition and profile management rather than
+  acting as an authorization mechanism; users remain authoritative over their
+  intended account associations, while distinct known profiles are never
+  silently overwritten and overlapping purchases alone never trigger automatic
+  rebinding.
 - advanced multi-account and multi-profile capabilities must not complicate the
   ordinary single-account experience
 
