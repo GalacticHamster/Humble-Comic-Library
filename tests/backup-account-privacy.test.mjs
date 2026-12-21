@@ -54,3 +54,12 @@ test('same-installation keys reject a different signed-in Humble account; nothin
   await assert.rejects(f.store('entitlementBegin',{confirmed:true,scope:{principalId:'principal-B',userId:'hub-B'}}),/different Humble Library/);
   assert.deepEqual(f.stored.libraryEntitlements,keyed);
 });
+
+test('Presumption of Library Accessibility: an invalid entitlement collection never blocks imported purchases from matching', async () => {
+  const f=fixture({initial:{libraryItems:[{title:'Imported synthetic book',kind:'book',sourceBundle:'Synthetic'}]}});await f.collect();
+  const state=f.stored;assert(f.E.matchingItems(state).length>0,'entitlements normally contribute');
+  const broken={...state,libraryEntitlements:{version:1,scopes:[{...state.libraryEntitlements.scopes[0],localAccountId:'not-a-uuid'}]}};
+  assert.throws(()=>f.E.collection(broken.libraryEntitlements),/Library account binding/,'the collection is still rejected for writes');
+  assert.equal(f.E.matchingItems(broken).length,0,'invalid entitlements contribute nothing');
+  assert.equal(f.E.readableScopes(broken.libraryEntitlements).length,0);
+});

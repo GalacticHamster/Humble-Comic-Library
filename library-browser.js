@@ -419,7 +419,8 @@
     const E = global.HumbleLibraryEntitlements, validKeyReview = global.HumbleComicLibrary.validKeyReview;
     if (!E?.ENABLED) return [];
     const rows = [];
-    for (const s of E.collection(state?.libraryEntitlements ?? undefined).scopes) {
+    // An invalid entitlement collection hides only its own reminders.
+    for (const s of E.readableScopes ? E.readableScopes(state?.libraryEntitlements ?? undefined) : E.collection(state?.libraryEntitlements ?? undefined).scopes) {
       if (s.localAccountId !== (state.humbleAccountId ?? null) || s.localAccountId === null && (s.profileLabel !== (state.humbleProfileLabel ?? '') || state.libraryItems?.length)) continue;
       // Purchase dates matched from Order History, as Bundles & Orders shows them; otherwise unknown.
       const dated = E.orderDates ? E.orderDates(s) : new Map();
@@ -451,7 +452,7 @@
     const E = global.HumbleLibraryEntitlements;
     if (!E?.ENABLED || !Array.isArray(groups)) return () => null;
     const byRoute = new Map(), orders = new Map();
-    for (const s of E.collection(state.libraryEntitlements ?? undefined).scopes) {
+    for (const s of E.readableScopes ? E.readableScopes(state.libraryEntitlements ?? undefined) : E.collection(state.libraryEntitlements ?? undefined).scopes) {
       if (s.localAccountId === null || s.localAccountId !== (state.humbleAccountId ?? null)) continue;
       for (const r of s.observations) {
         if (r.namespace === 'download_drm_free' || r.purchaseStatus !== 'purchased') continue;

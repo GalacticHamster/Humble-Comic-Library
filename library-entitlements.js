@@ -393,11 +393,14 @@
   }
   // Bundle-page matching records for the active account. A title the account's imported
   // purchases already list is matched through that record, so synced copies never double it.
+  // Presumption of Library Accessibility: entitlement observations that fail
+  // validation contribute nothing, but never stop imported purchases from matching.
+  function readableScopes(raw) { try { return collection(raw).scopes; } catch { return []; } }
   function matchingItems(state) {
     if (!ENABLED) return [];
     const result = [], seen = new Map(), kinds = historicalKinds([...(state.libraryItems ?? []), ...(state.historicalLibraryItems ?? [])]);
     const imported = new Set((state.libraryItems ?? []).map(item => JSON.stringify([titleKey(item?.title), family(item?.kind || 'book')])));
-    for (const s of collection(state.libraryEntitlements).scopes) {
+    for (const s of readableScopes(state.libraryEntitlements)) {
       if (s.localAccountId !== (state.humbleAccountId ?? null) || s.localAccountId === null && (s.profileLabel !== (state.humbleProfileLabel ?? '') || state.libraryItems?.length)) continue;
       for (const r of s.observations) {
         const kind = resolvedMedia(r, kinds, state.mediaTypeOverrides);
@@ -1317,7 +1320,7 @@
     return collection({ version: 1, scopes: source.scopes.map(s => ({ ...s, principalId: swap(s.principalId), userId: swap(s.userId),
       observations: s.observations.map(r => ({ ...r, scope: { principalId: swap(r.scope.principalId), userId: swap(r.scope.userId) } })) })) });
   }
-  global.HumbleLibraryEntitlements = Object.freeze({ ENABLED, isPseudonymous, mapScopeIds, MAX_RECORDS, MAX_PAGES, MAX_REFRESH_PAGES, PAGE_SIZES, BATCH_ROWS, SYNC_DEFAULTS, collection, observation, refreshObservation, identity, scopeKey, admission, scan, checkpoint, syncBegin, advance, settle, syncSettings,
+  global.HumbleLibraryEntitlements = Object.freeze({ ENABLED, isPseudonymous, mapScopeIds, readableScopes, MAX_RECORDS, MAX_PAGES, MAX_REFRESH_PAGES, PAGE_SIZES, BATCH_ROWS, SYNC_DEFAULTS, collection, observation, refreshObservation, identity, scopeKey, admission, scan, checkpoint, syncBegin, advance, settle, syncSettings,
     reminderTargets, revisitReminders, REMINDER_PARENTS, REMINDER_REVISIT_AFTER_MS, matchingItems, companionRecords, sharedRecord, resolvedMedia, nativeMediaKey, historicalKinds, syncReport, providerMedia, purchaseViews, syncView, projectForGL, flight, collect, createSync, installPanel,
     orderHistory, orderDates, readOrderHistory, ORDER_PAGES_PER_SYNC, read, principal, principalEvidence });
 })(globalThis);
