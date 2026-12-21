@@ -947,7 +947,8 @@
       })]);
       if(galacticPermissionDenied(response))return {state:'unlinked'};
       if(response?.ok!==true || response.apiVersion!==1)return {state:'failed',error:response?.error || 'Galactic Library returned an incompatible availability response.'};
-      return {state:'participating'};
+      const apiVersions = Array.isArray(response.apiVersions) ? response.apiVersions.filter(v => Number.isInteger(v) && v >= 1) : [1];
+      return { state: 'participating', apiVersions, matchApiVersion: apiVersions.includes(2) ? 2 : 1 };
     } catch(error) {
       if(/^Could not establish connection\. Receiving end does not exist\.?$/iu.test(error?.message??''))return {state:'unavailable'};
       return {state:'failed',error:error?.message || 'Galactic Library availability could not be checked.'};

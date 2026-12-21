@@ -842,9 +842,10 @@ async function queryGalacticLibrary(items, itemKind, comparison, job, diagnostic
     lookup.softwareCapability??=(async()=>{
       // Software support is optional, but only an available companion can
       // advertise it. An absent/unlinked companion leaves local results final.
-      const availability=lookup.connectionState==='participating'?{state:'participating'}
+      const availability=lookup.connectionState==='participating'?{state:'participating',matchApiVersion:lookup.matchApiVersion??GALACTIC_LIBRARY_API_VERSION}
         :await HumbleComicLibrary.galacticAvailability(message=>chrome.runtime.sendMessage(lookup.extensionId,message));
       lookup.connectionState=availability.state;
+      if(availability.matchApiVersion)lookup.matchApiVersion=availability.matchApiVersion;
       if(['unavailable','unlinked'].includes(availability.state)){
         lookup.enabled=false;lookup.error=null;lookup.status='Not linked; local library only.';
         return;
@@ -856,6 +857,7 @@ async function queryGalacticLibrary(items, itemKind, comparison, job, diagnostic
         return;
       }
       if(response?.ok!==true||response.apiVersion!==GALACTIC_LIBRARY_API_VERSION)throw Error('Galactic Library returned an incompatible capability response.');
+      if(Array.isArray(response.apiVersions)&&response.apiVersions.includes(2))lookup.matchApiVersion=2;
       lookup.softwareSupported=response?.ok===true&&response.apiVersion===GALACTIC_LIBRARY_API_VERSION&&Array.isArray(response.capabilities?.mediaTypes)&&response.capabilities.mediaTypes.includes('software');
       if(!lookup.softwareSupported)lookup.status='Software is not advertised by Galactic Library; using local software evidence.';
     })().catch(()=>{lookup.softwareCapabilityFailed=true;lookup.status='Software capability check unavailable; using local software evidence.';});
@@ -867,7 +869,7 @@ async function queryGalacticLibrary(items, itemKind, comparison, job, diagnostic
     if (match.state === 'owned' && !target?.entries.length && !contextOnly && !HumbleOwnership.presentation.gamePurchase(item,match)) continue;
     const mediaType = item.kind ?? itemKind;
     if (!GALACTIC_LIBRARY_MEDIA_TYPES.has(mediaType)||mediaType==='software'&&!lookup.softwareSupported) continue;
-    const fields = HumbleOwnership.request({ ...item, kind: mediaType }, comparison.collectionMappings ?? [], target);
+    const fields = HumbleOwnership.request({ ...item, kind: mediaType }, comparison.collectionMappings ?? [], target, { apiVersion: lookup.matchApiVersion === 2 ? 2 : GALACTIC_LIBRARY_API_VERSION });
     const fingerprint = JSON.stringify(fields);
     let requestId = lookup.requestKeys.get(fingerprint);
     if (!requestId) {
@@ -898,9 +900,11 @@ async function queryGalacticLibrary(items, itemKind, comparison, job, diagnostic
     const waiting=galacticDiagnosticNow();
     if (previousFlight) await previousFlight.catch(() => {});
     if(diagnostic)diagnostic.previousFlightMs=previousFlight?Math.max(0,galacticDiagnosticNow()-waiting):0;
-    const availability = lookup.connectionState === 'participating' ? {state:'participating'}
+    const availability = lookup.connectionState === 'participating' ? {state:'participating',matchApiVersion:lookup.matchApiVersion??GALACTIC_LIBRARY_API_VERSION}
       : await HumbleComicLibrary.galacticAvailability(message => chrome.runtime.sendMessage(lookup.extensionId, message));
     lookup.connectionState = availability.state;
+    if (availability.matchApiVersion) lookup.matchApiVersion = availability.matchApiVersion;
+    const negotiatedVersion = lookup.matchApiVersion === 2 ? 2 : GALACTIC_LIBRARY_API_VERSION;
     if (availability.state === 'unavailable' || availability.state === 'unlinked') {
       lookup.enabled = false;
       lookup.resultsByKey.clear(); lookup.failuresByKey.clear();
@@ -918,7 +922,7 @@ async function queryGalacticLibrary(items, itemKind, comparison, job, diagnostic
     if (batch.length) batches.push(batch);
     for (const entries of batches) {
       const response = await waitForGalacticResponse(sendGalacticMatch(lookup.extensionId, {
-        type: 'MATCH_ITEMS', apiVersion: GALACTIC_LIBRARY_API_VERSION, items: entries
+        type: 'MATCH_ITEMS', apiVersion: negotiatedVersion, items: entries
       },diagnostic));
       if (HumbleComicLibrary.galacticPermissionDenied(response)) {
         lookup.enabled = false; lookup.connectionState = 'unlinked';
@@ -926,16 +930,24 @@ async function queryGalacticLibrary(items, itemKind, comparison, job, diagnostic
         lookup.status = 'Not linked; local library only.';
         return;
       }
-      if (!response?.ok || response.apiVersion !== GALACTIC_LIBRARY_API_VERSION || !Array.isArray(response.results)) {
+      if (!response?.ok || response.apiVersion !== negotiatedVersion || !Array.isArray(response.results)) {
         throw new Error(response?.error ?? 'Galactic Library returned an incompatible response.');
       }
       const results = new Map(response.results.map(result => [result?.requestId, result]));
       if (response.results.length !== entries.length || results.size !== entries.length
-        || entries.some(entry => !['matches', 'possibleMatches', 'partialMatches'].every(field =>
-          (field !== 'matches' && results.get(entry.requestId)?.[field] === undefined) || Array.isArray(results.get(entry.requestId)?.[field]))))
+        || entries.some(entry => {
+          const row = results.get(entry.requestId);
+          if (negotiatedVersion === 2 && row?.status === 'error') return false;
+          return !['matches', 'possibleMatches', 'partialMatches'].every(field =>
+            (field !== 'matches' && row?.[field] === undefined) || Array.isArray(row?.[field]));
+        }))
         throw new Error('Galactic Library returned incomplete matching results.');
       for (const entry of entries) {
         const result = results.get(entry.requestId);
+        if (negotiatedVersion === 2 && result?.status === 'error') {
+          lookup.failuresByKey.set(entry.requestId, result.error || result.errorCode || 'Item match error');
+          continue;
+        }
         lookup.resultsByKey.set(entry.requestId, result);
         lookup.failuresByKey.delete(entry.requestId);
         if (entry.contents?.length && Array.isArray(result.coverage?.covered)) lookup.reviewedContentsAvailable = true;

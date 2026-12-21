@@ -178,13 +178,26 @@
       contentsComplete: target.complete, scopeUncertain, covered, possibleCovered, missing, target };
   }
 
-  function request(item, mappings = [], targetOverride = null) {
+  function request(item, mappings = [], targetOverride = null, { apiVersion = 1 } = {}) {
     const mediaType = item.kind; const title = H.text(item.lookupTitle ?? item.title);
     const data = H.bibliographicFields(item); const fields = { mediaType, title, excludeProviders: ['humble'] };
     const identifiers = {};
     for (const name of ['isbn', 'asin', 'workId']) if (data[name]) identifiers[name] = data[name];
     if (Object.keys(identifiers).length) fields.identifiers = identifiers;
     for (const name of ['authors', 'language', 'edition', 'series', 'run', 'volume', 'issue']) if (data[name]) fields[name] = data[name];
+    if (apiVersion >= 2) {
+      const attributes = {};
+      for (const name of ['developers', 'directors', 'narrators', 'translators']) {
+        if (Array.isArray(item[name]) && item[name].length) attributes[name] = item[name].map(v => H.text(v)).filter(Boolean).slice(0, 50);
+      }
+      if (typeof item.abridgement === 'string' && ['abridged', 'unabridged'].includes(item.abridgement.trim().toLowerCase())) {
+        attributes.abridgement = item.abridgement.trim().toLowerCase();
+      }
+      if (typeof item.publicationDate === 'string' && item.publicationDate.trim()) {
+        attributes.publicationDate = item.publicationDate.trim().slice(0, 40);
+      }
+      if (Object.keys(attributes).length) fields.attributes = attributes;
+    }
     const target = targetOverride ?? offerContents(item, mappings);
     if (target.entries.length) {
       fields.contents = target.entries.map(entry => ({ series: entry.series, run: entry.run, unitType: entry.unitType,
