@@ -18,8 +18,12 @@ async function installedDownloadChecks(phase, config) {
   const signs = {}, metadataReads = [];
   let mode = 'ok', signGate = null;
   if (globalThis.hclTestDownloadListener) chrome.runtime.onMessage.removeListener(globalThis.hclTestDownloadListener);
+  // Firefox can run each phase in its own script sandbox, where the earlier listener is not
+  // reachable for removal. Only the newest phase recorded on the page answers.
+  const providerPhase = document.documentElement.dataset.hclTestProvider = crypto.randomUUID();
   globalThis.hclTestDownloadListener = (m, sender, respond) => {
     if (m?.type !== 'HCL_DL_TEST_PROVIDER' || sender.id !== chrome.runtime.id) return false;
+    if (document.documentElement.dataset.hclTestProvider !== providerPhase) return false;
     const q = m.message;
     if (mode === 'unavailable') { respond({ ok: false, code: 'provider-unavailable' }); return false; }
     if (q.op === 'metadata') {
