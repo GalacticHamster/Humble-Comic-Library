@@ -164,7 +164,7 @@ test('Chrome and Firefox packages have deterministic, target-specific manifests 
     const expectedFirefoxManifest = { ...chromeManifest, ...firefoxOverlay };
     assert.deepEqual(firefoxManifest, expectedFirefoxManifest);
   } finally {
-    fs.rmSync(outputDirectory, { recursive: true, force: true });
+    fs.rmSync(outputDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -177,5 +177,5 @@ test('both packaged pages explicitly use the existing approved manifest tab icon
    const link=links[0][0],href=link.match(/href="([^"]+)"/u)[1],asset=new URL(href,'https://package.invalid/'+page).pathname.slice(1);
    assert.equal(asset,manifest.icons['16']);assert(artifact.entries.includes(asset));assert(link.includes('image/png')&&link.includes('16x16'));
   }
- }}finally{fs.rmSync(outputDirectory,{recursive:true,force:true});}
+ }}finally{fs.rmSync(outputDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });}
 });
