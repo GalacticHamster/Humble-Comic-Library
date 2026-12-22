@@ -798,6 +798,13 @@
     await area.set({ [INSTALL_SECRET_KEY]: secret });
     return secret;
   }
+  // Read-only: comparisons never create a secret. Without one, no saved key can
+  // come from this installation, so every key is treated as from another one.
+  async function storedInstallSecret(area) {
+    const stored = (await area.get({ [INSTALL_SECRET_KEY]: null }))[INSTALL_SECRET_KEY];
+    return validSecret(stored) ? stored : null;
+  }
+  const keySecretId = value => typeof value === 'string' ? value.split(':')[1] ?? null : null;
   async function scopeIdKey(secret, raw) {
     const key = await global.crypto.subtle.importKey('raw', Uint8Array.from(secret.secretHex.match(/../gu).map(h => parseInt(h, 16))), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
     const signature = await global.crypto.subtle.sign('HMAC', key, new TextEncoder().encode('humble-library-scope\u0000' + raw));
@@ -822,13 +829,17 @@
   async function rebindKeyedScopes(state, current, area) {
     const E = global.HumbleLibraryEntitlements;
     if (!E || !entitlementCollections(state).some(c => c.scopes.some(s => E.isPseudonymous(s.principalId) || E.isPseudonymous(s.userId)))) return state;
-    const secret = await installSecret(area), known = new Map();
-    for (const raw of rawScopeIds(entitlementCollections(current))) known.set(await scopeIdKey(secret, raw), raw);
-    // Keys from another installation: the same saved account (same local account ID) already
-    // re-established here keeps its current raw identity (continuity); others stay keyed.
+    const secret = await storedInstallSecret(area), known = new Map();
+    if (secret) for (const raw of rawScopeIds(entitlementCollections(current))) known.set(await scopeIdKey(secret, raw), raw);
+    // Keys from another installation (or a regenerated secret): the same saved account (same local
+    // account ID) already re-established here keeps its current raw identity (continuity).
+    // A key made by this installation that matches no identity held here is affirmative evidence
+    // of a different Humble account: it stays keyed (never combined by local account ID), and the
+    // next Library check for that saved account asks the user to resolve it.
     const currentScopes = entitlementCollections(current).flatMap(c => c.scopes).filter(s => !E.isPseudonymous(s.principalId));
     for (const scope of entitlementCollections(state).flatMap(c => c.scopes)) {
       if (!E.isPseudonymous(scope.principalId) || known.has(scope.principalId)) continue;
+      if (secret && [scope.principalId, scope.userId].some(value => E.isPseudonymous(value) && keySecretId(value) === secret.secretId)) continue;
       const same = currentScopes.filter(c => c.localAccountId.toLowerCase() === scope.localAccountId.toLowerCase());
       if (same.length === 1) { known.set(scope.principalId, same[0].principalId); known.set(scope.userId, same[0].userId); }
     }
@@ -1215,16 +1226,18 @@
           if(options.expectedAccountId!==current.humbleAccountId||options.expectedProfileLabel!==current.humbleProfileLabel)throw Error('The selected saved account changed. Confirm it again before checking Library entitlements.');
           const scope=JSON.parse(E.scopeKey(options.scope));let collection=E.collection(current.libraryEntitlements);
           if(!current.humbleAccountId)throw Error('Select an established saved account before checking Library entitlements.');
-          let bound=collection.scopes.filter(s=>s.localAccountId===current.humbleAccountId&&(s.localAccountId!==null||s.profileLabel===current.humbleProfileLabel));
+          let bound=collection.scopes.filter(s=>s.localAccountId===current.humbleAccountId&&(s.localAccountId!==null||s.profileLabel===current.humbleProfileLabel)),reestablished=null;
           // A scope restored with keyed identities (F-P2-10) is re-established from the signed-in Library.
           // Keys from this installation must match; keys from another installation assume continuity.
           if(bound.length===1&&(E.isPseudonymous(bound[0].principalId)||E.isPseudonymous(bound[0].userId))){
             const owner=collection.scopes.find(s=>E.scopeKey(s)===E.scopeKey(options.scope));
             if(owner&&owner.localAccountId!==current.humbleAccountId)throw Error('This Humble Library belongs to another saved account.');
-            const secret=await installSecret(area),target=bound[0],pairs=[[target.principalId,scope[0]],[target.userId,scope[1]]];
-            for(const [keyed,raw]of pairs)if(E.isPseudonymous(keyed)&&keyed.split(':')[1]===secret.secretId&&keyed!==await scopeIdKey(secret,raw))throw Error('This saved account is bound to a different Humble Library. Select the correct saved account first.');
+            const secret=await storedInstallSecret(area),target=bound[0],pairs=[[target.principalId,scope[0]],[target.userId,scope[1]]];
+            for(const [keyed,raw]of pairs)if(secret&&E.isPseudonymous(keyed)&&keySecretId(keyed)===secret.secretId&&keyed!==await scopeIdKey(secret,raw))throw Error('This saved account is bound to a different Humble Library. Select the correct saved account first.');
             const map=new Map(pairs.filter(([keyed])=>E.isPseudonymous(keyed)));
-            collection=E.mapScopeIds(collection,value=>map.get(value));await area.set({libraryEntitlements:collection});
+            // Re-established in memory only. It is saved together with the admitted check below,
+            // so a scan start rejected by any later check leaves account state unchanged.
+            collection=E.mapScopeIds(collection,value=>map.get(value));reestablished=collection;
             bound=collection.scopes.filter(s=>s.localAccountId===current.humbleAccountId);
           }
           if(bound.some(s=>E.scopeKey(s)!==E.scopeKey(options.scope)))throw Error('This saved account is bound to a different Humble Library. Select the correct saved account first.');
@@ -1235,7 +1248,7 @@
           const sync=options.sync===undefined?null:E.syncBegin(options.sync,existing?.sync??null,lease);
           const token=global.crypto.randomUUID();
           await area.set({[key]:{token,tabId,principalId:scope[0],userId:scope[1],localAccountId:current.humbleAccountId,profileLabel:current.humbleProfileLabel,startedAt:new Date().toISOString(),...(sync?{sync}:{})},
-            ...(options.sync?.claim?{[leaseKey]:{id:sync.lease,syncId:sync.id,tabId}}:{})});
+            ...(options.sync?.claim?{[leaseKey]:{id:sync.lease,syncId:sync.id,tabId}}:{}),...(reestablished?{libraryEntitlements:reestablished}:{})});
           return {token};
         }
         if(operation==='entitlementSync'){
