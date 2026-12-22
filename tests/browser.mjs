@@ -25,6 +25,8 @@ const lifecycle = process.argv.includes('--lifecycle');
 const maintenance = process.argv.includes('--maintenance');
 const summaryToggle = process.argv.includes('--summary-toggle');
 const lifecycleGame = process.argv.includes('--game');
+// --game selects the game page for the lifecycle checks; the other fixtures are book pages.
+if (lifecycleGame && !lifecycle) throw new Error('--game applies only with --lifecycle. Use --lifecycle --game.');
 const themeMode=process.argv.includes('--theme'),themeWidth=process.argv.includes('--tiny')?420:process.argv.includes('--narrow')?560:1200;
 const tierSwitch = process.argv.includes('--tier-switch');
 const storeFirefox = firefox && process.platform === 'win32' ? await promisify(execFile)('powershell.exe', ['-NoProfile', '-Command', '(Get-AppxPackage -Name Mozilla.Firefox).InstallLocation'], {windowsHide:true}).then(({stdout})=>stdout.trim() ? [join(stdout.trim(),'VFS/ProgramFiles/Firefox Package Root/firefox.exe')] : [],()=>[]) : [];
