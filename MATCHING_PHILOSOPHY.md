@@ -420,8 +420,8 @@ PHASE 1D POLICY, IDENTIFIERS & CURRENT BOUNDARIES
 
 Shared matching policy version: `2026-12-19.1` (`NORMALIZER_VERSION: 2`,
 block SHA-256 `f7304c4819a1d7759526c66eecd16b406e37c0da6305742fff8839da008f3c51`),
-synchronized across Galactic Library `1.2.0`, Humble Library `1.2.2`, and
-Fanatical Library `1.1.1`.
+synchronized across Galactic Library `1.3.0`, Humble Library `1.3.0`, and
+Fanatical Library `1.2.0` (unchanged since `1.2.0`, `1.2.2`, and `1.1.1`).
 
 Implemented normalization (active across GL, HB, and FAN):
 
@@ -502,27 +502,26 @@ Entitlements, keys, overrides, and simplicity principles:
   or export of otherwise valid records. Original data and supporting metadata
   are preserved, never silently discarded, repaired or presented as verified.
 
-Current protocol limitations (MATCH_ITEMS v1):
+Protocol versions:
 
-- MATCH_ITEMS v1 remains unchanged across GL `1.2.0`, HB `1.2.2`, and FAN
-  `1.1.1`. `identifiers` accepts only `isbn`, `asin`, and `workId` — a batch
-  containing `identifiers.steamAppId` is rejected as a whole.
+- MATCH_ITEMS v2 is negotiated between GL `1.3.0`, HB `1.3.0`, and FAN `1.2.0`.
+  It accepts verified Steam AppIDs and contradiction metadata, and reports
+  errors per item. Missing metadata stays neutral.
+- MATCH_ITEMS v1 remains unchanged for older versions. `identifiers` accepts
+  only `isbn`, `asin`, and `workId` — a batch containing
+  `identifiers.steamAppId` is rejected as a whole.
 - Request-side `publicationDate`, `developers`, and other contradiction metadata
-  are not passed through MATCH_ITEMS v1. Consequently, Phase 1D App ID and
-  contradiction rules affect GL Library grouping today; storefront-level
-  enforcement awaits negotiated MATCH_ITEMS v2 and provider metadata acquisition.
-- Fanatical order payloads expose `steam.id` without confirming whether every
-  value is a Steam application ID or a package/subscription ID. No speculative
-  reinterpretation or migration is active.
+  are not passed through MATCH_ITEMS v1. With an older GL or companion, App ID
+  and contradiction rules therefore affect GL Library grouping only.
+- A Fanatical `steam.id` counts as a Steam application ID only when the same
+  object declares `type: 'app'`. Other saved values are preserved but never used
+  as identity evidence.
 
 Planned / deferred (not yet implemented):
 
 - **S5 homonym policy:** title-only identical matches with missing metadata
   (e.g., short or generic game/film/TV/comic-issue titles) currently remain
-  Owned; any cap to Possible awaits realistic-library measurement in Phase 2.
-- **Phase 2 metadata & protocol expansion:** negotiated MATCH_ITEMS v2 (keeping
-  v1 backward-compatible), actual provider metadata acquisition, and a unified
-  three-axis entitlement representation preserving practical ownership badges.
+  Owned; any cap to Possible awaits realistic-library measurement.
 
 --------------------------------------------------
 BEFORE FINISHING

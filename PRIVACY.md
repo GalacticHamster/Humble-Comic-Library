@@ -1,6 +1,6 @@
 # Privacy Policy for Humble Library
 
-Last updated: November 12, 2026
+Last updated: December 22, 2026
 
 Humble Library is an unofficial browser extension for comparing a person's Humble Bundle purchase library with Humble Bundle book, comic, and game listings. It is not affiliated with or endorsed by Humble Bundle.
 
