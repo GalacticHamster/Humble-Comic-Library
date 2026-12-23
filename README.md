@@ -19,7 +19,7 @@ Prices and tier summaries require concrete metadata belonging to the current off
 - **Chrome:** Install the published Humble Library from its Chrome Web Store listing.
 - **Firefox desktop 140+:** Install the signed published Humble Library through Firefox Add-ons.
 
-Version 1.3.0 is prepared locally for both stores. It keeps ownership badges clear of Humble's Steam ratings, removes Humble account identifiers from exported backups and improves Galactic Library matching; 1.2.2 kept key reminders current with Check recent purchases, 1.2.1 contained Download Manager maintenance fixes, and the Download Manager beta was introduced in 1.2.0.
+Version 1.3.0 is finalized for both stores. It keeps ownership badges clear of Humble's Steam ratings and removes Humble account identifiers from exported backups. It works with Galactic Library 1.2.0; further matching and sharing improvements start with Galactic Library 1.3.0, which is not yet released. Earlier, 1.2.2 kept key reminders current with Check recent purchases, 1.2.1 contained Download Manager maintenance fixes, and the Download Manager beta was introduced in 1.2.0.
 
 For source installation or temporary Firefox testing, see [Development and testing](#development-and-testing). Those instructions are separate from store installation.
 
